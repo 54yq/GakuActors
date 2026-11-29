@@ -2,7 +2,7 @@ slint::slint! {
 #[edition = "1.19"]
 import { ComboBox, LineEdit, ListView, ScrollView, Slider, Palette } from "std-widgets.slint";
 import { ActorsTheme, Panel, Divider, PageTitle, SelectionMark, NightCheck } from "night_theme.slint";
-export struct GroupRow { key:string, label:string, count:int, selected:bool }
+export struct GroupRow { key:string, label:string, count:int, selected:bool, folder:bool, expanded:bool, nested:bool }
 export struct SongRow { name:string, title:string, subtitle:string, variant:string, cached:string, compiled:string, selected:bool, checked:bool }
 component Title inherits Text { color:ActorsTheme.text; font-size:13px; font-weight:600; min-width:0px; overflow:elide; }
 component Note inherits Text { color:ActorsTheme.muted; font-size:11px; min-width:0px; overflow:elide; }
@@ -38,9 +38,13 @@ export component MusicWindow inherits Window {
     in property <[SongRow]> songs; in property <[GroupRow]> groups; in property <[string]> artist-options; in property <[string]> title-options;
     in-out property <string> search; in-out property <int> artist-index:0; in-out property <int> title-index:0; in-out property <int> kind-index:0; in-out property <int> status-index:0;
     init=>{Palette.color-scheme=ColorScheme.dark;}
-    in property <int> group-mode:0; in property <string> result-label; in property <string> scope-title:"全部歌曲";
+    in property <int> group-mode:3; in property <string> result-label; in property <string> scope-title:"全部歌曲";
+    in-out property <bool> groups-expanded:false;
+    in-out property <bool> individuals-expanded:false;
     in property <string> detail-title:"选择一首歌曲";in property <string> detail-subtitle;in property <string> resource;
     in property <string> cache-label;in property <string> compile-label;in property <string> notice;
+    in property <[string]> track-options;
+    in-out property <int> track-index:0;
     in property <bool> busy;in property <bool> has-song;in property <bool> cached;in property <bool> own-cached;in property <bool> compiled;
     in property <bool> playing;in property <bool> paused;in property <bool> selected-current;
     in property <string> now-title:"尚未播放";in property <string> now-artist:"选择版本后点击播放";
@@ -74,21 +78,26 @@ export component MusicWindow inherits Window {
         left-card := Panel {width:ActorsTheme.sidebar-width;background:ActorsTheme.aside;
             VerticalLayout {padding:12px;spacing:10px;
                 Title {text:"资料库";}
-                Action {text:"全部歌曲";clicked=>{root.action("reset","");}}
                 HorizontalLayout {height:32px;spacing:5px;
+                    Action {text:"全部歌曲";selection-tab:true;chosen:root.group-mode == 3;clicked=>{root.action("reset","");}}
                     Action {text:"演唱者";selection-tab:true;chosen:root.group-mode == 0;clicked=>{root.action("group-mode","0");}}
-                    Action {text:"歌曲";selection-tab:true;chosen:root.group-mode == 1;clicked=>{root.action("group-mode","1");}}
                 }
-                Note {text:root.group-mode == 0 ? "演唱者目录" : "歌曲目录";}
+                HorizontalLayout {height:32px;spacing:5px;
+                    Action {text:"歌曲名";selection-tab:true;chosen:root.group-mode == 1;clicked=>{root.action("group-mode","1");}}
+                    Action {text:"歌曲来源";selection-tab:true;chosen:root.group-mode == 2;clicked=>{root.action("group-mode","2");}}
+                }
                 group-list := ListView {vertical-stretch:1;horizontal-scrollbar-policy:always-off;
                     for group in root.groups: Rectangle {width:group-list.visible-width;height:36px;
                         Rectangle {x:0px;y:2px;width:parent.width - 18px;height:32px;border-radius:5px;background:group.selected ? ActorsTheme.selection : group-touch.has-hover ? ActorsTheme.soft : transparent;border-width:group.selected ? 1px : 0px;border-color:ActorsTheme.accent;
+                            accessible-role:button;
+                            accessible-label:group.folder ? group.label + (group.expanded ? "，已展开" : "，已收起") : group.label;
                             if group.selected: SelectionMark { height:parent.height; }
-                            HorizontalLayout {padding-left:10px;padding-right:7px;spacing:4px;
-                                Text {text:group.label;min-width:0px;horizontal-stretch:1;overflow:elide;vertical-alignment:center;font-size:12px;font-weight:group.selected ? 600 : 400;color:group.selected ? ActorsTheme.accent : ActorsTheme.text;}
+                            HorizontalLayout {padding-left:group.nested ? 25px : 10px;padding-right:7px;spacing:4px;
+                                if group.folder: Note {width:11px;vertical-alignment:center;text:group.expanded ? "▾" : "▸";}
+                                Text {text:group.label;min-width:0px;horizontal-stretch:1;overflow:elide;vertical-alignment:center;font-size:12px;font-weight:group.selected || group.folder ? 600 : 400;color:group.selected ? ActorsTheme.accent : ActorsTheme.text;}
                                 Note {text:group.count;width:25px;horizontal-alignment:right;vertical-alignment:center;color:group.selected ? ActorsTheme.accent : ActorsTheme.muted;}
                             }
-                            group-touch := TouchArea {clicked=>{root.action("group",group.key);}}
+                            group-touch := TouchArea {clicked=>{root.action(group.folder ? "artist-folder" : "group",group.key);}}
                         }
                     }
                 }
@@ -106,8 +115,8 @@ export component MusicWindow inherits Window {
                 }
                 if root.filter-open: Rectangle {height:66px;background:ActorsTheme.aside;border-radius:6px;border-width:1px;border-color:ActorsTheme.line;
                     HorizontalLayout {padding:8px;spacing:8px;
-                        VerticalLayout {spacing:3px;Note {text:"歌曲";}ComboBox {min-width:0px;model:root.title-options;current-index <=> root.title-index;selected=>{root.action("filter","");}}}
-                        VerticalLayout {spacing:3px;Note {text:"版本";}ComboBox {model:["全部版本","通用","Live"];current-index <=> root.kind-index;selected=>{root.action("filter","");}}}
+                        VerticalLayout {spacing:3px;Note {text:"歌曲名";}ComboBox {min-width:0px;model:root.title-options;current-index <=> root.title-index;selected=>{root.action("filter","");}}}
+                        VerticalLayout {spacing:3px;Note {text:"歌曲来源";}ComboBox {model:["全部来源","游戏版","Live","BGM"];current-index <=> root.kind-index;selected=>{root.action("filter","");}}}
                         VerticalLayout {spacing:3px;Note {text:"状态";}ComboBox {model:["全部状态","已缓存","未缓存","已编译","未编译"];current-index <=> root.status-index;selected=>{root.action("filter","");}}}
                     }
                 }
@@ -168,6 +177,16 @@ export component MusicWindow inherits Window {
                             HorizontalLayout {height:34px;spacing:7px;
                                 Action {text:"下载缓存";enabled:!root.cached && !root.busy;clicked=>{root.action("download","");}}
                                 Action {text:"删除缓存";enabled:root.own-cached && !root.busy;clicked=>{root.action("delete-cache","");}}
+                            }
+                            if root.track-options.length > 1: VerticalLayout {
+                                spacing:4px;
+                                Title {text:"音轨";}
+                                ComboBox {
+                                    model:root.track-options;
+                                    current-index <=> root.track-index;
+                                    enabled:!root.busy;
+                                    selected=>{root.action("track","");}
+                                }
                             }
                             Divider {}
                             Title {text:"编译音频";}

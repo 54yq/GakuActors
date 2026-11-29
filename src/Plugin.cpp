@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include <GakuPlugin.h>
+#include <GakuActorsCamera.h>
 #include <GakuPaths.h>
 #include "PresetStore.hpp"
 #include "NativeApi.hpp"
@@ -17,6 +18,7 @@
 #include "ResourceOwnership.hpp"
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <memory>
 #include <cmath>
 
@@ -36,6 +38,8 @@ struct State {
     std::string legacyThumbnailId,legacyThumbnailData,legacyThumbnailStatus,legacyHeadData,legacyHeadStatus;
     uint64_t legacyThumbnailRevision{};
     std::mutex mutex;std::deque<Command> commands;
+    std::optional<bool> panelCameraRequest;
+    bool panelCameraProcessing{};
     std::atomic<uint64_t> motionAssetRequest{};
     uint64_t motionAssetStarted{},motionAssetCaptured{};
     Json motionAssetOwner,motionAssetSession;
@@ -61,6 +65,9 @@ struct State {
     bool handoffRequested{},resourceEnablePending{};
     std::chrono::steady_clock::time_point resourceEnableDeadline{};
     bool cameraHandoffRequested{},freeCameraPending{};
+    bool cameraPerformanceScene{};
+    int cameraScene{};
+    std::chrono::steady_clock::time_point nextCameraProbe{};
     std::chrono::steady_clock::time_point freeCameraDeadline{};
     struct PoseCheck {SceneActor actor;float position[3]{},rotation[4]{};std::chrono::steady_clock::time_point due;std::string operation;};
     std::vector<PoseCheck> poseChecks;
@@ -85,6 +92,36 @@ static void QueueCommand(State& s,Command&& command) {
     if((command.action==Action::Move||command.action==Action::SetYaw)&&!s.commands.empty()&&s.commands.back().action==command.action&&
        s.commands.back().instance==command.instance) s.commands.back()=std::move(command);
     else s.commands.push_back(std::move(command));
+}
+static GakuStatus PanelCameraState(void* context, GakuActorsFreeCameraStateV1* output) noexcept {
+    if(!output)return GAKU_E_INVALID_ARGUMENT;
+    auto& s=*static_cast<State*>(context);
+    try {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if(s.stopped)return GAKU_E_SHUTTING_DOWN;
+        const auto& snapshot=s.snapshot;
+        *output={};
+        output->canEnable=snapshot.freeCameraCanEnable;
+        output->enabled=snapshot.freeCameraActive&&!snapshot.freeCameraHandoffPending;
+        output->handoffPending=snapshot.freeCameraHandoffPending;
+        output->commandQueued=s.panelCameraRequest.has_value()||s.panelCameraProcessing;
+        const auto& message=snapshot.freeCameraStatus;
+        if(message.size()<sizeof(output->message))
+            std::copy(message.begin(),message.end(),output->message);
+        return GAKU_OK;
+    }catch(...){return GAKU_E_INTERNAL;}
+}
+static GakuStatus PanelCameraSetEnabled(void* context, uint32_t enabled) noexcept {
+    if(enabled>1)return GAKU_E_INVALID_ARGUMENT;
+    auto& s=*static_cast<State*>(context);
+    try {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if(s.stopped)return GAKU_E_SHUTTING_DOWN;
+        if(enabled&&!s.snapshot.freeCameraCanEnable)return GAKU_E_UNAVAILABLE;
+        if(s.panelCameraRequest.has_value()||s.panelCameraProcessing)return GAKU_E_CONFLICT;
+        s.panelCameraRequest=enabled!=0;
+        return GAKU_OK;
+    }catch(...){return GAKU_E_INTERNAL;}
 }
 static std::string DesktopMessage(State& s,const std::string& request) {
     try {
@@ -172,6 +209,11 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     auto desktopResources=std::make_shared<bool>(false);
     if(!s.desktopListener.Start([&s,desktopResources](const std::string& input){return DesktopSessionMessage(s,*desktopResources,input);},
         [&s,desktopResources]{DesktopSessionDisconnected(s,*desktopResources);}))Log(s,"独立窗口连接服务不可用",GAKU_LOG_WARNING);
+    if(host->registerService){
+        const GakuActorsFreeCameraV1 camera{1,sizeof(camera),&s,PanelCameraState,PanelCameraSetEnabled};
+        if(host->registerService(host->hostContext,GAKU_SERVICE_ACTORS_FREE_CAMERA,sizeof(camera),&camera)!=GAKU_OK)
+            Log(s,"无法注册 Stage 自由视角入口",GAKU_LOG_WARNING);
+    }
     *output=&s;Log(s,"独立人物插件已激活；不依赖 GakuMotion，不接管角色帧更新");return GAKU_OK;
 }
 static void RuntimeReadyImpl(void* context) {
@@ -195,7 +237,15 @@ static void ActorTickImpl(void* context,void* actor,float) {
 static void TickImpl(void* context,float) {
     auto& s=*static_cast<State*>(context);if(s.stopped)return;
     std::deque<Command> commands;
-    {std::lock_guard<std::mutex> lock(s.mutex);commands.swap(s.commands);}
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if(s.panelCameraRequest.has_value()){
+            QueueCommand(s,Command{Action::FreeCamera,{},*s.panelCameraRequest?1:0});
+            s.panelCameraRequest.reset();
+            s.panelCameraProcessing=true;
+        }
+        commands.swap(s.commands);
+    }
     UiSnapshot next;
     {std::lock_guard<std::mutex> lock(s.mutex);next=s.snapshot;}
     if(!s.ready.load(std::memory_order_acquire)) {
@@ -208,18 +258,24 @@ static void TickImpl(void* context,float) {
             default:next.notice="游戏尚未就绪，场景操作未执行";break;
             }
         }
-        next.runtime=false;next.admitted=false;next.activeSceneName.clear();next.presets=s.store.presets;
+        next.runtime=false;next.admitted=false;next.freeCameraCanEnable=false;next.activeSceneName.clear();next.presets=s.store.presets;
         next.storeNotice=s.store.notice;next.writable=s.store.Writable();
-        std::lock_guard<std::mutex> lock(s.mutex);s.snapshot=std::move(next);return;
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.panelCameraProcessing=false;s.snapshot=std::move(next);return;
     }
     next.runtime=true;
     const auto now=std::chrono::steady_clock::now();
     auto publish=[&]{
         next.busy=s.native.Busy();next.mutationsEnabled=s.native.MutationsEnabled();next.faulted=s.native.Faulted();next.notice=s.native.notice;
         next.catalogAutoPending=s.catalogStartup.Pending();
-        next.freeCameraActive=s.freeCamera.Active()||s.freeCameraPending;next.freeCameraStatus=s.freeCamera.Active()&&!s.freeCamera.FrameReady()?"正在等待快捷键屏蔽就绪":s.freeCamera.status;
+        next.freeCameraHandoffPending=s.freeCameraPending;
+        const bool providerActive=s.freeCamera.ProviderActive(s.host);
+        next.freeCameraActive=providerActive||s.freeCameraPending;
+        next.freeCameraStatus=s.freeCamera.Active()&&!s.freeCamera.FrameReady()?"正在等待快捷键屏蔽就绪":
+            providerActive&&!s.freeCamera.Active()&&!s.freeCameraPending?"自由视角已由相机组件开启":s.freeCamera.status;
         next.presets=s.store.presets;next.storeNotice=s.store.notice;next.writable=s.store.Writable();
-        std::lock_guard<std::mutex> lock(s.mutex);s.snapshot=std::move(next);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.panelCameraProcessing=false;s.snapshot=std::move(next);
     };
     try {
         // Idle startup takes no Unity/Master/scene-enumeration path. Only an
@@ -243,19 +299,43 @@ static void TickImpl(void* context,float) {
         if(next.admitted||!s.previewScene)next.activeSceneName=next.admitted?activeScene:std::string{};
         next.inLive=next.admitted&&s.gate.Mode()==PerformanceMode::Live;
         if(!next.inLive){next.liveModels.clear();next.preLiveModelStatus.clear();}
-        s.freeCamera.Scene(next.admitted);
+        const bool cameraRequested=std::any_of(commands.begin(),commands.end(),[](const Command& command){
+            return command.action==Action::FreeCamera;
+        });
+        const bool cameraOwned=s.freeCamera.Active()||s.freeCameraPending;
+        if(cameraRequested||cameraOwned||now>=s.nextCameraProbe){
+            s.nextCameraProbe=now+std::chrono::milliseconds(250);
+            int cameraScene=0;
+            try {cameraScene=s.native.ActiveSceneHandle();}catch(const std::exception&){}
+            next.freeCameraCanEnable=cameraScene!=0&&s.freeCamera.Available(s.host);
+            if(cameraOwned&&(cameraScene!=s.cameraScene||next.admitted!=s.cameraPerformanceScene)){
+                s.freeCameraPending=false;
+                s.freeCamera.Disable();
+                s.freeCamera.status="场景发生变化，自由视角已关闭";
+            }
+            s.cameraScene=cameraScene;
+            s.cameraPerformanceScene=next.admitted;
+        }
+        s.freeCamera.Scene(next.freeCameraCanEnable);
+        if(s.freeCameraPending){
+            if(s.cameraHandoff.isReleased&&s.cameraHandoff.isReleased()){
+                s.freeCameraPending=false;
+                s.freeCamera.Enable(s.host);
+                Log(s,std::string("Free camera handoff completed: ")+s.freeCamera.status);
+            }else if(now>=s.freeCameraDeadline){
+                s.freeCameraPending=false;
+                s.freeCamera.status="等待 Motion 释放相机超时，自由视角未启用";
+                Log(s,s.freeCamera.status,GAKU_LOG_WARNING);
+            }
+        }
         if(s.cameraHandoffRequested&&!s.freeCameraPending&&!s.freeCamera.Active()){
-            if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
+            if(s.cameraHandoff.request)s.cameraHandoff.request(0);
+            s.cameraHandoffRequested=false;
             Log(s,"Free camera ended; Motion camera handoff released");
         }
         if(s.diagnostics&&s.freeCamera.Active()&&now-s.lastFreeCameraLog>=std::chrono::seconds(5)){Log(s,s.freeCamera.Diagnostics());s.lastFreeCameraLog=now;}
         const int currentScene=next.admitted?s.gate.Scene():0;
         if(s.resourceScene!=currentScene||s.resourceActiveScene!=(next.admitted?activeScene:std::string{})){
-            if(s.resourceScene&&(s.freeCamera.Active()||s.freeCameraPending)){
-                s.freeCameraPending=false;s.freeCamera.Disable();s.freeCamera.status="场景发生变化，自由视角已关闭";
-                if(s.cameraHandoffRequested&&s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
-                Log(s,"Free camera stopped on scene change");
-            }
             ++s.motionAssetRequest;
             s.liveResourceScanned=false;s.previewScene=0;next.resourceStatus.clear();
             if(s.resourceScene)s.native.EndResourceSession();s.resourceScene=currentScene;s.resourceActiveScene=next.admitted?activeScene:std::string{};next.resources.clear();next.resourceControls=false;next.cameraColorEnabled=false;
@@ -276,8 +356,6 @@ static void TickImpl(void* context,float) {
         next.admissionNotice=next.admitted?(s.gate.Mode()==PerformanceMode::Live?"Live 场景已确认":"拍摄场景已确认"):"当前页面休眠；仅在拍摄或 Live 场景启用";
         if(!next.admitted) {
             next.preLiveModelStatus.clear();
-            if(s.cameraHandoffRequested&&s.cameraHandoff.request)s.cameraHandoff.request(0);
-            s.cameraHandoffRequested=false;s.freeCameraPending=false;
             s.sceneRequested=false;next.actors.clear();next.playing=false;
             s.resourceEnablePending=false;next.resourceEnablePending=false;s.poseChecks.clear();
             if(s.wasAdmitted){s.native.SuspendScene(s.desktopResourceScan);Log(s,"Performance scene left; scene roster scanning suspended");}
@@ -288,16 +366,6 @@ static void TickImpl(void* context,float) {
             if(!s.playback.isPlaying)Query(s,"gakumotion.playback-state",s.playback);
             next.playing=s.playback.isPlaying&&s.playback.isPlaying();
             if(!s.cameraHandoff.request||!s.cameraHandoff.isReleased)Query(s,"gakumotion.camera-handoff",s.cameraHandoff);
-            if(s.freeCameraPending) {
-                if(s.cameraHandoff.isReleased&&s.cameraHandoff.isReleased()) {
-                    s.freeCameraPending=false;
-                    if(!s.freeCamera.Enable(s.host)){if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;}
-                    Log(s,std::string("Free camera handoff completed: ")+s.freeCamera.status);
-                } else if(now>=s.freeCameraDeadline) {
-                    s.freeCameraPending=false;if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
-                    s.freeCamera.status="等待 Motion 释放相机超时，自由视角未启用";Log(s,s.freeCamera.status,GAKU_LOG_WARNING);
-                }
-            }
             if(!s.handoff.request||!s.handoff.isReleased)Query(s,"gakumotion.visual-handoff",s.handoff);
             next.motionHandoffAvailable=s.handoff.request&&s.handoff.isReleased;
             next.motionHandoffRequested=s.handoffRequested;
@@ -492,16 +560,16 @@ static void TickImpl(void* context,float) {
             case Action::Reload:s.store.Load();break;
             case Action::FreeCamera:
                 if(command.instance) {
-                    if(!next.admitted){s.freeCamera.status="请进入拍摄 / Live 场景";break;}
-                    if(s.freeCamera.Active()||s.freeCameraPending)break;
-                    if(s.playback.isPlaying||s.cameraHandoff.request){
+                    if(!next.freeCameraCanEnable){s.freeCamera.status="当前场景的相机组件尚未就绪";break;}
+                    if(s.freeCamera.Active()||s.freeCameraPending||s.freeCamera.ProviderActive(s.host))break;
+                    if(next.admitted&&(s.playback.isPlaying||s.cameraHandoff.request)){
                         if(!s.cameraHandoff.request||!s.cameraHandoff.isReleased){s.freeCamera.status="Motion 版本不支持相机交接，请更新配套版本";break;}
                         if(!s.cameraHandoff.request(1)){s.freeCamera.status="Motion 拒绝释放相机";break;}
                         s.cameraHandoffRequested=true;s.freeCameraPending=true;s.freeCameraDeadline=now+std::chrono::seconds(15);
                         s.freeCamera.status="正在等待 Motion 释放相机";
                     } else s.freeCamera.Enable(s.host);
                 } else {
-                    s.freeCameraPending=false;s.freeCamera.Disable();
+                    s.freeCameraPending=false;s.freeCamera.DisableFromUser(s.host);
                     if(s.cameraHandoffRequested&&s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
                 }
                 Log(s,std::string("Free camera: ")+s.freeCamera.status);break;

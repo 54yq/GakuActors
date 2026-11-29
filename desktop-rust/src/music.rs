@@ -71,16 +71,70 @@ pub fn scan_at(root: &Path) -> Result<Vec<Value>,String> {
     let data = run_at(root, &["--json".as_ref(), "-".as_ref()])?;
     let catalog: Value = serde_json::from_str(&data).map_err(|e| format!("清单格式错误：{e}"))?;
     let mut songs=catalog["songs"].as_array().cloned().ok_or("清单缺少歌曲列表")?;
-    for song in &mut songs { refresh_at(root,song); }
+    let cached_tracks = compiled_track_counts(root);
+    for song in &mut songs {
+        if let Some(count) = song["md5"].as_str().and_then(|digest| cached_tracks.get(digest)) {
+            song["track_count"] = (*count).into();
+        }
+        refresh_at(root,song);
+    }
     Ok(songs)
 }
 fn valid_digest(digest:&str)->bool {digest.len()==32 && digest.bytes().all(|b|b.is_ascii_hexdigit())}
 fn raw_path(root:&Path,digest:&str)->PathBuf {root.join("GakuLoader/Cache/gakuactors/music").join(digest)}
+fn preview_path(root: &Path, digest: &str, track: usize) -> PathBuf {
+    let filename = if track <= 1 { format!("{digest}.wav") } else { format!("{digest}-track-{track}.wav") };
+    root.join("GakuLoader/Cache/gakuactors/music-preview-v1").join(filename)
+}
+
+fn compiled_track_counts(root: &Path) -> std::collections::HashMap<String, usize> {
+    let dir = root.join("GakuLoader/Cache/gakuactors/music-preview-v1");
+    let mut counts = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let filename = entry.file_name();
+        let Some((digest, number)) = filename.to_str()
+            .and_then(|name| name.strip_suffix(".wav"))
+            .and_then(|name| name.split_once("-track-")) else { continue };
+        let Ok(track) = number.parse::<usize>() else { continue };
+        if valid_digest(digest) && (2..=4096).contains(&track) && valid_wav(&entry.path()) {
+            let highest = counts.entry(digest.to_owned()).or_insert(0);
+            *highest = track.max(*highest);
+        }
+    }
+    counts
+}
+
+fn awb_track_count(path: &Path) -> Option<usize> {
+    use std::io::Read;
+    let mut header = [0; 12];
+    std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    let count = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+    (&header[..4] == b"AFS2" && (1..=4096).contains(&count)).then_some(count)
+}
+
+pub fn track_count(song: &Value) -> usize {
+    song["track_count"].as_u64().unwrap_or(0) as usize
+}
+
+pub fn selected_track(song: &Value) -> usize {
+    let count = track_count(song);
+    if count == 0 { 0 } else { (song["track"].as_u64().unwrap_or(1) as usize).clamp(1, count) }
+}
+
 pub fn refresh_at(root:&Path,song:&mut Value) {
     let digest=song["md5"].as_str().unwrap_or("");
-    let own=valid_digest(digest) && raw_path(root,digest).is_file();
-    let game=song["game_path"].as_str().filter(|p|!p.is_empty()).is_some_and(|p|Path::new(p).is_file());
-    let compiled=valid_digest(digest) && valid_wav(&root.join("GakuLoader/Cache/gakuactors/music-preview-v1").join(format!("{digest}.wav")));
+    let raw = raw_path(root, digest);
+    let own=valid_digest(digest) && raw.is_file();
+    let game_file=song["game_path"].as_str().filter(|p|!p.is_empty()).map(Path::new).filter(|p|p.is_file());
+    let game=game_file.is_some();
+    let count = if song["kind"] == "live" {
+        1
+    } else {
+        game_file.or(own.then_some(raw.as_path())).and_then(awb_track_count).unwrap_or_else(|| track_count(song))
+    };
+    song["track_count"] = count.into();
+    let digest=song["md5"].as_str().unwrap_or("");
+    let compiled=valid_digest(digest) && valid_wav(&preview_path(root, digest, selected_track(song)));
     song["cached"]=Value::Bool(own||game);song["own_cached"]=Value::Bool(own);song["game_cached"]=Value::Bool(game);song["compiled"]=Value::Bool(compiled);
 }
 pub fn refresh(song:&mut Value){if let Ok(root)=game_root(){refresh_at(&root,song);}}
@@ -93,18 +147,18 @@ fn remove_raw_at(root:&Path,digest:&str)->Result<(),String>{
     match std::fs::remove_file(raw_path(root,digest)){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(format!("无法删除乐库缓存：{e}"))}
 }
 
-pub fn export(name: &str, output: &Path) -> Result<(),String> {
-    export_at(&game_root()?, name, output)
-}
-
 // The game cache contains compressed assets, not playback-ready audio. Keep a
-// separate decoded cache keyed by the manifest content hash for later visits.
+// separate decoded cache keyed by the manifest content hash and track.
 pub fn prepare_preview(name: &str, digest: &str, output: &Path) -> Result<(),String> {
-    if digest.len()!=32 || !digest.bytes().all(|b|b.is_ascii_hexdigit()) {
-        return export(name, output);
+    prepare_track_preview(name, digest, 0, output)
+}
+pub fn prepare_track_preview(name: &str, digest: &str, track: usize, output: &Path) -> Result<(),String> {
+    let root = game_root()?;
+    if !valid_digest(digest) {
+        return export_track_at(&root, name, track, output);
     }
-    let dir=game_root()?.join("GakuLoader/Cache/gakuactors/music-preview-v1");
-    let cache=dir.join(format!("{digest}.wav"));
+    let cache=preview_path(&root, digest, track);
+    let dir=cache.parent().expect("preview cache parent");
     if valid_wav(&cache) {
         let mut input=std::fs::File::open(&cache).map_err(|e|e.to_string())?;
         let mut target=std::fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(|e|format!("无法创建音频文件：{e}"))?;
@@ -112,28 +166,34 @@ pub fn prepare_preview(name: &str, digest: &str, output: &Path) -> Result<(),Str
         return Ok(());
     }
     if cache.exists() && !valid_wav(&cache) {let _=std::fs::remove_file(&cache);}
-    export(name,output)?;
-    if std::fs::create_dir_all(&dir).is_ok() {
+    export_track_at(&root,name,track,output)?;
+    if std::fs::create_dir_all(dir).is_ok() {
         let temp=dir.join(format!("{digest}-{}-{}.tmp",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         if std::fs::copy(output,&temp).is_ok() {let _=std::fs::rename(&temp,&cache);}
         let _=std::fs::remove_file(temp);
     }
     Ok(())
 }
-pub fn preview_ready(digest:&str)->bool {
-    digest.len()==32 && digest.bytes().all(|b|b.is_ascii_hexdigit()) && game_root().is_ok_and(|root|valid_wav(&root.join("GakuLoader/Cache/gakuactors/music-preview-v1").join(format!("{digest}.wav"))))
+fn preview_ready(digest:&str,track:usize)->bool {
+    valid_digest(digest) && game_root().is_ok_and(|root|valid_wav(&preview_path(&root,digest,track)))
 }
 pub fn remove_preview(digest:&str)->Result<(),String> {
-    if digest.len()!=32 || !digest.bytes().all(|b|b.is_ascii_hexdigit()){return Err("缓存标识无效。".into());}
-    let path=game_root()?.join("GakuLoader/Cache/gakuactors/music-preview-v1").join(format!("{digest}.wav"));
+    remove_track_preview(digest, 0)
+}
+pub fn remove_track_preview(digest:&str,track:usize)->Result<(),String> {
+    if !valid_digest(digest){return Err("缓存标识无效。".into());}
+    let path=preview_path(&game_root()?,digest,track);
     match std::fs::remove_file(path){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(format!("无法删除缓存：{e}"))}
 }
 pub fn prepare(name:&str,digest:&str)->Result<(),String> {
-    if preview_ready(digest){return Ok(());}
+    prepare_track(name,digest,0)
+}
+pub fn prepare_track(name:&str,digest:&str,track:usize)->Result<(),String> {
+    if preview_ready(digest,track){return Ok(());}
     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let path=std::env::temp_dir().join(format!("gakuactors-prepare-{}-{stamp}.wav",std::process::id()));
-    let result=prepare_preview(name,digest,&path);let _=std::fs::remove_file(path);result?;
-    if preview_ready(digest){Ok(())}else{Err("音频已转换，但无法保存试听缓存。".into())}
+    let result=prepare_track_preview(name,digest,track,&path);let _=std::fs::remove_file(path);result?;
+    if preview_ready(digest,track){Ok(())}else{Err("音频已转换，但无法保存试听缓存。".into())}
 }
 fn valid_wav(path:&Path)->bool {
     use std::io::Read;
@@ -144,8 +204,17 @@ fn valid_wav(path:&Path)->bool {
 }
 
 pub fn export_at(root: &Path, name: &str, output: &Path) -> Result<(),String> {
-    run_at(root, &["--filter".as_ref(), name.as_ref(), "--export".as_ref(), name.as_ref(),
-          "--output".as_ref(), output.as_os_str()])?;
+    export_track_at(root, name, 0, output)
+}
+
+fn export_track_at(root: &Path, name: &str, track: usize, output: &Path) -> Result<(),String> {
+    let mut args = vec!["--filter".as_ref(), name.as_ref(), "--export".as_ref(), name.as_ref(),
+        "--output".as_ref(), output.as_os_str()];
+    let track_number = track.to_string();
+    if track != 0 {
+        args.extend([std::ffi::OsStr::new("--track"), std::ffi::OsStr::new(&track_number)]);
+    }
+    run_at(root, &args)?;
     Ok(())
 }
 

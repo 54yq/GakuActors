@@ -79,7 +79,8 @@ def read_catalog(manifest, cache):
         item = dict(fields(value))
         name = item.get(3, b'').decode('utf-8')
         is_live = number == 2 and name.startswith('sud_music_live_')
-        is_general = number == 4 and name.startswith('sud_music') and name.endswith(('.awb', '.acb'))
+        is_bgm = name.startswith(('sud_bgm_', 'sud_music_general_bgm_'))
+        is_general = number == 4 and (name.startswith('sud_music') or is_bgm) and name.endswith(('.awb', '.acb'))
         if not is_live and not is_general:
             continue
         resource_id = item[1]
@@ -94,8 +95,65 @@ def read_catalog(manifest, cache):
         result.append({'id': resource_id, 'name': name, 'size': item.get(4),
                        'md5': digest, 'object_name': obj, 'path': str(chosen),
                        'game_path': str(path),
-                       'cached': chosen.is_file(), 'kind': 'live' if is_live else 'general'})
+                       'cached': chosen.is_file(),
+                       'kind': 'live' if is_live else 'bgm' if is_bgm else 'general'})
     return revision, result
+
+
+UNIT_PERFORMERS = {
+    '001': ('Re;IRIS', ('hski', 'ttmr', 'fktn')),
+    '002': ('Begrazia', ('hume', 'hmsz', 'jsna')),
+    '003': ('', ('kcna', 'shro')),
+    '004': ('', ('amao', 'hrnm')),
+    '005': ('', ('kllj', 'ssmk')),
+    '006': ('乖轟', ('atbm', 'amao')),
+}
+
+UNIT_MEMBER_NAMES = {
+    'hski': '花海咲季', 'ttmr': '月村手毬', 'fktn': '藤田ことね',
+    'hume': '花海佑芽', 'hmsz': '秦谷美鈴', 'jsna': '十王星南',
+    'kcna': '倉本千奈', 'shro': '篠澤広', 'amao': '有村麻央',
+    'hrnm': '姫崎莉波', 'kllj': '葛城リーリヤ', 'ssmk': '紫雲清夏',
+    'atbm': '雨夜燕',
+}
+
+ALL_PERFORMERS = {
+    'all': '全员曲', 'studentcouncil': '学生会',
+    'teama': 'A 组', 'teamb': 'B 组', 'teamc': 'C 组',
+}
+
+CHARACTER_TITLE_FALLBACKS = {'music-char-hkne-001': 'メタモルフォーゼ'}
+
+
+def without_instrumental(title):
+    return re.sub(r'\s*\[Instrumental\]$', '', title)
+
+
+def bgm_title(name, titles, unit_titles, performers):
+    code = name.removesuffix('.awb').removesuffix('.acb')
+    code = re.sub(r'^sud_(?:music_general_)?bgm_', '', code)
+    match = re.fullmatch(r'(?:adv_inst|general_inst-chorus)-([a-z0-9]+)-(\d{3})(.*)', code)
+    if match:
+        owner, number, arrangement = match.groups()
+        unit_number = {'reiris': '001', 'begrazia': '002'}.get(owner)
+        if owner == 'unit':
+            unit_number = number
+        song = (
+            unit_titles.get(unit_number, '') if unit_number else
+            without_instrumental(titles.get(f'music-all-{number}-inst', '')) if owner == 'all' else
+            titles.get(f'music-char-{owner}-{number}', '')
+        )
+        if song:
+            return f'{song} · BGM{arrangement}'
+    context, separator, detail = code.partition('_')
+    context_name = {'adv': '剧情', 'produce': '培育', 'general': '通用', 'contest': '竞赛'}.get(context)
+    if context_name and separator:
+        owner, hyphen, number = detail.partition('-')
+        performer = performers.get(owner) or UNIT_MEMBER_NAMES.get(owner)
+        if hyphen and performer:
+            detail = f'{performer} {number}'
+        return f'{context_name} BGM · {detail}'
+    return f'BGM · {code}'
 
 
 def add_titles(entries, game):
@@ -110,20 +168,46 @@ def add_titles(entries, game):
         performers = {row['id']: row.get('lastName', '') + row.get('firstName', '') for row in characters if isinstance(row, dict) and 'id' in row}
     except (OSError, ValueError, KeyError, TypeError):
         performers = {}
+    # The Live resource uses "unit" in place of the lineup code used by the AWB.
+    unit_titles = {'006': 'アンバランス'}
+    for music_id, title in titles.items():
+        unit = re.fullmatch(r'music-unit-[a-z0-9]+-(\d{3})', music_id)
+        if unit and title:
+            unit_titles[unit[1]] = title
     for item in entries:
+        if item['kind'] == 'bgm':
+            item['title'] = bgm_title(item['name'], titles, unit_titles, performers)
+            item['performer'] = ''
+            continue
         performer = ''
+        fallback_performer = ''
+        unit_performer = None
         match = re.match(r'^sud_music_(?:live|general)_([a-z0-9]+)-(\d{3})-([a-z0-9]+)(?:_|-|\.)', item['name'])
         title = ''
         if match:
             category, number, performer = match.groups()
             if category == 'all':
-                title = titles.get(f'music-all-{performer}-{number}', '')
+                title = (titles.get(f'music-all-{performer}-{number}', '') or
+                         titles.get(f'music-all-{number}-{performer}', ''))
                 if not title:
-                    title = titles.get(f'music-all-{number}-inst', '').removesuffix(' [Instrumental]')
+                    title = without_instrumental(titles.get(f'music-all-{number}-inst', ''))
+                fallback_performer = ALL_PERFORMERS.get(performer, '')
+            elif category == 'unit':
+                title = titles.get(f'music-unit-{performer}-{number}', '') or unit_titles.get(number, '')
+                unit_performer = UNIT_PERFORMERS.get(number)
             elif category == performer:
-                title = titles.get(f'music-char-{category}-{number}', '')
+                music_id = f'music-char-{category}-{number}'
+                title = titles.get(music_id) or CHARACTER_TITLE_FALLBACKS.get(music_id, '')
         item['title'] = title
-        item['performer'] = performers.get(performer, '')
+        item['performer'] = performers.get(performer) or UNIT_MEMBER_NAMES.get(performer, fallback_performer)
+        if fallback_performer:
+            item['performer_is_group'] = True
+        if unit_performer:
+            unit_name, member_ids = unit_performer
+            members = [performers.get(member) or UNIT_MEMBER_NAMES[member] for member in member_ids]
+            item['performer'] = unit_name or '、'.join(members)
+            item['performer_members'] = members
+            item['performer_is_group'] = True
 
 
 def hca_streams(path):
@@ -246,9 +330,12 @@ def main():
     parser.add_argument('--export', help='exact AWB name to decode to PCM WAV')
     parser.add_argument('--download', help='download one exact audio resource to the library cache')
     parser.add_argument('--output', type=Path, help='WAV output path; must not already exist')
+    parser.add_argument('--track', type=int, help='one-based AWB track number')
     args = parser.parse_args()
     if bool(args.export) != bool(args.output):
         parser.error('--export and --output must be used together')
+    if args.track is not None and (not args.export or args.track < 1):
+        parser.error('--track requires --export and a positive track number')
     manifest = args.manifest
     if manifest is None:
         candidates = list((args.game / 'octo' / 'pdb' / '400').glob('*/octocacheevai'))
@@ -269,7 +356,7 @@ def main():
     awbs = [item for item in entries if item['name'].endswith('.awb') or item['kind'] == 'live']
     awbs.sort(key=lambda item: item['name'])
     for item in awbs:
-        acb = by_name.get(item['name'][:-4] + '.acb') if item['kind'] == 'general' else None
+        acb = by_name.get(item['name'][:-4] + '.acb') if item['kind'] != 'live' else None
         item['acb_path'] = acb['path'] if acb else None
         item['acb_cached'] = bool(acb and acb['cached'])
     if args.json:
@@ -298,14 +385,19 @@ def main():
         if digest.hexdigest() != item['md5']:
             raise ValueError('cached AWB does not match the manifest hash')
         if item['kind'] == 'live':
+            if args.track not in (None, 1):
+                raise ValueError('该 Live 音源只有一条音轨。')
             wav = unity_audio(source_path.read_bytes(), item['name'])
             with args.output.open('xb') as out:
                 out.write(wav)
             print('exported:', args.output)
             return
         streams = hca_streams(source_path)
-        if len(streams) != 1:
-            raise ValueError('multi-stream AWB needs explicit stream selection')
+        if args.track is None and len(streams) > 1:
+            raise ValueError(f'原始资源已就绪，共 {len(streams)} 条音轨。请先选择音轨。')
+        track = args.track or 1
+        if track > len(streams):
+            raise ValueError(f'音轨 {track} 不存在，该资源共有 {len(streams)} 条音轨。')
         decoder = args.game / 'GakuActors' / 'GakuActors.Vgmstream' / 'vgmstream-cli.exe'
         if not decoder.is_file():
             found = shutil.which('vgmstream-cli')
@@ -315,7 +407,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'audio.hca'
             dst = Path(tmp) / 'audio.wav'
-            src.write_bytes(streams[0])
+            src.write_bytes(streams[track - 1])
             subprocess.run([str(decoder), '-o', str(dst), str(src)], check=True)
             with args.output.open('xb') as out, dst.open('rb') as inp:
                 shutil.copyfileobj(inp, out)

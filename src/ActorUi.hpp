@@ -176,7 +176,7 @@ public:
     void Draw(const UiSnapshot& s) {
         if(!s.preLiveApplyStatus.empty())ImGui::TextWrapped("换装状态：%s",s.preLiveApplyStatus.c_str());
         if(!s.preLiveModelStatus.empty())ImGui::TextWrapped("%s",s.preLiveModelStatus.c_str());
-        ImGui::BeginDisabled(!s.admitted&&!s.freeCameraActive);
+        ImGui::BeginDisabled(!s.freeCameraCanEnable&&!s.freeCameraActive);
         if(ImGui::Button(s.freeCameraActive?"关闭自由视角":"开启自由视角"))commands.push_back({Action::FreeCamera,{},s.freeCameraActive?0:1});
         ImGui::EndDisabled();
         if(!s.freeCameraStatus.empty())ImGui::TextWrapped("%s",s.freeCameraStatus.c_str());

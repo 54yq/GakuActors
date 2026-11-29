@@ -18,6 +18,18 @@ class FreeCamera {
     LocalifyFreeCameraControl service_{};
     std::atomic_bool active_{false};
     uint64_t startPushes_{};
+    static LocalifyFreeCameraControl Provider(const GakuHostApi& host){
+        LocalifyFreeCameraControl service{};
+        if(!host.queryService)return {};
+        auto result=host.queryService(host.hostContext,"gakulocalify.free-camera-control",1,sizeof(service),&service);
+        if(result!=GAKU_OK){
+            service={};
+            result=host.queryService(host.hostContext,"gakuactors.camera-core",1,sizeof(service),&service);
+        }
+        if(result!=GAKU_OK||service.abiVersion!=1||service.structSize<sizeof(service)||!service.setEnabled||
+           !service.isEnabled||!service.protectionReady||!service.stats)return {};
+        return service;
+    }
 public:
     std::string status{"自由视角未启用"};
     void Configure(NativeApi*,const GakuHookService&,const GakuMainThreadService& main){main_=main;}
@@ -27,18 +39,24 @@ public:
     bool Enable(const GakuHostApi& host){
         if(Active())return true;
         if(!main_.isMainThread||!main_.isMainThread(main_.context)||!host.queryService){status="自由视角不可用：主线程服务缺失";return false;}
-        LocalifyFreeCameraControl service{};
-        auto result=host.queryService(host.hostContext,"gakulocalify.free-camera-control",1,sizeof(service),&service);
-        if(result!=GAKU_OK){
-            service={};
-            result=host.queryService(host.hostContext,"gakuactors.camera-core",1,sizeof(service),&service);
-        }
-        if(result!=GAKU_OK||service.abiVersion!=1||service.structSize<sizeof(service)||!service.setEnabled||!service.isEnabled||!service.protectionReady||!service.stats){
-            status="自由视角不可用：相机组件未加载";return false;
-        }
+        const auto service=Provider(host);
+        if(!service.setEnabled){status="自由视角不可用：相机组件未加载";return false;}
         if(service.setEnabled(1)!=GAKU_OK){status="自由视角不可用：相机组件未准备就绪，请检查日志";return false;}
         service_=service;uint64_t keys{},queries{};service_.stats(&keys,&queries,&startPushes_);active_.store(true,std::memory_order_release);
         status="已启用自由视角：WASD 移动，方向键转向，空格 / Ctrl 升降，Q / E 视野，F 切换模式";return true;
+    }
+    bool Available(const GakuHostApi& host)const{return Provider(host).setEnabled!=nullptr;}
+    bool ProviderActive(const GakuHostApi& host)const{
+        const auto service=Provider(host);
+        return service.isEnabled&&service.isEnabled();
+    }
+    bool DisableFromUser(const GakuHostApi& host){
+        if(Active())return Disable();
+        const auto service=Provider(host);
+        const bool ok=!service.isEnabled||!service.isEnabled()||
+            (main_.isMainThread&&main_.isMainThread(main_.context)&&service.setEnabled(0)==GAKU_OK);
+        status=ok?"自由视角已关闭":"自由视角未能关闭，请检查日志";
+        return ok;
     }
     bool Disable(){
         const bool wasActive=active_.exchange(false,std::memory_order_acq_rel);

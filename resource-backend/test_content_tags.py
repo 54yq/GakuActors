@@ -1,4 +1,3 @@
-from contextlib import closing
 import json
 import sqlite3
 from pathlib import Path
@@ -49,7 +48,7 @@ class ContentTagsTest(unittest.TestCase):
         root = self.root / 'library'
         catalog = Catalog(root)
         self.import_names(catalog, 'sud_vo_system_hski_001.acb')
-        with closing(sqlite3.connect(catalog.db)) as db, db:
+        with sqlite3.connect(catalog.db) as db:
             db.execute('DROP TABLE entry_content_tags')
             db.execute("DELETE FROM meta WHERE key='content_tags'")
         catalog = Catalog(root)

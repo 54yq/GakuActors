@@ -20,7 +20,7 @@ struct UiSnapshot {
     uint64_t poseResetRevision{};int poseResetActor{};float poseResetPosition[3]{};
     uint64_t poseResetYawRevision{};int poseResetYawActor{};float poseResetYaw{};
     bool livePauseAvailable{},livePaused{},livePauseOwned{};std::string livePauseStatus;
-    bool freeCameraActive{};std::string freeCameraStatus;
+    bool freeCameraActive{},freeCameraHandoffPending{},freeCameraCanEnable{};std::string freeCameraStatus;
     uint64_t preLiveCatalogRevision{};bool preLiveDetected{};int preLiveScene{};std::string preLiveCharacter,preLiveBody,preLiveHead,preLiveStatus,preLiveCatalogStatus,preLiveApplyStatus,preLiveModelStatus;
     std::vector<PreLiveCostume> preLiveCostumes;
     std::vector<LiveModelObservation> liveModels;bool inLive{};
