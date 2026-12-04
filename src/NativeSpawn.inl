@@ -304,7 +304,7 @@ ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool ve
             const auto bits=*static_cast<const uint32_t*>(unbox_(mask.Get()));
             if(!(bits&4u))continue;
             ++actorShaderRenderers;
-            if(!(bits&actorLayer))throw std::runtime_error("人物渲染器缺少原生人物渲染层");
+            if(!(bits&actorLayer)){char detail[96];snprintf(detail,sizeof detail," (mask=0x%08X expected=0x%08X part=%s)",bits,actorLayer,kind.c_str());throw std::runtime_error(std::string("人物渲染器缺少原生人物渲染层")+detail);}
         }
         if(verbose&&trace)Trace(("Spawn native model evidence: asset="+asset+" kind="+kind+" bone_entries="+std::to_string(bones)+" renderers="+std::to_string(rc)+" material_infos="+std::to_string(mc)+" vl_skinning="+std::to_string(skin.Get()!=nullptr)+" ready="+std::to_string(ready)).c_str());
     }
