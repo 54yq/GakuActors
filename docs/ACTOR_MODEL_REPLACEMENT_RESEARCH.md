@@ -2,6 +2,13 @@
 
 状态：MVP 实机更新后人物不可见，应用与恢复入口已紧急停用。当前人物身体、脸和头发的只读显示仍可使用。
 
+## DMM 2026-11-08 重建路径
+
+- `CampusActorManager.UpdateActorAsync` 的状态机（`0x2B36E00`）会先对已占用的索引调用 `DestroyActor`，然后调用 `CreateActor` 和 `BuildAsync`。成功返回时控制器实例会改变。`SafeUpdateActorAsync` 包装的是同一操作。因此，不能用旧实例身份确认原地替换，也不能用旧控制器作为回滚对象。
+- 拍摄的 `Photography3DPresenter.TryRebuildActorAsync` 状态机（`0x24128F0`）从设置缓存取 `PhotographyIdolSlotData`。未构建时，它加载控制器、准备 `PhotographyActor`，并恢复待机动作和前景人物绑定。已构建时，它只重新启用该槽的渲染。槽数据由 `Character`、`Costume` 和 `CostumeHead` 组成。
+- Live 的 `LivePlayerPresenter.CreateActorAsync`（`0x2819F90`）按模型索引创建控制器，`Live3DPresenter.SetActorsAsync`（`0x26FC090`）按轨道索引保存控制器。`SetupLiveBinderAsync`（`0x26FC6C0`）再创建绑定器，将人物布局、动作、道具和设备挂到演出。更改在演出中的控制器需要重建这些引用。现有入场前换装只影响下一次原生构建。
+- 插件创建的独立人物有自己的索引和描述。后续若支持此类人物的换模，可以先在空闲索引上完成新人物构建与验证，再切换插件记录和动作绑定，最后释放旧实例。
+
 ## 2026-11-15 实机故障
 
 Live 场景对实例 `-55402`、索引 `0` 应用身体 `mdl_chr_hski-cstm-0002_body` 后，游戏返回成功对象，但既有的实例或管理器索引校验失败；用户报告人物消失。日志未分别记录返回实例及索引，不足以判断究竟哪个检查失败或对象为何不可见。自动恢复因身份不匹配未执行；之后对实例 `-58786` 的另一次应用请求未出现 BEGIN，不能据此认定它被更新。不得假设后一个实例必然是原角色的替代对象。安全修复阻止后续应用及恢复，不修改已经运行的游戏进程。
