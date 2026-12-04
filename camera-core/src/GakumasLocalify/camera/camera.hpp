@@ -1,6 +1,7 @@
 #pragma once
 #include "baseCamera.hpp"
 #include "../../deps/Joystick/JoystickEvent.h"
+#include <mutex>
 
 namespace GKCamera {
     enum class CameraMode {
@@ -25,6 +26,7 @@ namespace GKCamera {
     FirstPersonRoll GetFirstPersonRoll();
 
     extern BaseCamera::Camera baseCamera;
+    extern std::mutex baseCameraMutex;
     extern UnityResolve::UnityType::Vector3 firstPersonPosOffset;
     extern UnityResolve::UnityType::Vector3 followPosOffset;
     extern int followCharaIndex;

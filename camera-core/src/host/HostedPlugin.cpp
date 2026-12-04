@@ -7,6 +7,8 @@
 #ifdef GKMS_HOSTED
 
 #include "HostedHost.hpp"
+#include "GakuCamera.h"
+#include "GakuCameraAuthority.h"
 #include "GakuDiagnostics.hpp"
 #include "HostedBridge.hpp"
 #include "CameraWriteProvider.hpp"
@@ -228,6 +230,16 @@ private:
 #ifdef GKMS_CAMERA_ONLY
 GakuStatus Activate(const GakuHostApi* host, void**) {
     if (!GkmsHosted::QueryServices(host) || !host->registerService) return GAKU_E_UNAVAILABLE;
+    // Touch gakuloader.camera / gakuloader.camera-authority early during Activate so
+    // GakuLoader's CameraRuntime gateway installs before onRuntimeReady.
+    if (host->queryService) {
+        GakuCameraServiceV1 camProbe{};
+        GakuCameraAuthorityServiceV1 authProbe{};
+        (void)host->queryService(host->hostContext, GAKU_SERVICE_CAMERA,
+            GAKU_CAMERA_VERSION, sizeof(camProbe), &camProbe);
+        (void)host->queryService(host->hostContext, GAKU_SERVICE_CAMERA_AUTHORITY,
+            GAKU_CAMERA_AUTHORITY_VERSION, sizeof(authProbe), &authProbe);
+    }
     struct CameraControl {uint32_t abiVersion,structSize;GakuStatus(*setEnabled)(uint32_t);uint32_t(*isEnabled)();uint32_t(*protectionReady)();void(*stats)(uint64_t*,uint64_t*,uint64_t*);};
     const CameraControl control{1u,sizeof(CameraControl),
         [](uint32_t enabled)->GakuStatus {
@@ -250,13 +262,50 @@ GakuStatus Activate(const GakuHostApi* host, void**) {
         },
         []()->uint32_t{return GakumasLocal::Config::enableFreeCamera?1u:0u;},
         GkmsHosted::FreeCameraShortcutBlockReady,GkmsHosted::FreeCameraShortcutBlockStats};
-    return host->registerService(host->hostContext,"gakuactors.camera-core",sizeof(control),&control);
+    const auto controlStatus = host->registerService(host->hostContext,"gakuactors.camera-core",sizeof(control),&control);
+    if (controlStatus != GAKU_OK) return controlStatus;
+    struct CameraPoseService {
+        uint32_t abiVersion, structSize;
+        uint32_t (*sampleDesiredState)(float outPos[3], float outRot[4], float* outFov, uint32_t* outMode);
+        void (*seedFromCameraState)(const float pos[3], const float rot[4], float fov);
+    };
+    const CameraPoseService poseService{
+        1u, sizeof(CameraPoseService),
+        [](float outPos[3], float outRot[4], float* outFov, uint32_t* outMode) -> uint32_t {
+            return GakumasLocal::HookMain::SampleFreeCameraState(outPos, outRot, outFov, outMode);
+        },
+        [](const float pos[3], const float rot[4], float fov) {
+            GakumasLocal::HookMain::SeedFreeCameraFromState(pos, rot, fov);
+        }
+    };
+    (void)host->registerService(host->hostContext, "gakuactors.camera-core-pose", sizeof(poseService), &poseService);
+    return GAKU_OK;
 }
 
 void RuntimeReady(void*) {
     auto& services = GkmsHosted::g_services;
-    // All plugins have registered their services by this phase. Never acquire
-    // competing targets if a Localify camera provider is already present.
+    GakuCameraServiceV1 gakuCam{};
+    GakuCameraAuthorityServiceV1 gakuAuth{};
+    const bool hasAuthority =
+        services.host.queryService(services.host.hostContext, GAKU_SERVICE_CAMERA,
+            GAKU_CAMERA_VERSION, sizeof(gakuCam), &gakuCam) == GAKU_OK &&
+        services.host.queryService(services.host.hostContext, GAKU_SERVICE_CAMERA_AUTHORITY,
+            GAKU_CAMERA_AUTHORITY_VERSION, sizeof(gakuAuth), &gakuAuth) == GAKU_OK &&
+        gakuCam.abiVersion == GAKU_CAMERA_VERSION && gakuAuth.abiVersion == GAKU_CAMERA_AUTHORITY_VERSION &&
+        gakuCam.isReady && gakuCam.isReady(gakuCam.context) != 0;
+    if (hasAuthority) {
+        if (!GkmsHosted::GameAssembly()) return;
+        if (!GakumasLocal::HookMain::StartCameraAuthorityHosted()) {
+            GkmsHosted::HostLog(GAKU_LOG_ERROR,"Camera core authority-mode init failed; free camera disabled");
+            return;
+        }
+        GakumasLocal::WinHooks::Keyboard::InstallWndProcHook();
+        g_injected.store(true,std::memory_order_release);
+        GkmsHosted::HostLog(GAKU_LOG_INFO,"Standalone camera core ready in GakuLoader Camera Authority mode (no duplicate camera hooks)");
+        return;
+    }
+    // Fallback for older hosts without GakuLoader Camera Authority:
+    // Never acquire competing targets if a Localify camera provider is already present.
     GakuLocalifyCameraWriteService existing{};
     GakuLocalifyCameraRenderService existingRender{};
     if (services.host.queryService(services.host.hostContext, GAKULOCALIFY_SERVICE_CAMERA_WRITE,

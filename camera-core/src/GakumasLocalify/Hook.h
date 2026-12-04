@@ -16,6 +16,12 @@ namespace GakumasLocal::HookMain
     void StartInjectFunctions();
     // Camera-only hosted build. Returns false if any required lease failed.
     bool StartCameraInjectFunctions();
+    // GakuLoader Camera Authority hosted mode: initializes UnityResolve and actor
+    // follow tracking without installing competing Camera/Transform hooks.
+    bool StartCameraAuthorityHosted();
+    // Sample/seed GKCamera state for Camera Authority submission and handoff.
+    unsigned int SampleFreeCameraState(float outPos[3], float outRot[4], float* outFov, unsigned int* outMode);
+    void SeedFreeCameraFromState(const float pos[3], const float rot[4], float fov);
     // Unity/asset work split out of StartInjectFunctions. Call on the Unity main
     // thread only; the hosted build queues it from onRuntimeReady.
     void StartManagedBootstrap();
