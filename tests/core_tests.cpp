@@ -252,6 +252,8 @@ int main() {
     check(SelectActorIndex([](int index){return index<10;})==-1);
     check(NativeActorLayer(-1)==0&&NativeActorLayer(0)==0x400000u);
     check(NativeActorLayer(9)==0x80000000u&&NativeActorLayer(10)==0);
+    check(NativeActorRendererMask(0x2204u,NativeActorLayer(9),"face")==0x80002204u);
+    check(NativeActorRendererMask(0x8005u,NativeActorLayer(0),"body")==0x409104u);
     ActorIdentity original{-101,0,-50,"game-original",true,true,true};
     ActorIdentity created{-102,1,-50,"gakuactors-owned",false,false,false};
     std::vector<int> originalInstances{-101};

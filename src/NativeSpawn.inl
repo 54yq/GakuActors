@@ -244,8 +244,10 @@ bool StartSpawn(const Preset& p,int reference) {
     const auto destroy=Method(objectClass_(manager),"DestroyActor",1,false,{8});
     const auto build=Method(objectClass_(primary),"BuildAsync",3,false,{0x12,0x12,0x11});
     const auto activate=Method(objectClass_(primary),"SetRendererAndCollidersActive",1,false,{2});
+    const auto initializeRenderer=On(primary,"InitializeRenderer");
     uint32_t align{};
     if(!create||!destroy||typeCode_(result_(destroy))!=1||!build||!activate||typeCode_(result_(activate))!=1||
+       !initializeRenderer||typeCode_(result_(initializeRenderer))!=1||
        ClassName(fromType_(param_(create,1)))!="UnityEngine.SceneManagement.Scene") {
         notice="独立创建、完整构建或渲染接口不匹配";return false;
     }
@@ -340,9 +342,87 @@ bool StartSpawn(const Preset& p,int reference) {
         return false;
     }
 }
-ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool verbose=true,uint32_t actorLayer=0) {
+bool UnityObjectAlive(void* object) {
+    if(!object)return false;
+    const auto method=Method(Class("UnityEngine","Object"),"op_Implicit",1,true,{0x12});
+    if(!method||typeCode_(result_(method))!=2)throw std::runtime_error("Unity 对象状态接口不匹配");
+    void* args[]{object};
+    Pin boxed(*this,Call(method,nullptr,args));
+    return boxed.Get()&&*static_cast<const bool*>(unbox_(boxed.Get()));
+}
+uint32_t RendererLayerMask(void* renderer) {
+    const auto getter=On(renderer,"get_renderingLayerMask");
+    if(!getter||typeCode_(result_(getter))!=9)throw std::runtime_error("原生渲染层类型不匹配");
+    Pin mask(*this,Call(getter,renderer));
+    if(!mask.Get())throw std::runtime_error("原生渲染层为空");
+    return *static_cast<const uint32_t*>(unbox_(mask.Get()));
+}
+void SetupSpawnRenderLayers(void* actor,int index) {
+    const uint32_t slot=NativeActorLayer(index);
+    const auto initialize=On(actor,"InitializeRenderer");
+    if(!slot||!initialize||typeCode_(result_(initialize))!=1)throw std::runtime_error("人物渲染层初始化接口不匹配");
+    // DMM 2026-11-08: InitializeRenderer handles the controller's renderer
+    // lists. Replay it after OnEnable has created the active skinning systems.
+    Call(initialize,actor);
+    void* litClass=Class("Campus.Common","CampusActorLitModel");
+    if(!litClass)throw std::runtime_error("人物光照部件类型不可用");
+    Pin litType(*this,typeObject_(classType_(litClass)));
+    if(!litType.Get())throw std::runtime_error("人物光照部件类型不可用");
+    Pin parts(*this,Call(On(actor,"GetModelPartsList"),actor));
+    int layered=0,generated=0,repaired=0;
+    for(void* part:Items(parts.Get())) {
+        const auto getComponent=Method(objectClass_(part),"GetComponent",1,false,{0x12});
+        void* args[]{litType.Get()};
+        if(UnityObjectAlive(Call(getComponent,part,args)))continue;
+        const auto kind=Text(part,"get_partsId");
+        Pin skin(*this,FieldObject(part,"skinningModel"));
+        const auto skinType=ClassName(skin.Get()?objectClass_(skin.Get()):nullptr);
+        const bool usesGeneratedRenderer=skinType=="VL.FaceSystem.VLActorFaceModel"||skinType=="VL.ActorMesh.VLActorSkinningModel";
+        // VLActorFaceModel.Setup and VLActorSkinningModel.Setup create a
+        // MeshRenderer from a serialized mask or the source renderer's mask.
+        // The generated renderer can sit outside the part's collected list.
+        void* skinRenderer=nullptr;
+        Pin system(*this,usesGeneratedRenderer?ActorRigMember(skin.Get(),"_system","VL.ActorMesh","VLActorSkinningSystem"):nullptr);
+        if(usesGeneratedRenderer) {
+            skinRenderer=ActorRigMember(system.Get(),"_renderer","UnityEngine","MeshRenderer");
+            if(!UnityObjectAlive(skinRenderer))throw std::runtime_error("原生蒙皮渲染器尚未就绪");
+            const auto before=RendererLayerMask(skinRenderer);
+            const auto desired=NativeActorRendererMask(before,slot,kind);
+            ++generated;
+            if(before!=desired) {
+                const auto setter=Method(objectClass_(skinRenderer),"set_renderingLayerMask",1,false,{9});
+                if(!setter||typeCode_(result_(setter))!=1)throw std::runtime_error("原生蒙皮渲染层写入接口不匹配");
+                uint32_t mask=desired;void* maskArgs[]{&mask};Call(setter,skinRenderer,maskArgs);
+                ++repaired;
+                char detail[135]{};
+                snprintf(detail,sizeof(detail),"Spawn native skinning layer: part=%s before=0x%08X after=0x%08X",
+                    kind.c_str(),before,RendererLayerMask(skinRenderer));
+                Trace(detail);
+            }
+        }
+        Pin renderers(*this,FieldObject(part,"renderers"));
+        auto items=Items(renderers.Get());
+        if(skinRenderer&&std::find(items.begin(),items.end(),skinRenderer)==items.end())items.push_back(skinRenderer);
+        for(void* renderer:items) {
+            if(!UnityObjectAlive(renderer))continue;
+            const auto mask=RendererLayerMask(renderer);
+            if(renderer!=skinRenderer&&!(mask&ActorShaderLayer))continue;
+            const auto expected=NativeActorRendererMask(0,slot,kind);
+            if((mask&expected)!=expected) {
+                char detail[128]{};
+                snprintf(detail,sizeof(detail)," (mask=0x%08X expected=0x%08X part=%s)",mask,expected,kind.c_str());
+                throw std::runtime_error(std::string("人物渲染器缺少原生人物渲染层")+detail);
+            }
+            ++layered;
+        }
+    }
+    char detail[150]{};
+    snprintf(detail,sizeof(detail),"Spawn native render layers: index=%d layer=0x%08X actor_shader_renderers=%d skinning_renderers=%d repaired=%d",
+        index,slot,layered,generated,repaired);
+    Trace(detail);
+}
+ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool verbose=true) {
     ModelReadiness m;m.buildSuccess=Bool(actor,"get_IsBuildSuccess");m.rendererActive=Bool(actor,"IsRendererActive");
-    int actorShaderRenderers=0;
     Pin parts(*this,Call(On(actor,"GetModelPartsList"),actor));
     for(void* part:Items(parts.Get())) {
         ++m.parts;const auto asset=Text(part,"get_assetName"),kind=Text(part,"get_partsId");
@@ -356,19 +436,8 @@ ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool ve
         const bool ready=bones>0&&Bool(part,"get_rendererActive");
         m.bodyPart|=kind=="body"&&asset==expected.body&&ready;m.facePart|=kind=="face"&&asset==expected.face&&ready;m.hairPart|=kind=="hair"&&asset==expected.hair&&ready;
         m.nativeBones+=bones;m.nativeMaterials+=mc;m.nativeRenderers+=rc+(skin.Get()?1:0);
-        if(actorLayer)for(void* renderer:Items(renderers.Get())) {
-            const auto getter=On(renderer,"get_renderingLayerMask");
-            if(!getter||typeCode_(result_(getter))!=9)throw std::runtime_error("原生渲染层类型不匹配");
-            Pin mask(*this,Call(getter,renderer));
-            if(!mask.Get())throw std::runtime_error("原生渲染层为空");
-            const auto bits=*static_cast<const uint32_t*>(unbox_(mask.Get()));
-            if(!(bits&4u))continue;
-            ++actorShaderRenderers;
-            if(!(bits&actorLayer)){char detail[96];snprintf(detail,sizeof detail," (mask=0x%08X expected=0x%08X part=%s)",bits,actorLayer,kind.c_str());throw std::runtime_error(std::string("人物渲染器缺少原生人物渲染层")+detail);}
-        }
         if(verbose&&trace)Trace(("Spawn native model evidence: asset="+asset+" kind="+kind+" bone_entries="+std::to_string(bones)+" renderers="+std::to_string(rc)+" material_infos="+std::to_string(mc)+" vl_skinning="+std::to_string(skin.Get()!=nullptr)+" ready="+std::to_string(ready)).c_str());
     }
-    if(actorLayer)Trace(("Spawn native render layers: layer="+std::to_string(actorLayer)+" actor_shader_renderers="+std::to_string(actorShaderRenderers)).c_str());
     return m;
 }
 void PollSpawn() {
@@ -422,12 +491,13 @@ void PollSpawn() {
         const auto activate=Method(objectClass_(actor.Get()),"SetRendererAndCollidersActive",1,false,{2});
         if(!activate||typeCode_(result_(activate))!=1)throw std::runtime_error("原生渲染器和碰撞器接口不匹配");
         bool active=true;void* args[]{&active};Call(activate,actor.Get(),args);
+        SetupSpawnRenderLayers(actor.Get(),current.index);
         const auto registered=RegisteredActorControllers();
         if(std::count(registered.begin(),registered.end(),actor.Get())!=1)throw std::runtime_error("人物未注册到原生渲染控制器列表");
         const auto reset=ActorResetMethod(actor.Get());
         if(!reset)throw std::runtime_error("原生人物动画与物理未就绪");
         Call(reset,actor.Get());
-        const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested,true,NativeActorLayer(current.index));std::string error;
+        const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested);std::string error;
         if(!ValidateModelReadiness(evidence,error))throw std::runtime_error(error);
         // The motion plugin identifies active actors from the face model or
         // the GameObject name. Use the actual built face, not preset category.

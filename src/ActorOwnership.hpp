@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 namespace GakuActors {
 // DMM 2026-11-08: CampusActorController.InitializeRenderer assigns dedicated
@@ -10,6 +11,13 @@ namespace GakuActors {
 inline constexpr int NativeActorLayerCount=10;
 inline constexpr uint32_t NativeActorLayer(int index) {
     return index>=0&&index<NativeActorLayerCount?0x400000u<<index:0;
+}
+// DMM 2026-11-08: InitializeRenderer combines the actor-shader bit with
+// VLActorGBuffer's rendering and filtering bits for the part.
+inline constexpr uint32_t ActorShaderLayer=0x4u;
+inline constexpr uint32_t NativeActorRendererMask(uint32_t authored,uint32_t slot,std::string_view part) {
+    const uint32_t partLayers=part=="face"?0x2200u:part=="hair"?0x4400u:0x1100u;
+    return (authored&~1u)|ActorShaderLayer|partLayers|slot;
 }
 
 template<class IsOccupied>
