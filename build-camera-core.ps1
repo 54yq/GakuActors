@@ -10,7 +10,8 @@ $ErrorActionPreference='Stop'
 $repo=$PSScriptRoot
 $output=[IO.Path]::GetFullPath($OutputRoot)
 New-Item -ItemType Directory -Path $output -Force | Out-Null
-& $Cmake -S (Join-Path $repo 'camera-core/hosted') -B $output -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_GENERATOR_INSTANCE=$VisualStudio" "-DCMAKE_TOOLCHAIN_FILE=$ConanToolchain" "-DLOCALIFY_ARTIFACT_ROOT=$output/artifacts"
+$generator = if($VisualStudio -match '\\18(\\|$)'){'Visual Studio 18 2026'}else{'Visual Studio 17 2022'}
+& $Cmake -S (Join-Path $repo 'camera-core/hosted') -B $output -G $generator -A x64 "-DCMAKE_GENERATOR_INSTANCE=$VisualStudio" "-DCMAKE_TOOLCHAIN_FILE=$ConanToolchain" "-DLOCALIFY_ARTIFACT_ROOT=$output/artifacts"
 if($LASTEXITCODE -ne 0){throw 'Camera core CMake configuration failed.'}
 & $Cmake --build $output --config Release --target GakuActors --parallel 4
 if($LASTEXITCODE -ne 0){throw 'Integrated GakuActors build failed.'}

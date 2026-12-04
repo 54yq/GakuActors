@@ -147,6 +147,7 @@ bool SafeSceneTarget(void* target) {
     return false;
 }
 int ActiveSceneHandle() {
+    if(!Ready())return 0;
     if(!activeSceneMethod_)activeSceneMethod_=Method(Class("UnityEngine.SceneManagement","SceneManager"),"GetActiveScene",0,true);
     Pin scene(*this,Call(activeSceneMethod_));if(!scene.Get())return 0;
     uint32_t align{};if(valueSize_(objectClass_(scene.Get()),&align)!=4)throw std::runtime_error("Scene 布局不匹配");
