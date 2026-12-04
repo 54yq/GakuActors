@@ -15,7 +15,7 @@ set(LOCALIFY_ARTIFACT_ROOT "${ROOT}/build" CACHE PATH "Local output root; never 
 option(LOCALIFY_USE_VENDORED_SDK "Build Hosted against the checked-in SDK snapshot" ON)
 set(LOCALIFY_LOADER_SDK_DIR "" CACHE PATH "Optional explicit GakuLoader include directory")
 if(LOCALIFY_LOADER_SDK_DIR)
-    foreach(header GakuPlugin.h GakuPaths.h GakuLanguage.h GakuLifecycle.h)
+    foreach(header GakuPlugin.h GakuPaths.h GakuLanguage.h GakuLifecycle.h GakuCamera.h GakuCameraAuthority.h)
         if(NOT EXISTS "${LOCALIFY_LOADER_SDK_DIR}/${header}")
             message(FATAL_ERROR "Selected Loader SDK missing ${header}")
         endif()
