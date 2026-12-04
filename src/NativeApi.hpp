@@ -74,13 +74,13 @@ class NativeApi {
     struct PoseBaseline {int instance{},scene{},index{},placement{};std::string unique;float position[3]{},rotation[4]{};};
     std::vector<PoseBaseline> poseBaselines_;
     struct Pending {
-        bool active{},cancelled{};
+        bool active{},cancelled{},cleanupDispose{true};
         void* task{},*awaiter{},*cancellation{},*resultClass{};
         ActorLease lease;ModelAssets requested;
         std::string displayName,initialUnique,failure;
         std::vector<ActorIdentity> baseline;
         float position[3]{},rotation[4]{0,0,0,1};
-        std::chrono::steady_clock::time_point started,cleanupRetryAt;
+        std::chrono::steady_clock::time_point started,cancelledAt,cleanupRetryAt;
     } pending_;
     struct ModelEdit {
         bool active{},restoring{},cancelled{};

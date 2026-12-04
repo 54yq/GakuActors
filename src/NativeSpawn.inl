@@ -150,6 +150,7 @@ void Fault(const std::string& reason) {
 void CancelPending() {
     if(!pending_.active||pending_.cancelled)return;
     pending_.cancelled=true;
+    pending_.cancelledAt=std::chrono::steady_clock::now();
     if(pending_.cancellation) {
         void* source=handleTarget_(pending_.cancellation);if(source)Call(On(source,"Cancel"),source);
     }
@@ -188,7 +189,7 @@ bool ReleaseLease(const ActorLease& lease,const std::string* initialUnique=nullp
         if(Int(a,"GetInstanceID")==lease.identity.instance)return false;
     Trace("Cleanup confirmed: owned instance already absent; no destruction invoked");return true;
 }
-void FinishFailedSpawn(const std::string& reason) {
+void FinishFailedSpawn(const std::string& reason,bool dispose=true) {
     const auto& lease=pending_.lease;
     bool released=false;
     try {
@@ -212,6 +213,7 @@ void FinishFailedSpawn(const std::string& reason) {
         try {owned=ResolveLease(lease,&pending_.initialUnique)!=nullptr;}catch(...) {}
         if(owned) {
             pending_.failure=reason;
+            pending_.cleanupDispose=dispose;
             pending_.cleanupRetryAt=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
             notice="独立人物释放失败，正在重试："+std::string(e.what());
             Trace(("Spawn cleanup RETRY: "+std::string(e.what())).c_str());
@@ -221,7 +223,7 @@ void FinishFailedSpawn(const std::string& reason) {
     const int instance=lease.identity.instance;
     const bool cancelled=pending_.cancelled;
     if(released&&instance)std::erase_if(owned_,[&](const auto& actor){return actor.identity.instance==instance;});
-    DropPending();
+    DropPending(dispose);
     if(!released) {
         Fault("无法确认失败构建的独立实例归属："+reason);
         return;
@@ -337,7 +339,7 @@ bool StartSpawn(const Preset& p,int reference) {
         if(pending_.task) {
             notice=e.what();
         } else {
-            FinishFailedSpawn(e.what());
+            FinishFailedSpawn(e.what(),!buildInvoked);
         }
         return false;
     }
@@ -442,10 +444,11 @@ ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool ve
 }
 void PollSpawn() {
     if(!pending_.active)return;
+    const auto now=std::chrono::steady_clock::now();
     if(!pending_.failure.empty()) {
-        if(std::chrono::steady_clock::now()>=pending_.cleanupRetryAt) {
+        if(now>=pending_.cleanupRetryAt) {
             const auto reason=pending_.failure;
-            FinishFailedSpawn(reason);
+            FinishFailedSpawn(reason,pending_.cleanupDispose);
         }
         return;
     }
@@ -461,7 +464,11 @@ void PollSpawn() {
         void* awaiter=handleTarget_(pending_.awaiter);if(!awaiter)throw std::runtime_error("构建观察对象已丢失");
         complete=Bool(awaiter,"get_IsCompleted");
         if(!complete) {
-            if(!pending_.cancelled&&std::chrono::steady_clock::now()-pending_.started>std::chrono::seconds(60)){
+            if(pending_.cancelled&&now-pending_.cancelledAt>std::chrono::seconds(5)){
+                // The cancellation token can still be held by native work.
+                // Retire only the verified controller and leave the source undisposed.
+                FinishFailedSpawn("构建取消后未返回",false);
+            } else if(!pending_.cancelled&&now-pending_.started>std::chrono::seconds(60)){
                 CancelPending();notice="构建超时，等待取消完成";Trace("Spawn isolated TIMEOUT: cancellation requested");
             }
             return;
@@ -510,8 +517,12 @@ void PollSpawn() {
         Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" native_rig=1 render_registered=1 existing_actors_preserved=1").c_str());
         notice="独立人物已完成原生构建并显示在参考主角色位置；动作绑定仍需在动作插件中操作";DropPending();
     }catch(const std::exception& e) {
-        if(!complete)try {CancelPending();}catch(...) {}
-        FinishFailedSpawn(e.what());
+        if(complete)FinishFailedSpawn(e.what());
+        else if(!pending_.cancelled) {
+            try {CancelPending();}catch(...) {}
+            notice=e.what();
+            Trace(("Spawn observation failed; cancellation requested: "+notice).c_str());
+        } else if(now-pending_.cancelledAt>std::chrono::seconds(5))FinishFailedSpawn(e.what(),false);
     }
 }
 bool RemoveActor(int instance) {
