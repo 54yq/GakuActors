@@ -73,6 +73,35 @@ void SetPose(void* actor,const float* position,const float* rotation) {
     if(!p||!r||valueSize_(fromType_(param_(p,0)),&align)!=12||valueSize_(fromType_(param_(r,0)),&align)!=16)throw std::runtime_error("角色位置参数不匹配");
     void* pa[]{const_cast<float*>(position)},*ra[]{const_cast<float*>(rotation)};Call(p,t,pa);Call(r,t,ra);
 }
+void* ActorRigMember(void* object,const char* name,const char* ns,const char* type) {
+    if(!object||!fieldValue_)return nullptr;
+    const auto field=FindField(objectClass_(object),name);
+    void* expected=Class(ns,type);
+    if(!field||!expected||fromType_(fieldType_(field))!=expected)return nullptr;
+    return fieldValue_(field,object);
+}
+const void* ActorResetMethod(void* actor) {
+    // DMM 2026-11-08: CampusActorController.ResetModel uses the active
+    // animation extension's rig. This is also the game call used by GakuBurstBridge.
+    Pin animation(*this,ActorRigMember(actor,"_actorAnimation","Campus.Common","CampusActorAnimation"));
+    Pin rig(*this,ActorRigMember(animation.Get(),"_actorAnimationRig","ActorAnimation","CampusActorAnimationRig"));
+    Pin builder(*this,ActorRigMember(animation.Get(),"_builder","ActorAnimation","CampusActorAnimationBuilder"));
+    const auto reset=On(actor,"ResetModel");
+    return rig.Get()&&builder.Get()&&reset&&typeCode_(result_(reset))==1?reset:nullptr;
+}
+void SetPoseAndReset(void* actor,const float* position,const float* rotation,
+                     const float* oldPosition,const float* oldRotation) {
+    const auto reset=ActorResetMethod(actor);
+    if(!reset)throw std::runtime_error("人物原生动画尚未就绪，未修改位置或朝向");
+    try {
+        SetPose(actor,position,rotation);
+        Call(reset,actor);
+    } catch(...) {
+        try {SetPose(actor,oldPosition,oldRotation);}catch(...) {Trace("Actor pose rollback failed");}
+        throw;
+    }
+    Trace(("Actor native ResetModel: instance="+std::to_string(Int(actor,"GetInstanceID"))).c_str());
+}
 void SetActorActive(void* actor,bool active) {
     void* go=GameObject(actor);void* args[]{&active};Call(Method(objectClass_(go),"SetActive",1,false,{2}),go,args);
 }
@@ -322,7 +351,7 @@ bool MoveActor(int instance,const float* position) {
     if(it==owned_.end())return RejectMutation("unowned move");
     for(size_t i=0;i<3;++i)if(!std::isfinite(position[i])||std::fabs(position[i])>10000)return false;
     void* actor=ResolveLease(*it);if(!actor){Fault("定位时无法确认独立人物的当前身份");return false;}
-    float old[3],rotation[4];Pose(actor,old,rotation);SetPose(actor,position,rotation);return true;
+    float old[3],rotation[4];Pose(actor,old,rotation);SetPoseAndReset(actor,position,rotation,old,rotation);return true;
 }
 
 bool ResetActorPosition(int instance) {
@@ -341,7 +370,7 @@ bool TurnActor(int instance,float degrees,bool absolute=false) {
     if(absolute)degrees-=std::atan2(2.0f*(q[3]*q[1]+q[0]*q[2]),1.0f-2.0f*(q[1]*q[1]+q[2]*q[2]))*57.29577951308232f;
     const float half=degrees*0.008726646259971648f,c=std::cos(half),s=std::sin(half);
     const float turned[4]{c*q[0]+s*q[2],c*q[1]+s*q[3],c*q[2]-s*q[0],c*q[3]-s*q[1]};
-    SetPose(actor,position,turned);notice="人物朝向已调整";return true;
+    SetPoseAndReset(actor,position,turned,position,q);notice="人物朝向已调整";return true;
 }
 
 // Position controls for a roster snapshot. A fresh scene/index/unique-id
@@ -372,7 +401,8 @@ bool MoveSceneActor(const SceneActor& expected,const float* position) {
     if(Faulted()||Busy()||!position){notice="人物操作繁忙或被锁定";return false;}
     for(size_t i=0;i<3;++i)if(!std::isfinite(position[i])||std::fabs(position[i])>10000){notice="位置数值无效";return false;}
     void* actor=ResolveScenePoseActor(expected);if(!actor){notice="人物身份或场景已变化，请重新扫描";return false;}
-    CaptureScenePoseBaseline(expected,actor);float old[3],rotation[4];Pose(actor,old,rotation);SetPose(actor,position,rotation);notice="人物位置已提交";return true;
+    CaptureScenePoseBaseline(expected,actor);float old[3],rotation[4];Pose(actor,old,rotation);
+    SetPoseAndReset(actor,position,rotation,old,rotation);notice="人物位置已提交";return true;
 }
 bool ResetSceneActor(const SceneActor& expected,float* target=nullptr) {
     if(Faulted()||Busy()){notice="人物操作繁忙或被锁定";return false;}
@@ -380,8 +410,10 @@ bool ResetSceneActor(const SceneActor& expected,float* target=nullptr) {
     if(!CaptureScenePoseBaseline(expected,actor))return false;
     const auto it=std::find_if(poseBaselines_.begin(),poseBaselines_.end(),[&](const auto& b){return b.instance==expected.instance&&b.scene==expected.scene&&b.index==expected.actorIndex&&b.unique==expected.uniqueId;});
     if(it==poseBaselines_.end())return false;
+    float current[3],rotation[4];Pose(actor,current,rotation);
+    SetPoseAndReset(actor,it->position,rotation,current,rotation);
     if(target)std::memcpy(target,it->position,sizeof(it->position));
-    float current[3],rotation[4];Pose(actor,current,rotation);SetPose(actor,it->position,rotation);notice="人物位置已重置";return true;
+    notice="人物位置已重置";return true;
 }
 bool ResetSceneActorRotation(const SceneActor& expected,float* target=nullptr) {
     if(Faulted()||Busy()){notice="人物操作繁忙或被锁定";return false;}
@@ -389,8 +421,10 @@ bool ResetSceneActorRotation(const SceneActor& expected,float* target=nullptr) {
     if(!CaptureScenePoseBaseline(expected,actor))return false;
     const auto it=std::find_if(poseBaselines_.begin(),poseBaselines_.end(),[&](const auto& b){return b.instance==expected.instance&&b.scene==expected.scene&&b.index==expected.actorIndex&&b.unique==expected.uniqueId;});
     if(it==poseBaselines_.end())return false;
+    float position[3],rotation[4];Pose(actor,position,rotation);
+    SetPoseAndReset(actor,position,it->rotation,position,rotation);
     if(target)std::memcpy(target,it->rotation,sizeof(it->rotation));
-    float position[3],rotation[4];Pose(actor,position,rotation);SetPose(actor,position,it->rotation);notice="人物朝向已重置";return true;
+    notice="人物朝向已重置";return true;
 }
 bool TurnSceneActor(const SceneActor& expected,float degrees,bool absolute) {
     if(Faulted()||Busy()||!std::isfinite(degrees)||std::fabs(degrees)>360){notice="人物操作繁忙或朝向数值无效";return false;}
@@ -399,5 +433,5 @@ bool TurnSceneActor(const SceneActor& expected,float degrees,bool absolute) {
     if(absolute)degrees-=std::atan2(2.0f*(q[3]*q[1]+q[0]*q[2]),1.0f-2.0f*(q[1]*q[1]+q[2]*q[2]))*57.29577951308232f;
     const float half=degrees*0.008726646259971648f,c=std::cos(half),s=std::sin(half);
     const float turned[4]{c*q[0]+s*q[2],c*q[1]+s*q[3],c*q[2]-s*q[0],c*q[3]-s*q[1]};
-    SetPose(actor,position,turned);notice="人物朝向已提交";return true;
+    SetPoseAndReset(actor,position,turned,position,q);notice="人物朝向已提交";return true;
 }
