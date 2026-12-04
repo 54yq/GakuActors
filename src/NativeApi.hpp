@@ -71,7 +71,7 @@ class NativeApi {
         std::vector<std::string> samples;
     } resourceScan_;
     std::vector<ActorLease> owned_;
-    struct PoseBaseline {int instance{},scene{},index{};std::string unique;float position[3]{},rotation[4]{};};
+    struct PoseBaseline {int instance{},scene{},index{},placement{};std::string unique;float position[3]{},rotation[4]{};};
     std::vector<PoseBaseline> poseBaselines_;
     struct Pending {
         bool active{},cancelled{};
@@ -93,6 +93,7 @@ class NativeApi {
     std::vector<void*> frameRoots_;
     struct PreLivePending {void* list{},*original{},*replacement{},*fixed{},*task{};bool active{};} preLivePending_;
     int admittedScene_{};
+    bool photoPose_{};
     struct ResourceLease {
         void* handle{};void* ownerHandle{};int instance{},owner{},scene{};
         uint64_t generation{};SceneResourceKind kind{};bool original{},written{};
@@ -399,15 +400,20 @@ public:
         Pin scene(*this,Call(On(go,"get_scene"),go));
         ActorScene out;out.handle=SceneOf(go);out.owner=Text(scene.Get(),"get_name");out.active=ActiveSceneName();return out;
     }
-    void SetAdmittedScene(int scene){if(scene!=admittedScene_){poseBaselines_.clear();if(modelEdit_.original&&!modelEdit_.active)DropModelEdit();}admittedScene_=scene;}
+    void SetAdmittedScene(int scene,bool photo=false){
+        if(scene!=admittedScene_||photo!=photoPose_){poseBaselines_.clear();if(modelEdit_.original&&!modelEdit_.active)DropModelEdit();}
+        admittedScene_=scene;photoPose_=photo;
+    }
     int PerformanceScene()const{return admittedScene_;}
-    void Pose(void* actor,float* position,float* rotation) {
-        void* transform=Call(On(actor,"get_transform"),actor);
-        void* p=Call(On(transform,"get_position"),transform);
-        void* r=Call(On(transform,"get_rotation"),transform);
+    void TransformPose(void* transform,float* position,float* rotation,bool local=false) {
+        Pin p(*this,Call(On(transform,local?"get_localPosition":"get_position"),transform));
+        Pin r(*this,Call(On(transform,local?"get_localRotation":"get_rotation"),transform));
         uint32_t a{};
-        if(!p||!r||valueSize_(objectClass_(p),&a)!=12||valueSize_(objectClass_(r),&a)!=16)throw std::runtime_error("角色位置结构不匹配");
-        std::memcpy(position,unbox_(p),12);std::memcpy(rotation,unbox_(r),16);
+        if(!p.Get()||!r.Get()||valueSize_(objectClass_(p.Get()),&a)!=12||valueSize_(objectClass_(r.Get()),&a)!=16)throw std::runtime_error("角色位置结构不匹配");
+        std::memcpy(position,unbox_(p.Get()),12);std::memcpy(rotation,unbox_(r.Get()),16);
+    }
+    void Pose(void* actor,float* position,float* rotation) {
+        TransformPose(Call(On(actor,"get_transform"),actor),position,rotation);
     }
     std::vector<SceneActor> ScanScene() {
         std::vector<SceneActor> result;const int scene=PerformanceScene();
@@ -615,6 +621,7 @@ public:
         return model;
     }
     #include "NativeSpawn.inl"
+    #include "NativePhotoPlacement.inl"
     #include "NativeModelEdit.inl"
     #include "NativeLiveBindingDiagnostics.inl"
     #include "NativeLiveControl.inl"

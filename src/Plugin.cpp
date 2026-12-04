@@ -427,7 +427,7 @@ static void TickImpl(void* context,float) {
         if(s.previewScene&&s.native.ActiveSceneHandle()!=s.previewScene){
             s.previewScene=0;next.resources.clear();next.activeSceneName.clear();next.resourceStatus.clear();
         }
-        s.native.SetAdmittedScene(currentScene);
+        s.native.SetAdmittedScene(currentScene,next.admitted&&!next.inLive);
         if(!next.inLive||s.livePauseScene!=currentScene){s.ownsLivePause=false;s.livePauseOwner=0;s.livePauseScene=currentScene;next.livePauseAvailable=false;next.livePaused=false;next.livePauseOwned=false;s.nextLivePauseObserve={};}
         const auto desktopSeen=s.desktopUiSeenMs.load(std::memory_order_acquire),desktopNow=MonotonicMs();
         const bool observingDesktop=desktopSeen&&desktopNow>=desktopSeen&&desktopNow-desktopSeen<=3000;
@@ -697,37 +697,36 @@ static void TickImpl(void* context,float) {
                 }
                 float before[3]{},rotationBefore[4]{};
                 if(!s.native.ReadScenePose(*actor,before,rotationBefore)) {s.native.notice="人物身份已变化，请重新扫描";Log(s,std::string("Pose BLOCKED op=")+operation+" instance="+std::to_string(command.instance)+" reason=identity-mismatch",GAKU_LOG_WARNING);break;}
-                bool ok=false;float resetTarget[3]{},resetRotation[4]{};
+                bool ok=false;float resetTarget[3]{},targetRotation[4]{};
                 if(command.action==Action::Move)ok=s.native.MoveSceneActor(*actor,command.position);
-                else if(command.action==Action::ResetPosition)ok=s.native.ResetSceneActor(*actor,resetTarget);
-                else if(command.action==Action::ResetYaw)ok=s.native.ResetSceneActorRotation(*actor,resetRotation);
-                else ok=s.native.TurnSceneActor(*actor,command.degrees,command.action==Action::SetYaw);
+                else if(command.action==Action::ResetPosition)ok=s.native.ResetSceneActor(*actor,false,resetTarget);
+                else if(command.action==Action::ResetYaw)ok=s.native.ResetSceneActor(*actor,true,targetRotation);
+                else ok=s.native.TurnSceneActor(*actor,command.degrees,command.action==Action::SetYaw,targetRotation);
                 float after[3]{},rotationAfter[4]{};const bool readback=ok&&s.native.ReadScenePose(*actor,after,rotationAfter);
                 bool matches=readback;
                 if(readback&&(command.action==Action::Move||command.action==Action::ResetPosition)) {
                     const float* target=command.action==Action::Move?command.position:resetTarget;
                     for(int i=0;i<3;++i)if(std::fabs(after[i]-target[i])>0.01f)matches=false;
-                } else if(readback&&command.action==Action::ResetYaw) {
-                    double dot=0;for(int i=0;i<4;++i)dot+=resetRotation[i]*rotationAfter[i];matches=std::fabs(std::fabs(dot)-1.0)<0.001;
-                } else if(readback&&(command.action==Action::Turn||command.action==Action::SetYaw)) {
-                    const float* q=rotationBefore;float degrees=command.degrees;
-                    if(command.action==Action::SetYaw)degrees-=std::atan2(2.0f*(q[3]*q[1]+q[0]*q[2]),1.0f-2.0f*(q[1]*q[1]+q[2]*q[2]))*57.2957795f;
-                    const float half=degrees*0.00872664626f,c=std::cos(half),sn=std::sin(half);
-                    const float expected[4]{c*q[0]+sn*q[2],c*q[1]+sn*q[3],c*q[2]-sn*q[0],c*q[3]-sn*q[1]};
-                    double dot=0;for(int i=0;i<4;++i)dot+=expected[i]*rotationAfter[i];matches=std::fabs(std::fabs(dot)-1.0)<0.001;
+                } else if(readback) {
+                    double dot=0;for(int i=0;i<4;++i)dot+=targetRotation[i]*rotationAfter[i];matches=std::fabs(std::fabs(dot)-1.0)<0.001;
                 }
                 const float* requestedPosition=command.action==Action::ResetPosition?resetTarget:command.position;
                 char buffer[700]{};std::snprintf(buffer,sizeof(buffer),"Pose op=%s instance=%d scene=%d owned=%d requested_pos=(%.3f,%.3f,%.3f) degrees=%.2f before=(%.3f,%.3f,%.3f) after=(%.3f,%.3f,%.3f) quat=(%.4f,%.4f,%.4f,%.4f) submitted=%d readback=%d matched=%d",operation,actor->instance,actor->scene,actor->owned?1:0,requestedPosition[0],requestedPosition[1],requestedPosition[2],command.degrees,before[0],before[1],before[2],after[0],after[1],after[2],rotationAfter[0],rotationAfter[1],rotationAfter[2],rotationAfter[3],ok?1:0,readback?1:0,matches?1:0);
                 if(logMove||!ok||!matches)Log(s,buffer,ok&&matches?GAKU_LOG_INFO:GAKU_LOG_WARNING);
                 if(ok&&!matches)s.native.notice="人物变换未通过回读，请查看日志";
+                if(readback) {
+                    // Publish the readback with its reset acknowledgement, even
+                    // when the next periodic roster scan is still pending.
+                    std::copy_n(after,3,actor->position);
+                    std::copy_n(rotationAfter,4,actor->rotation);
+                }
                 if(command.action==Action::ResetPosition&&matches) {
                     next.poseResetActor=actor->instance;
                     std::memcpy(next.poseResetPosition,after,sizeof(after));
                     ++next.poseResetRevision;
                 }
                 if(command.action==Action::ResetYaw&&matches) {
-                    SceneActor resetActor=*actor;std::memcpy(resetActor.rotation,rotationAfter,sizeof(rotationAfter));
-                    const auto yaw=desktop_protocol::ActorYaw(resetActor);
+                    const auto yaw=desktop_protocol::ActorYaw(*actor);
                     if(yaw.is_number()){next.poseResetYawActor=actor->instance;next.poseResetYaw=static_cast<float>(yaw.get<double>());++next.poseResetYawRevision;}
                 }
                 if(readback) {
