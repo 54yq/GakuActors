@@ -3869,6 +3869,89 @@ namespace GakumasLocal::HookMain {
         Log::Info("Plugin init finished.");
         return ret;
     }
+
+#ifdef GKMS_HOSTED
+    bool StartCameraAuthorityHosted() {
+        auto il2cpp_module = GetModuleHandle("GameAssembly.dll");
+        if (!il2cpp_module) {
+            Log::ErrorFmt("GameAssembly.dll not loaded.");
+            return false;
+        }
+        UnityResolve::Init(il2cpp_module, UnityResolve::Mode::Il2Cpp, Config::lazyInit);
+        if (!GkmsHosted::RegisterActorEntryBefore("gakuactors.camera-follow", &HookMain::HostedActorEntryBefore)) {
+            Log::ErrorFmt("StartCameraAuthorityHosted: actor entry registration failed");
+            return false;
+        }
+        return true;
+    }
+#endif
+
+    unsigned int SampleFreeCameraState(float outPos[3], float outRot[4], float* outFov, unsigned int* outMode) {
+        if (!outPos || !outRot || !outFov || !outMode) return 0u;
+        std::lock_guard<std::mutex> lock(GKCamera::baseCameraMutex);
+        const auto mode = GKCamera::GetCameraMode();
+        *outMode = static_cast<unsigned int>(mode);
+        UnityResolve::UnityType::Vector3 pos{};
+        UnityResolve::UnityType::Vector3 forward{};
+        switch (mode) {
+        case GKCamera::CameraMode::FIRST_PERSON: {
+            pos = GKCamera::CalcFirstPersonPosition(cachePosition, cacheForward, GKCamera::firstPersonPosOffset);
+            forward = cacheForward;
+        } break;
+        case GKCamera::CameraMode::FOLLOW: {
+            const auto lookAt = GKCamera::CalcFollowModeLookAt(cachePosition, GKCamera::followPosOffset, true);
+            pos = GKCamera::CalcPositionFromLookAt(lookAt, GKCamera::followPosOffset);
+            forward = UnityResolve::UnityType::Vector3(lookAt.x - pos.x, lookAt.y - pos.y, lookAt.z - pos.z);
+        } break;
+        case GKCamera::CameraMode::FREE:
+        default: {
+            pos = GKCamera::baseCamera.GetPos();
+            const auto lookAt = GKCamera::baseCamera.GetLookAt();
+            forward = UnityResolve::UnityType::Vector3(lookAt.x - pos.x, lookAt.y - pos.y, lookAt.z - pos.z);
+        } break;
+        }
+        UnityResolve::UnityType::Quaternion q{};
+        if (!TryLookRotationQuat(forward, UnityResolve::UnityType::Vector3(0.0f, 1.0f, 0.0f), &q)) {
+            return 0u;
+        }
+        outPos[0] = pos.x;
+        outPos[1] = pos.y;
+        outPos[2] = pos.z;
+        outRot[0] = q.x;
+        outRot[1] = q.y;
+        outRot[2] = q.z;
+        outRot[3] = q.w;
+        *outFov = GKCamera::baseCamera.fov;
+        return 1u;
+    }
+
+    void SeedFreeCameraFromState(const float pos[3], const float rot[4], float fov) {
+        if (!pos || !rot) return;
+        const float x = rot[0], y = rot[1], z = rot[2], w = rot[3];
+        const float fx = 2.0f * (x * z + w * y);
+        const float fy = 2.0f * (y * z - w * x);
+        const float fz = 1.0f - 2.0f * (x * x + y * y);
+        const float lenSq = fx * fx + fy * fy + fz * fz;
+        if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]) ||
+            !std::isfinite(lenSq) || lenSq < 1e-8f) {
+            return;
+        }
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        const float ux = fx * invLen;
+        const float uy = std::clamp(fy * invLen, -1.0f, 1.0f);
+        const float uz = fz * invLen;
+
+        std::lock_guard<std::mutex> lock(GKCamera::baseCameraMutex);
+        GKCamera::baseCamera.setPos(pos[0], pos[1], pos[2]);
+        const float r = BaseCamera::look_radius > 0.1f ? BaseCamera::look_radius : 5.0f;
+        GKCamera::baseCamera.setLookAt(pos[0] + ux * r, pos[1] + uy * r, pos[2] + uz * r);
+        constexpr float kRadToDeg = 57.2957795f;
+        GKCamera::baseCamera.horizontalAngle = std::asin(uy) * kRadToDeg;
+        GKCamera::baseCamera.verticalAngle = std::atan2(ux, -uz) * kRadToDeg;
+        if (std::isfinite(fov) && fov >= 5.0f && fov <= 160.0f) {
+            GKCamera::baseCamera.fov = fov;
+        }
+    }
 }
 
 

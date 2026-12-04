@@ -14,6 +14,7 @@
 
 namespace GKCamera {
 	BaseCamera::Camera baseCamera{};
+    std::mutex baseCameraMutex{};
     CameraMode cameraMode = CameraMode::FREE;
     FirstPersonRoll firstPersonRoll = FirstPersonRoll::ENABLE_ROLL;
     FollowModeY followModeY = FollowModeY::SMOOTH_Y;
@@ -573,48 +574,51 @@ namespace GKCamera {
 			if (cameraMoveState.threadRunning) return;
 			cameraMoveState.threadRunning = true;
 			while (true) {
-				if (cameraMoveState.w) camera_forward();
-				if (cameraMoveState.s) camera_back();
-				if (cameraMoveState.a) camera_left();
-				if (cameraMoveState.d) camera_right();
-				if (cameraMoveState.ctrl) camera_down();
-				if (cameraMoveState.space) camera_up();
-				if (cameraMoveState.up) cameraLookat_up(moveAngel);
-				if (cameraMoveState.down) cameraLookat_down(moveAngel);
-				if (cameraMoveState.left) cameraLookat_left(moveAngel);
-				if (cameraMoveState.right) cameraLookat_right(moveAngel);
-				if (cameraMoveState.q) changeCameraFOV(0.5f);
-				if (cameraMoveState.e) changeCameraFOV(-0.5f);
-				if (cameraMoveState.i) ChangeLiveFollowCameraOffsetY(offsetMoveStep);
-				if (cameraMoveState.k) ChangeLiveFollowCameraOffsetY(-offsetMoveStep);
-				if (cameraMoveState.j) ChangeLiveFollowCameraOffsetX(0.8);
-				if (cameraMoveState.l) ChangeLiveFollowCameraOffsetX(-0.8);
-                // 手柄操作响应
-                // 左摇杆
-                if (std::abs(cameraMoveState.thumb_l_right) > 0.1f)
-                    JLThumbRight(cameraMoveState.thumb_l_right);
-                if (std::abs(cameraMoveState.thumb_l_down) > 0.1f)
-                    JLThumbDown(cameraMoveState.thumb_l_down);
-                // 右摇杆
-                if (std::abs(cameraMoveState.thumb_r_right) > 0.1f)
-                    JRThumbRight(cameraMoveState.thumb_r_right);
-                if (std::abs(cameraMoveState.thumb_r_down) > 0.1f)
-                    JRThumbDown(cameraMoveState.thumb_r_down);
-                // 左扳机
-                if (std::abs(cameraMoveState.lt_button) > 0.1f)
-                    camera_down(cameraMoveState.lt_button * l_sensitivity * baseCamera.fov / 60);
-                // 右扳机
-                if (std::abs(cameraMoveState.rt_button) > 0.1f)
-                    camera_up(cameraMoveState.rt_button * l_sensitivity * baseCamera.fov / 60);
-                // 左肩键
-                if (cameraMoveState.lb_button) changeCameraFOV(0.5f * r_sensitivity);
-                // 右肩键
-                if (cameraMoveState.rb_button) changeCameraFOV(-0.5f * r_sensitivity);
-                // 十字键
-                if (cameraMoveState.dpad_up) JDadUp();
-//                if (cameraMoveState.dpad_down) JDadDown();
-                if (cameraMoveState.dpad_left) JDadLeft();
-                if (cameraMoveState.dpad_right) JDadRight();
+				{
+					std::lock_guard<std::mutex> lock(baseCameraMutex);
+					if (cameraMoveState.w) camera_forward();
+					if (cameraMoveState.s) camera_back();
+					if (cameraMoveState.a) camera_left();
+					if (cameraMoveState.d) camera_right();
+					if (cameraMoveState.ctrl) camera_down();
+					if (cameraMoveState.space) camera_up();
+					if (cameraMoveState.up) cameraLookat_up(moveAngel);
+					if (cameraMoveState.down) cameraLookat_down(moveAngel);
+					if (cameraMoveState.left) cameraLookat_left(moveAngel);
+					if (cameraMoveState.right) cameraLookat_right(moveAngel);
+					if (cameraMoveState.q) changeCameraFOV(0.5f);
+					if (cameraMoveState.e) changeCameraFOV(-0.5f);
+					if (cameraMoveState.i) ChangeLiveFollowCameraOffsetY(offsetMoveStep);
+					if (cameraMoveState.k) ChangeLiveFollowCameraOffsetY(-offsetMoveStep);
+					if (cameraMoveState.j) ChangeLiveFollowCameraOffsetX(0.8);
+					if (cameraMoveState.l) ChangeLiveFollowCameraOffsetX(-0.8);
+					// 手柄操作响应
+					// 左摇杆
+					if (std::abs(cameraMoveState.thumb_l_right) > 0.1f)
+						JLThumbRight(cameraMoveState.thumb_l_right);
+					if (std::abs(cameraMoveState.thumb_l_down) > 0.1f)
+						JLThumbDown(cameraMoveState.thumb_l_down);
+					// 右摇杆
+					if (std::abs(cameraMoveState.thumb_r_right) > 0.1f)
+						JRThumbRight(cameraMoveState.thumb_r_right);
+					if (std::abs(cameraMoveState.thumb_r_down) > 0.1f)
+						JRThumbDown(cameraMoveState.thumb_r_down);
+					// 左扳机
+					if (std::abs(cameraMoveState.lt_button) > 0.1f)
+						camera_down(cameraMoveState.lt_button * l_sensitivity * baseCamera.fov / 60);
+					// 右扳机
+					if (std::abs(cameraMoveState.rt_button) > 0.1f)
+						camera_up(cameraMoveState.rt_button * l_sensitivity * baseCamera.fov / 60);
+					// 左肩键
+					if (cameraMoveState.lb_button) changeCameraFOV(0.5f * r_sensitivity);
+					// 右肩键
+					if (cameraMoveState.rb_button) changeCameraFOV(-0.5f * r_sensitivity);
+					// 十字键
+					if (cameraMoveState.dpad_up) JDadUp();
+	//                if (cameraMoveState.dpad_down) JDadDown();
+					if (cameraMoveState.dpad_left) JDadLeft();
+					if (cameraMoveState.dpad_right) JDadRight();
+				}
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			}
 			}).detach();

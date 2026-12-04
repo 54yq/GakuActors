@@ -191,6 +191,7 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     s.stageHook.Configure(&s.native,&s.gate,s.hooks,s.mainThread);
     s.preLiveHook.Configure(&s.native,s.hooks,s.mainThread);
     s.freeCamera.Configure(&s.native,s.hooks,s.mainThread);
+    s.freeCamera.PrewarmAuthority(s.host);
     s.native.trace=s.diagnostics?+[](const char* text){Log(state,text);}:nullptr;
     const auto root=ConfigRoot(s);if(!root.empty())s.store.SetFile(root/L"actor_presets.json");
     s.store.Load();s.snapshot.writable=s.store.Writable();s.snapshot.presets=s.store.presets;s.snapshot.storeNotice=s.store.notice;
@@ -318,16 +319,34 @@ static void TickImpl(void* context,float) {
         }
         s.freeCamera.Scene(next.freeCameraCanEnable);
         if(s.freeCameraPending){
-            if(s.cameraHandoff.isReleased&&s.cameraHandoff.isReleased()){
+            if(s.freeCamera.IsAuthorityPending()){
+                const int poll=s.freeCamera.PollAuthorityEnable();
+                if(poll>0){
+                    s.freeCameraPending=false;
+                    Log(s,std::string("Free camera authority handoff completed (lease=")+std::to_string(s.freeCamera.LeaseId())+", epoch="+std::to_string(s.freeCamera.LeaseEpoch())+"): "+s.freeCamera.status);
+                }else if(poll<0){
+                    s.freeCameraPending=false;s.freeCamera.Disable();
+                    Log(s,std::string("Free camera authority handoff failed: ")+s.freeCamera.status,GAKU_LOG_WARNING);
+                }else if(now>=s.freeCameraDeadline){
+                    s.freeCameraPending=false;s.freeCamera.Disable();
+                    s.freeCamera.status="等待 Camera Authority 释放相机超时，自由视角未启用";
+                    Log(s,s.freeCamera.status,GAKU_LOG_WARNING);
+                }
+            }else if(s.cameraHandoffRequested){
+                if(s.cameraHandoff.isReleased&&s.cameraHandoff.isReleased()){
+                    s.freeCameraPending=false;
+                    if(!s.freeCamera.Enable(s.host)){if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;}
+                    Log(s,std::string("Free camera handoff completed: ")+s.freeCamera.status);
+                }else if(now>=s.freeCameraDeadline){
+                    s.freeCameraPending=false;if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
+                    s.freeCamera.status="等待 Motion 释放相机超时，自由视角未启用";
+                    Log(s,s.freeCamera.status,GAKU_LOG_WARNING);
+                }
+            }else{
                 s.freeCameraPending=false;
-                s.freeCamera.Enable(s.host);
-                Log(s,std::string("Free camera handoff completed: ")+s.freeCamera.status);
-            }else if(now>=s.freeCameraDeadline){
-                s.freeCameraPending=false;
-                s.freeCamera.status="等待 Motion 释放相机超时，自由视角未启用";
-                Log(s,s.freeCamera.status,GAKU_LOG_WARNING);
             }
         }
+        s.freeCamera.TickAuthority();
         if(s.cameraHandoffRequested&&!s.freeCameraPending&&!s.freeCamera.Active()){
             if(s.cameraHandoff.request)s.cameraHandoff.request(0);
             s.cameraHandoffRequested=false;
@@ -562,7 +581,17 @@ static void TickImpl(void* context,float) {
                 if(command.instance) {
                     if(!next.freeCameraCanEnable){s.freeCamera.status="当前场景的相机组件尚未就绪";break;}
                     if(s.freeCamera.Active()||s.freeCameraPending||s.freeCamera.ProviderActive(s.host))break;
-                    if(next.admitted&&(s.playback.isPlaying||s.cameraHandoff.request)){
+                    if(s.freeCamera.HasAuthority(s.host)){
+                        bool pending=false;
+                        if(!s.freeCamera.BeginAuthorityEnable(s.host,pending)){
+                            Log(s,std::string("Free camera authority enable failed: ")+s.freeCamera.status,GAKU_LOG_WARNING);
+                        } else if(pending){
+                            s.freeCameraPending=true;s.freeCameraDeadline=now+std::chrono::seconds(15);
+                            Log(s,"Free camera authority handoff requested (pending lease)");
+                        } else {
+                            Log(s,std::string("Free camera authority enabled synchronously (lease=")+std::to_string(s.freeCamera.LeaseId())+", epoch="+std::to_string(s.freeCamera.LeaseEpoch())+")");
+                        }
+                    } else if(next.admitted&&(s.playback.isPlaying||s.cameraHandoff.request)){
                         if(!s.cameraHandoff.request||!s.cameraHandoff.isReleased){s.freeCamera.status="Motion 版本不支持相机交接，请更新配套版本";break;}
                         if(!s.cameraHandoff.request(1)){s.freeCamera.status="Motion 拒绝释放相机";break;}
                         s.cameraHandoffRequested=true;s.freeCameraPending=true;s.freeCameraDeadline=now+std::chrono::seconds(15);
@@ -943,7 +972,7 @@ static void DesktopImpl(void* context) {
 }
 static void ShutdownImpl(void* context) {
     auto& s=*static_cast<State*>(context);s.stopped=true;
-    s.freeCamera.Disable();
+    s.freeCamera.Shutdown();
     if(s.cameraHandoffRequested&&s.cameraHandoff.request)s.cameraHandoff.request(0);
     s.desktopListener.Stop();
     s.stageHook.Shutdown();
