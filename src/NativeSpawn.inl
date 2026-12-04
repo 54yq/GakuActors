@@ -200,12 +200,17 @@ bool StartSpawn(const Preset& p,int reference) {
         void* registered=AtIndex(manager,index);
         if(!registered||Int(registered,"GetInstanceID")!=identity.instance)throw std::runtime_error("独立控制器未注册到预期索引");
         owned_.push_back(pending_.lease);
-        // Keep only our new object inactive until the full native build ends;
-        // ordinary active-only actor scans must not bind an empty stand-in.
-        SetActorActive(actor.Get(),false);
+        // Keep the GameObject active during BuildAsync to match native actor
+        // initialization (avoiding deferred OnEnable / duplicate PlayableGraph
+        // roots); hide only the renderer until build completes.
+        bool rendererActive=false;void* hideArgs[]{&rendererActive};
+        if(const auto setRenderer=Method(objectClass_(actor.Get()),"SetRendererActive",1,false,{2}))
+            Call(setRenderer,actor.Get(),hideArgs);
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("创建独立控制器后既有角色状态变化，未执行构建");
         const auto ownBuild=Method(objectClass_(actor.Get()),"BuildAsync",3,false,{0x12,0x12,0x11});
         if(ownBuild!=build)throw std::runtime_error("新人物构建方法与预检不一致");
+        // Let native model initialization see the spawn pose from the start.
+        SetPose(actor.Get(),pending_.position,pending_.rotation);
         void* buildArgs[]{settings.Get(),descriptor.Get(),unbox_(token.Get())};Pin task(*this,Call(ownBuild,actor.Get(),buildArgs));
         if(!task.Get())throw std::runtime_error("完整构建任务为空");
         pending_.task=newHandle_(task.Get(),false);if(!pending_.task)throw std::runtime_error("构建任务保留失败");
@@ -274,7 +279,20 @@ void PollSpawn() {
             if(!SetPresetActorName(actor.Get(),pending_.requested.face,current.index,pending_.displayName))
                 Trace("Spawn actor name unavailable: face identity or Unity name setter unavailable");
         }catch(const std::exception& e){Trace((std::string("Spawn actor name unavailable: ")+e.what()).c_str());}
-        SetPose(actor.Get(),pending_.position,pending_.rotation);SetActorActive(actor.Get(),true);
+        float builtPosition[3],builtRotation[4];
+        Pose(actor.Get(),builtPosition,builtRotation);
+        const float dx=builtPosition[0]-pending_.position[0];
+        const float dy=builtPosition[1]-pending_.position[1];
+        const float dz=builtPosition[2]-pending_.position[2];
+        const float displacement=std::sqrt(dx*dx+dy*dy+dz*dz);
+        float rotationDot=0.0f;
+        for(size_t i=0;i<4;++i)rotationDot+=builtRotation[i]*pending_.rotation[i];
+        const bool correctPose=!(displacement<=0.00001f&&std::fabs(rotationDot)>=0.9999999f);
+        if(correctPose)SetPose(actor.Get(),pending_.position,pending_.rotation);
+        Trace(("Spawn initial pose: instance="+std::to_string(current.instance)+
+               " build_displacement="+std::to_string(displacement)+
+               " corrected_before_activation="+std::to_string(correctPose)).c_str());
+        if(!Bool(GameObject(actor.Get()),"get_activeInHierarchy"))SetActorActive(actor.Get(),true);
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("激活独立人物后既有角色状态发生变化");
         for(auto& o:owned_)if(o.identity.instance==current.instance){std::memcpy(o.spawnPosition,pending_.position,sizeof(o.spawnPosition));o.ready=true;}
         Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" existing_actors_preserved=1").c_str());
