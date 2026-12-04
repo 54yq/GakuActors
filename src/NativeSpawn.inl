@@ -53,6 +53,13 @@ std::vector<ActorIdentity> CaptureActors() {
     for(void* a:Objects(Class("Campus.Common","CampusActorController")))result.push_back(Identify(a));
     return result;
 }
+std::vector<void*> RegisteredActorControllers() {
+    // DMM 2026-11-08: VLActorController.OnEnable and OnDisable maintain
+    // the roster read by CampusActorRenderPass and ActorShadowPass.
+    const auto roster=Method(Class("VL.Core","VLActorController"),"get_actorControllers",0,true);
+    Pin actors(*this,Call(roster));
+    return Items(actors.Get());
+}
 bool ActorIndexOccupied(void* manager,int index) {
     void* args[]{&index};
     const auto contains=Method(objectClass_(manager),"ContainsActor",1,false,{8});
@@ -168,29 +175,37 @@ bool StartSpawn(const Preset& p,int reference) {
     if(Busy()){notice="正在加载人物，请勿重复提交";return false;}
     std::string error;if(!ValidatePreset(p,error)){notice=error;return false;}
     const int scene=PerformanceScene();if(!scene){notice="请进入拍摄或 Live";return false;}
-    if(owned_.size()>=MaxOwnedActors){notice="实验版最多保留 "+std::to_string(MaxOwnedActors)+" 个独立人物记录";return false;}
+    if(owned_.size()>=NativeActorLayerCount){notice="原生人物渲染层已满，请先移除一位独立人物";return false;}
     if(!fieldValue_||!fields_||!fieldType_){notice="当前版本缺少安全读取构建结果所需的字段接口";return false;}
     void* primary=FindActor(reference,scene);if(!primary||!Bool(GameObject(primary),"get_activeInHierarchy")||!Bool(primary,"get_IsBuildSuccess")){notice="参考主角色尚未就绪";return false;}
     void* manager=Manager();if(!manager){notice="无法唯一确认人物管理器";return false;}
     const auto create=Method(objectClass_(manager),"CreateActor",2,false,{8,0x11});
-    const auto allocate=On(manager,"GetFreeActorIndex");
     const auto build=Method(objectClass_(primary),"BuildAsync",3,false,{0x12,0x12,0x11});
+    const auto activate=Method(objectClass_(primary),"SetRendererAndCollidersActive",1,false,{2});
     uint32_t align{};
-    if(!create||!allocate||typeCode_(result_(allocate))!=8||!build||valueSize_(fromType_(param_(create,1)),&align)!=4){notice="独立创建或完整构建接口不匹配";return false;}
+    if(!create||!build||!activate||typeCode_(result_(activate))!=1||
+       ClassName(fromType_(param_(create,1)))!="UnityEngine.SceneManagement.Scene") {
+        notice="独立创建、完整构建或渲染接口不匹配";return false;
+    }
+    void* primaryObject=GameObject(primary);
+    Pin ownerScene(*this,Call(On(primaryObject,"get_scene"),primaryObject));
+    if(!ownerScene.Get()||objectClass_(ownerScene.Get())!=fromType_(param_(create,1))) {
+        notice="参考主角色的场景类型不匹配";return false;
+    }
     void* taskClass=fromType_(result_(build));const auto getAwaiter=Method(taskClass,"GetAwaiter",0);
     void* awaiterClass=getAwaiter?fromType_(result_(getAwaiter)):nullptr;
     const auto completed=Method(awaiterClass,"get_IsCompleted",0),getResult=Method(awaiterClass,"GetResult",0);
     void* tupleClass=getResult?fromType_(result_(getResult)):nullptr;
     if(!getAwaiter||!completed||typeCode_(result_(completed))!=2||!IsBuildTuple(tupleClass)){notice="完整构建任务的返回契约不匹配，未创建人物";return false;}
     const auto baseline=CaptureActors();
-    Pin indexBox(*this,Call(allocate,manager));
-    const auto* preferred=indexBox.Get()?static_cast<const int*>(unbox_(indexBox.Get())):nullptr;
-    const int index=SelectActorIndex(preferred?*preferred:-1,[&](int candidate){
+    std::vector<int> registeredIndexes;
+    for(void* registered:RegisteredActorControllers())registeredIndexes.push_back(Int(registered,"get_index"));
+    const int index=SelectActorIndex([&](int candidate){
         return std::any_of(baseline.begin(),baseline.end(),[&](const auto& actor){return actor.index==candidate;})||
+            std::find(registeredIndexes.begin(),registeredIndexes.end(),candidate)!=registeredIndexes.end()||
             ActorIndexOccupied(manager,candidate);
     });
-    if(!BaselinePreserved(baseline,CaptureActors())){Fault("索引分配后既有角色状态变化，未执行创建");return false;}
-    if(index<0){notice="未找到空闲人物索引，请移除一位独立人物后重试";return false;}
+    if(index<0){notice="没有空闲的原生人物渲染层，请移除一位独立人物后重试";return false;}
     Pin settings(*this,Call(On(primary,"get_settings"),primary)),descriptor(*this,Descriptor(p));
     if(!settings.Get()||!descriptor.Get()||!assignable_(fromType_(param_(build,0)),objectClass_(settings.Get()))||!assignable_(fromType_(param_(build,1)),objectClass_(descriptor.Get()))){notice="原生构建设置或描述类型不兼容";return false;}
     const auto setId=Method(objectClass_(descriptor.Get()),"set_uniqueId",1,false,{0x0e});
@@ -220,7 +235,7 @@ bool StartSpawn(const Preset& p,int reference) {
     pending_=std::move(next);
     try {
         Trace(("Spawn isolated BEGIN: index="+std::to_string(index)+" scene="+std::to_string(scene)+" baseline="+std::to_string(pending_.baseline.size())+" body="+pending_.requested.body+" face="+pending_.requested.face+" hair="+pending_.requested.hair).c_str());
-        void* args[]{&pending_.lease.identity.index,&pending_.lease.identity.scene};Pin actor(*this,Call(create,manager,args));
+        void* args[]{&pending_.lease.identity.index,unbox_(ownerScene.Get())};Pin actor(*this,Call(create,manager,args));
         void* expected=Class("Campus.Common","CampusActorController");
         if(!actor.Get()||!expected||!assignable_(expected,objectClass_(actor.Get())))throw std::runtime_error("创建结果不是原生人物控制器");
         ActorIdentity identity;identity.instance=Int(actor.Get(),"GetInstanceID");identity.index=Int(actor.Get(),"get_index");identity.scene=SceneOf(GameObject(actor.Get()));
@@ -255,8 +270,9 @@ bool StartSpawn(const Preset& p,int reference) {
         return false;
     }
 }
-ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool verbose=true) {
+ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool verbose=true,uint32_t actorLayer=0) {
     ModelReadiness m;m.buildSuccess=Bool(actor,"get_IsBuildSuccess");m.rendererActive=Bool(actor,"IsRendererActive");
+    int actorShaderRenderers=0;
     Pin parts(*this,Call(On(actor,"GetModelPartsList"),actor));
     for(void* part:Items(parts.Get())) {
         ++m.parts;const auto asset=Text(part,"get_assetName"),kind=Text(part,"get_partsId");
@@ -270,8 +286,19 @@ ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool ve
         const bool ready=bones>0&&Bool(part,"get_rendererActive");
         m.bodyPart|=kind=="body"&&asset==expected.body&&ready;m.facePart|=kind=="face"&&asset==expected.face&&ready;m.hairPart|=kind=="hair"&&asset==expected.hair&&ready;
         m.nativeBones+=bones;m.nativeMaterials+=mc;m.nativeRenderers+=rc+(skin.Get()?1:0);
+        if(actorLayer)for(void* renderer:Items(renderers.Get())) {
+            const auto getter=On(renderer,"get_renderingLayerMask");
+            if(!getter||typeCode_(result_(getter))!=9)throw std::runtime_error("原生渲染层类型不匹配");
+            Pin mask(*this,Call(getter,renderer));
+            if(!mask.Get())throw std::runtime_error("原生渲染层为空");
+            const auto bits=*static_cast<const uint32_t*>(unbox_(mask.Get()));
+            if(!(bits&4u))continue;
+            ++actorShaderRenderers;
+            if(!(bits&actorLayer))throw std::runtime_error("人物渲染器缺少原生人物渲染层");
+        }
         if(verbose&&trace)Trace(("Spawn native model evidence: asset="+asset+" kind="+kind+" bone_entries="+std::to_string(bones)+" renderers="+std::to_string(rc)+" material_infos="+std::to_string(mc)+" vl_skinning="+std::to_string(skin.Get()!=nullptr)+" ready="+std::to_string(ready)).c_str());
     }
+    if(actorLayer)Trace(("Spawn native render layers: layer="+std::to_string(actorLayer)+" actor_shader_renderers="+std::to_string(actorShaderRenderers)).c_str());
     return m;
 }
 void PollSpawn() {
@@ -299,8 +326,26 @@ void PollSpawn() {
         if(!ResolveLease(pending_.lease))throw std::runtime_error("管理器索引的实例归属已变化");
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("既有角色集合或身份发生变化，已锁定后续操作");
         if(!current.build)throw std::runtime_error("原生 IsBuildSuccess=false");
-        bool active=true;void* args[]{&active};Call(Method(objectClass_(actor.Get()),"SetRendererActive",1,false,{2}),actor.Get(),args);
-        const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested);std::string error;
+        SetPose(actor.Get(),pending_.position,pending_.rotation);
+        if(!current.active) {
+            // DMM 2026-11-08: CampusActorAnimation.Setup may initialize the rig
+            // during BuildAsync. VLActorController.OnEnable initializes every
+            // extension again. Release the earlier outputs through Dispose.
+            Pin animation(*this,ActorRigMember(actor.Get(),"_actorAnimation","Campus.Common","CampusActorAnimation"));
+            const auto dispose=On(animation.Get(),"Dispose");
+            if(!dispose||typeCode_(result_(dispose))!=1)throw std::runtime_error("原生人物动画释放接口不匹配");
+            Call(dispose,animation.Get());
+            SetActorActive(actor.Get(),true);
+        }
+        const auto activate=Method(objectClass_(actor.Get()),"SetRendererAndCollidersActive",1,false,{2});
+        if(!activate||typeCode_(result_(activate))!=1)throw std::runtime_error("原生渲染器和碰撞器接口不匹配");
+        bool active=true;void* args[]{&active};Call(activate,actor.Get(),args);
+        const auto registered=RegisteredActorControllers();
+        if(std::count(registered.begin(),registered.end(),actor.Get())!=1)throw std::runtime_error("人物未注册到原生渲染控制器列表");
+        const auto reset=ActorResetMethod(actor.Get());
+        if(!reset)throw std::runtime_error("原生人物动画与物理未就绪");
+        Call(reset,actor.Get());
+        const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested,true,NativeActorLayer(current.index));std::string error;
         if(!ValidateModelReadiness(evidence,error))throw std::runtime_error(error);
         // The motion plugin identifies active actors from the face model or
         // the GameObject name. Use the actual built face, not preset category.
@@ -308,23 +353,9 @@ void PollSpawn() {
             if(!SetPresetActorName(actor.Get(),pending_.requested.face,current.index,pending_.displayName))
                 Trace("Spawn actor name unavailable: face identity or Unity name setter unavailable");
         }catch(const std::exception& e){Trace((std::string("Spawn actor name unavailable: ")+e.what()).c_str());}
-        float builtPosition[3],builtRotation[4];
-        Pose(actor.Get(),builtPosition,builtRotation);
-        const float dx=builtPosition[0]-pending_.position[0];
-        const float dy=builtPosition[1]-pending_.position[1];
-        const float dz=builtPosition[2]-pending_.position[2];
-        const float displacement=std::sqrt(dx*dx+dy*dy+dz*dz);
-        float rotationDot=0.0f;
-        for(size_t i=0;i<4;++i)rotationDot+=builtRotation[i]*pending_.rotation[i];
-        const bool correctPose=!(displacement<=0.00001f&&std::fabs(rotationDot)>=0.9999999f);
-        if(correctPose)SetPose(actor.Get(),pending_.position,pending_.rotation);
-        Trace(("Spawn initial pose: instance="+std::to_string(current.instance)+
-               " build_displacement="+std::to_string(displacement)+
-               " corrected_before_activation="+std::to_string(correctPose)).c_str());
-        if(!Bool(GameObject(actor.Get()),"get_activeInHierarchy"))SetActorActive(actor.Get(),true);
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("激活独立人物后既有角色状态发生变化");
         for(auto& o:owned_)if(o.identity.instance==current.instance){std::memcpy(o.spawnPosition,pending_.position,sizeof(o.spawnPosition));o.ready=true;}
-        Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" existing_actors_preserved=1").c_str());
+        Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" native_rig=1 render_registered=1 existing_actors_preserved=1").c_str());
         notice="独立人物已完成原生构建并显示在参考主角色位置；动作绑定仍需在动作插件中操作";DropPending();
     }catch(const std::exception& e) {
         if(complete) {

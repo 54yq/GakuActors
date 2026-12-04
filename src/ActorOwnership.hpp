@@ -1,15 +1,22 @@
 #pragma once
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
 namespace GakuActors {
-inline constexpr int MaxOwnedActors=64;
+// DMM 2026-11-08: CampusActorController.InitializeRenderer assigns dedicated
+// layer bits to indices 0–9. CampusActorRenderPass.SetupActorLighting can
+// suppress additional lighting for the entire visible cast at higher indices.
+inline constexpr int NativeActorLayerCount=10;
+inline constexpr uint32_t NativeActorLayer(int index) {
+    return index>=0&&index<NativeActorLayerCount?0x400000u<<index:0;
+}
 
 template<class IsOccupied>
-int SelectActorIndex(int preferred,IsOccupied isOccupied) {
-    if(preferred>=0&&!isOccupied(preferred))return preferred;
-    for(int index=0;index<=2*MaxOwnedActors;++index)
-        if(index!=preferred&&!isOccupied(index))return index;
+int SelectActorIndex(IsOccupied isOccupied) {
+    // Start above the manager's normal cache range (GetFreeActorIndex uses 0–5).
+    for(int index=NativeActorLayerCount-1;index>=0;--index)
+        if(!isOccupied(index))return index;
     return -1;
 }
 

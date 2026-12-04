@@ -247,11 +247,11 @@ int main() {
     auto parsed=Preset{};check(ReadPreset(PresetJson(raw),parsed,error));check(parsed.faceAsset=="face");
     check(!ReadPreset(Json{{"id",5}},parsed,error));
     NativeApiTestAccess::Run(check);
-    check(SelectActorIndex(3,[](int index){return index<3;})==3);
-    check(SelectActorIndex(0,[](int index){return index<8;})==8);
-    check(SelectActorIndex(0,[](int index){return index<64;})==64);
-    check(SelectActorIndex(-1,[](int index){return index<8;})==8);
-    check(SelectActorIndex(0,[](int){return true;})==-1);
+    check(SelectActorIndex([](int index){return index<3;})==9);
+    check(SelectActorIndex([](int index){return index>=8;})==7);
+    check(SelectActorIndex([](int index){return index<10;})==-1);
+    check(NativeActorLayer(-1)==0&&NativeActorLayer(0)==0x400000u);
+    check(NativeActorLayer(9)==0x80000000u&&NativeActorLayer(10)==0);
     ActorIdentity original{-101,0,-50,"game-original",true,true,true};
     ActorIdentity created{-102,1,-50,"gakuactors-owned",false,false,false};
     std::vector<int> originalInstances{-101};
