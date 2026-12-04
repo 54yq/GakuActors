@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 4.0)
 project(gakumas_localify LANGUAGES CXX)
 
-set(LOCALIFY_BUILD_MODE "Hosted" CACHE STRING "Hosted or Standalone")
-set_property(CACHE LOCALIFY_BUILD_MODE PROPERTY STRINGS Hosted Standalone)
-if(NOT LOCALIFY_BUILD_MODE STREQUAL "Hosted" AND NOT LOCALIFY_BUILD_MODE STREQUAL "Standalone")
-    message(FATAL_ERROR "LOCALIFY_BUILD_MODE must be Hosted or Standalone")
+set(LOCALIFY_BUILD_MODE "Hosted" CACHE STRING "Hosted build mode (Standalone is unsupported in this trimmed tree)")
+set_property(CACHE LOCALIFY_BUILD_MODE PROPERTY STRINGS Hosted)
+if(NOT LOCALIFY_BUILD_MODE STREQUAL "Hosted")
+    message(FATAL_ERROR "LOCALIFY_BUILD_MODE='${LOCALIFY_BUILD_MODE}' is unsupported; GakuActors only supports Hosted mode in this trimmed camera-core tree.")
 endif()
 if(NOT MSVC)
     message(FATAL_ERROR "Localify requires MSVC.")
@@ -14,25 +14,27 @@ get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(LOCALIFY_ARTIFACT_ROOT "${ROOT}/build" CACHE PATH "Local output root; never a game directory")
 option(LOCALIFY_USE_VENDORED_SDK "Build Hosted against the checked-in SDK snapshot" ON)
 set(LOCALIFY_LOADER_SDK_DIR "" CACHE PATH "Optional explicit GakuLoader include directory")
-if(LOCALIFY_BUILD_MODE STREQUAL "Hosted")
-    if(LOCALIFY_LOADER_SDK_DIR)
-        foreach(header GakuPlugin.h GakuPaths.h GakuLanguage.h GakuLifecycle.h)
-            if(NOT EXISTS "${LOCALIFY_LOADER_SDK_DIR}/${header}")
-                message(FATAL_ERROR "Selected Loader SDK missing ${header}")
+if(LOCALIFY_LOADER_SDK_DIR)
+    foreach(header GakuPlugin.h GakuPaths.h GakuLanguage.h GakuLifecycle.h)
+        if(NOT EXISTS "${LOCALIFY_LOADER_SDK_DIR}/${header}")
+            message(FATAL_ERROR "Selected Loader SDK missing ${header}")
+        endif()
+        file(SHA256 "${LOCALIFY_LOADER_SDK_DIR}/${header}" sdk_hash)
+        file(SHA256 "${ROOT}/src/host/${header}" vendored_hash)
+        if(NOT sdk_hash STREQUAL vendored_hash)
+            message(FATAL_ERROR "src/host/${header} differs from the selected Loader SDK")
+        endif()
+        if(EXISTS "${ROOT}/../include/${header}")
+            file(SHA256 "${ROOT}/../include/${header}" root_include_hash)
+            if(NOT sdk_hash STREQUAL root_include_hash)
+                message(FATAL_ERROR "include/${header} differs from the selected Loader SDK")
             endif()
-            file(SHA256 "${LOCALIFY_LOADER_SDK_DIR}/${header}" sdk_hash)
-            file(SHA256 "${ROOT}/src/host/${header}" vendored_hash)
-            if(NOT sdk_hash STREQUAL vendored_hash)
-                message(FATAL_ERROR "src/host/${header} differs from the selected Loader SDK")
-            endif()
-        endforeach()
-    elseif(LOCALIFY_USE_VENDORED_SDK)
-        message(STATUS "Hosted uses the checked-in public SDK snapshot; no adjacent checkout required")
-    else()
-        message(FATAL_ERROR "Set LOCALIFY_LOADER_SDK_DIR or enable LOCALIFY_USE_VENDORED_SDK")
-    endif()
+        endif()
+    endforeach()
+elseif(LOCALIFY_USE_VENDORED_SDK)
+    message(STATUS "Hosted uses the checked-in public SDK snapshot; no adjacent checkout required")
 else()
-    enable_language(C ASM_MASM)
+    message(FATAL_ERROR "Set LOCALIFY_LOADER_SDK_DIR or enable LOCALIFY_USE_VENDORED_SDK")
 endif()
 
 foreach(dep cpprestsdk minizip ZLIB nlohmann_json fmt)
@@ -74,36 +76,12 @@ set(LOCALIFY_SHARED_SOURCES
 set(HOSTED_SOURCES
     "${ROOT}/src/host/HostedPlugin.cpp"
     "${ROOT}/src/host/HostedRuntime.cpp")
-set(STANDALONE_SOURCES
-    "${ROOT}/src/main.cpp"
-    "${ROOT}/src/windowsPlatform.cpp"
-    "${ROOT}/src/console.cpp"
-    "${ROOT}/src/dllproxy/proxy.cpp"
-    "${ROOT}/src/dllproxy/version.asm"
-    "${ROOT}/src/dllproxy/version.def"
-    "${ROOT}/src/gkmsGUI/gkmsGUIMain.cpp"
-    "${ROOT}/src/il2cpp/il2cpp_symbols.cpp"
-    "${ROOT}/src/steam/steam.cpp"
-    "${ROOT}/src/imgui/imgui_demo.cpp"
-    "${ROOT}/src/imgui/imgui_impl_dx11.cpp"
-    "${ROOT}/src/imgui/imgui_impl_win32.cpp")
-if(LOCALIFY_BUILD_MODE STREQUAL "Hosted")
-    set(LOCALIFY_TARGET GakuActors)
-    set(LOCALIFY_OUTPUT_ROOT "${LOCALIFY_ARTIFACT_ROOT}/hosted")
-    add_library(${LOCALIFY_TARGET} SHARED ${LOCALIFY_SHARED_SOURCES} ${HOSTED_SOURCES}
-        "${ROOT}/../src/Plugin.cpp")
-    target_compile_definitions(${LOCALIFY_TARGET} PRIVATE GKMS_HOSTED=1 GKMS_WINDOWS=1 GKMS_CAMERA_ONLY=1 GKMS_ACTORS_INTEGRATED=1)
-    target_include_directories(${LOCALIFY_TARGET} PRIVATE "${ROOT}/../include" "${ROOT}/../src" "${ROOT}/../vendor" "${ROOT}/../vendor/imgui")
-else()
-    set(LOCALIFY_TARGET LocalifyStandalone)
-    set(LOCALIFY_OUTPUT_ROOT "${LOCALIFY_ARTIFACT_ROOT}/standalone")
-    add_library(${LOCALIFY_TARGET} SHARED ${LOCALIFY_SHARED_SOURCES} ${STANDALONE_SOURCES})
-    set_target_properties(${LOCALIFY_TARGET} PROPERTIES OUTPUT_NAME "version")
-    file(GLOB_RECURSE MINHOOK_SOURCES CONFIGURE_DEPENDS "${ROOT}/deps/minhook/src/*.c")
-    add_library(LocalifyMinHook STATIC ${MINHOOK_SOURCES})
-    target_include_directories(LocalifyMinHook PUBLIC "${ROOT}/deps/minhook/include")
-    target_link_libraries(${LOCALIFY_TARGET} PRIVATE LocalifyMinHook dwmapi shell32)
-endif()
+set(LOCALIFY_TARGET GakuActors)
+set(LOCALIFY_OUTPUT_ROOT "${LOCALIFY_ARTIFACT_ROOT}/hosted")
+add_library(${LOCALIFY_TARGET} SHARED ${LOCALIFY_SHARED_SOURCES} ${HOSTED_SOURCES}
+    "${ROOT}/../src/Plugin.cpp")
+target_compile_definitions(${LOCALIFY_TARGET} PRIVATE GKMS_HOSTED=1 GKMS_WINDOWS=1 GKMS_CAMERA_ONLY=1 GKMS_ACTORS_INTEGRATED=1)
+target_include_directories(${LOCALIFY_TARGET} PRIVATE "${ROOT}/../include" "${ROOT}/../src" "${ROOT}/../vendor" "${ROOT}/../vendor/imgui")
 target_include_directories(${LOCALIFY_TARGET} PRIVATE
     "${ROOT}/src"
     "${ROOT}/src/imgui"
@@ -136,8 +114,6 @@ set_source_files_properties(
     "${ROOT}/src/GakumasLocalify/Hook.cpp"
     "${ROOT}/src/GakumasLocalify/Misc.cpp"
     "${ROOT}/src/resourceUpdate/resourceUpdate.cpp"
-    "${ROOT}/src/main.cpp"
-    "${ROOT}/src/windowsPlatform.cpp"
     PROPERTIES COMPILE_OPTIONS "/std:c++20;/permissive")
 target_link_options(${LOCALIFY_TARGET} PRIVATE /INCREMENTAL:NO)
 target_link_libraries(${LOCALIFY_TARGET} PRIVATE

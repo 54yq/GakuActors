@@ -215,7 +215,7 @@ namespace GkmsResourceUpdate {
 		try {
 			if (cancel && cancel->load(std::memory_order_acquire)) return false;
 			// 打开输出文件流（同步方式）
-			auto outTask = fstream::open_ostream(outputPath.wstring());
+			auto outTask = fstream::open_ostream(outputPath.wstring(), std::ios_base::out, _SH_DENYRD);
 			outTask.wait();
 			auto fileStream = outTask.get();
 

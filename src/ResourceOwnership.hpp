@@ -15,6 +15,30 @@ inline bool MotionResourceConflict(bool detected,bool handoffAvailable,bool rele
 inline bool ResourceMayAutoEnable(bool admitted,bool motionDetected,bool pending,bool alreadyEnabled) {
     return admitted&&!motionDetected&&!pending&&!alreadyEnabled;
 }
+enum class MotionMutationDecision {
+    AllowDirect,
+    AllowAfterRelease,
+    BlockPlaying,
+    BlockUnsupportedNonStopped
+};
+// Gate Spawn/Remove/ModelEdit against GakuMotion's playback state and
+// per-actor release capability:
+//   - No Motion loaded -> AllowDirect
+//   - Playing -> BlockPlaying
+//   - actor-release/v1 available -> AllowAfterRelease (Remove/ModelEdit) or AllowDirect (Spawn)
+//   - Older Motion without actor-release/v1 -> AllowDirect only when control state confirms Stopped (0)
+inline MotionMutationDecision DecideMotionActorMutation(
+    bool motionDetected, bool hasActorRelease, bool motionPlaying,
+    bool controlAvailable, uint32_t controlPlayback, bool needsPreRelease) {
+    if(!motionDetected)return MotionMutationDecision::AllowDirect;
+    if(motionPlaying||(controlAvailable&&controlPlayback==1u))
+        return MotionMutationDecision::BlockPlaying;
+    if(hasActorRelease)
+        return needsPreRelease?MotionMutationDecision::AllowAfterRelease:MotionMutationDecision::AllowDirect;
+    if(controlAvailable&&controlPlayback==0u)
+        return MotionMutationDecision::AllowDirect;
+    return MotionMutationDecision::BlockUnsupportedNonStopped;
+}
 // Value-only identities and restoration policy. Unity handles stay with the
 // caller and are never kept in a GUI snapshot or persisted in configuration.
 struct ResourceIdentity {

@@ -88,6 +88,14 @@ int main() {
     check(!ResourceMayAutoEnable(true,true,false,false));
     check(!ResourceMayAutoEnable(true,false,true,false));
     check(!ResourceMayAutoEnable(true,false,false,true));
+    check(DecideMotionActorMutation(false,false,false,false,0,true)==MotionMutationDecision::AllowDirect);
+    check(DecideMotionActorMutation(true,true,true,true,1,true)==MotionMutationDecision::BlockPlaying);
+    check(DecideMotionActorMutation(true,true,false,true,2,true)==MotionMutationDecision::AllowAfterRelease);
+    check(DecideMotionActorMutation(true,true,false,true,3,false)==MotionMutationDecision::AllowDirect);
+    check(DecideMotionActorMutation(true,false,false,true,0,true)==MotionMutationDecision::AllowDirect);
+    check(DecideMotionActorMutation(true,false,false,true,2,true)==MotionMutationDecision::BlockUnsupportedNonStopped);
+    check(DecideMotionActorMutation(true,false,false,true,3,false)==MotionMutationDecision::BlockUnsupportedNonStopped);
+    check(DecideMotionActorMutation(true,false,false,false,0,true)==MotionMutationDecision::BlockUnsupportedNonStopped);
     SceneActor yawActor;check(desktop_protocol::ActorYaw(yawActor)==0.0);
     yawActor.rotation[1]=0.70710678f;yawActor.rotation[3]=0.70710678f;
     check(std::fabs(desktop_protocol::ActorYaw(yawActor).get<double>()-90.0)<0.01);

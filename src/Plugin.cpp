@@ -4,6 +4,7 @@
 #endif
 #include <GakuPlugin.h>
 #include <GakuActorsCamera.h>
+#include <GakuMotionActorRelease.h>
 #include <GakuPaths.h>
 #include "PresetStore.hpp"
 #include "NativeApi.hpp"
@@ -60,6 +61,20 @@ struct State {
     std::chrono::steady_clock::time_point nextPreLiveProbe{},lastPreLiveSlowLog{},nextPreLiveModelMonitor{};
     std::string lastPreLiveModelLog;
     struct Playback {uint32_t abiVersion,structSize;uint32_t(*isPlaying)();} playback{};
+    struct MotionControlV0State {
+        uint32_t abiVersion{1},structSize{800},available{},protectedContext{},captureSuspended{};
+        uint64_t session{},generation{},libraryRevision{};
+        uint32_t playback{};
+        char reserved[800-52]{};
+    };
+    struct MotionControlV0Api {
+        uint32_t abiVersion,structSize;
+        uint32_t(*getState)(uint32_t,MotionControlV0State*);
+        void* reserved[5]{};
+    } motionControl{};
+    static_assert(sizeof(MotionControlV0State)==800&&offsetof(MotionControlV0State,playback)==48);
+    static_assert(sizeof(MotionControlV0Api)==56);
+    GakuMotionActorReleaseServiceV1 actorRelease{};
     struct VisualHandoff {uint32_t abiVersion,structSize;uint32_t(*request)(uint32_t);uint32_t(*isReleased)();} handoff{};
     VisualHandoff cameraHandoff{};
     bool handoffRequested{},resourceEnablePending{};
@@ -78,6 +93,7 @@ struct State {
 };
 static State state;
 template<class T> bool Query(State& s,const char* name,T& value) {
+    if(!s.host.queryService||!s.host.hostContext)return false;
     T candidate{};if(s.host.queryService(s.host.hostContext,name,1,sizeof(candidate),&candidate)!=GAKU_OK||
         candidate.abiVersion!=1||candidate.structSize<sizeof(candidate))return false;
     value=candidate;return true;
@@ -85,6 +101,52 @@ template<class T> bool Query(State& s,const char* name,T& value) {
 static void Log(State& s,const std::string& message,GakuLogLevel level=GAKU_LOG_INFO) {
     if(level==GAKU_LOG_INFO&&!s.diagnostics)return;
     if(s.log.write)s.log.write(s.log.context,level,("[GakuActors] "+message).c_str());
+}
+static bool EnsureMotionSafeForActorMutation(
+    State& s,const UiSnapshot& next,int scene,int instance,bool needsPreRelease,const char* opName) {
+    if(!s.playback.isPlaying)Query(s,"gakumotion.playback-state",s.playback);
+    if(!s.actorRelease.releaseActor)Query(s,GAKU_MOTION_ACTOR_RELEASE_SERVICE,s.actorRelease);
+    if(!s.motionControl.getState)Query(s,"gakumotion.control/v0",s.motionControl);
+    if(!s.handoff.request||!s.handoff.isReleased)Query(s,"gakumotion.visual-handoff",s.handoff);
+
+    const bool hasRelease=s.actorRelease.releaseActor!=nullptr;
+    const bool motionDetected=MotionResourceDetected(
+        s.playback.isPlaying!=nullptr||hasRelease||s.motionControl.getState!=nullptr,
+        s.handoff.request!=nullptr,s.handoff.isReleased!=nullptr);
+    bool controlAvailable=false;
+    uint32_t controlPlayback=0;
+    if(s.motionControl.getState) {
+        State::MotionControlV0State st{};
+        if(s.motionControl.getState(sizeof(st),&st)==0&&st.available!=0) {
+            controlAvailable=true;
+            controlPlayback=st.playback;
+        }
+    }
+    const bool playingNow=next.playing||(s.playback.isPlaying&&s.playback.isPlaying()!=0);
+    const auto decision=DecideMotionActorMutation(
+        motionDetected,hasRelease,playingNow,controlAvailable,controlPlayback,needsPreRelease);
+    switch(decision) {
+    case MotionMutationDecision::AllowDirect:
+        return true;
+    case MotionMutationDecision::AllowAfterRelease: {
+        const GakuStatus status=s.actorRelease.releaseActor(scene,instance,0);
+        if(status==GAKU_OK)return true;
+        s.native.notice=(status==GAKU_E_CONFLICT)
+            ?"请先在动作插件中停止或暂停播放"
+            :"动作插件未能确认释放该人物绑定，已取消操作";
+        Log(s,std::string(opName)+" BLOCKED: motion actor-release failed status="+std::to_string(status)+" scene="+std::to_string(scene)+" instance="+std::to_string(instance),GAKU_LOG_WARNING);
+        return false;
+    }
+    case MotionMutationDecision::BlockPlaying:
+        s.native.notice="请先在动作插件中停止播放";
+        Log(s,std::string(opName)+" BLOCKED: motion playing",GAKU_LOG_WARNING);
+        return false;
+    case MotionMutationDecision::BlockUnsupportedNonStopped:
+        s.native.notice="当前 Motion 版本不支持暂停/预览期变更人物，请先在 Motion 停止（Stopped）后再操作";
+        Log(s,std::string(opName)+" BLOCKED: older Motion requires Stopped state (controlAvailable="+std::to_string(controlAvailable?1:0)+" playback="+std::to_string(controlPlayback)+")",GAKU_LOG_WARNING);
+        return false;
+    }
+    return false;
 }
 // Only adjacent placement or yaw updates for the same actor may coalesce. A reset,
 // actor change, or any other command remains an ordering barrier.
@@ -364,13 +426,15 @@ static void TickImpl(void* context,float) {
             if(!s.wasAdmitted){s.sceneRequested=true;s.nextScan={};s.native.notice="场景已就绪";}
             s.wasAdmitted=true;
             if(!s.playback.isPlaying)Query(s,"gakumotion.playback-state",s.playback);
+            if(!s.actorRelease.releaseActor)Query(s,GAKU_MOTION_ACTOR_RELEASE_SERVICE,s.actorRelease);
+            if(!s.motionControl.getState)Query(s,"gakumotion.control/v0",s.motionControl);
             next.playing=s.playback.isPlaying&&s.playback.isPlaying();
             if(!s.cameraHandoff.request||!s.cameraHandoff.isReleased)Query(s,"gakumotion.camera-handoff",s.cameraHandoff);
             if(!s.handoff.request||!s.handoff.isReleased)Query(s,"gakumotion.visual-handoff",s.handoff);
             next.motionHandoffAvailable=s.handoff.request&&s.handoff.isReleased;
             next.motionHandoffRequested=s.handoffRequested;
             next.motionHandoffReleased=next.motionHandoffAvailable&&s.handoff.isReleased()!=0;
-            const bool motionDetected=MotionResourceDetected(s.playback.isPlaying!=nullptr,s.handoff.request!=nullptr,s.handoff.isReleased!=nullptr);
+            const bool motionDetected=MotionResourceDetected(s.playback.isPlaying!=nullptr||s.actorRelease.releaseActor!=nullptr||s.motionControl.getState!=nullptr,s.handoff.request!=nullptr,s.handoff.isReleased!=nullptr);
             next.motionConflict=MotionResourceConflict(motionDetected,next.motionHandoffAvailable,next.motionHandoffReleased);
             // No controller means our resource operations are available by
             // default. Do not enumerate scene objects until the user scans.
@@ -578,12 +642,12 @@ static void TickImpl(void* context,float) {
             case Action::Spawn:
                 Log(s,"Spawn command: preset="+command.preset.id+" category="+command.preset.character+" body="+command.preset.bodyAsset+" face="+command.preset.faceAsset+" hair="+command.preset.hairAsset);
                 if(!next.admitted){s.native.notice="当前页面不支持加入人物";break;}
-                if(next.playing){s.native.notice="请先在动作插件中停止播放";break;}
+                if(!EnsureMotionSafeForActorMutation(s,next,currentScene,0,false,"Spawn"))break;
                 if(!s.native.StartSpawn(command.preset,command.instance))Log(s,s.native.notice,GAKU_LOG_WARNING);
                 s.nextScan={};break;
             case Action::Remove:
                 if(!next.admitted)break;
-                if(next.playing){s.native.notice="请先在动作插件中停止播放";break;}
+                if(!EnsureMotionSafeForActorMutation(s,next,currentScene,command.instance,true,"Remove"))break;
                 if(!s.native.RestoreResources()){s.native.notice="资源状态未能恢复，已取消移除人物";break;}
                 s.native.RemoveActor(command.instance);s.nextScan={};break;
             case Action::Move:
@@ -678,9 +742,10 @@ static void TickImpl(void* context,float) {
                 break;
             case Action::ApplyActorModel:case Action::RestoreActorModel:
                 Log(s,std::string("Model edit REQUEST: mode=")+(command.action==Action::RestoreActorModel?"restore":"apply")+" instance="+std::to_string(command.instance)+" scene="+std::to_string(command.actorScene));
-                if(!next.admitted||next.playing){s.native.notice="请进入场景并停止动作播放";Log(s,"Model edit BLOCKED: unsupported scene or motion playing",GAKU_LOG_WARNING);break;}
+                if(!next.admitted){s.native.notice="请进入场景并停止动作播放";Log(s,"Model edit BLOCKED: unsupported scene",GAKU_LOG_WARNING);break;}
                 {const auto actor=std::find_if(next.actors.begin(),next.actors.end(),[&](const SceneActor& a){return a.instance==command.instance&&a.scene==command.actorScene&&a.identityValid&&a.uniqueId==command.actorUnique;});
                 if(actor==next.actors.end()||(command.action==Action::RestoreActorModel&&!actor->modelRestorable)||(command.action==Action::ApplyActorModel&&!ActorModelChoiceAllowed(next.catalog,*actor,command.preset))){s.native.notice="人物或模型部件已变化，请重新选择";Log(s,"Model edit BLOCKED: stale actor identity or invalid model choice",GAKU_LOG_WARNING);break;}}
+                if(!EnsureMotionSafeForActorMutation(s,next,command.actorScene,command.instance,true,"Model edit"))break;
                 if(!s.native.RestoreResources()){s.native.notice="资源状态未能恢复，已取消人物模型操作";Log(s,"Model edit BLOCKED: failed to restore scene resources",GAKU_LOG_WARNING);break;}
                 s.native.StartActorModel(command.instance,command.actorScene,command.actorUnique,
                     {command.preset.bodyAsset,command.preset.faceAsset,command.preset.hairAsset},command.action==Action::RestoreActorModel);
