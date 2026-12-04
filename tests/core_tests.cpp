@@ -260,6 +260,9 @@ int main() {
     ActorLease lease{7,created,"preset",originalInstances,true,false};check(LeaseMatches(lease,created));
     auto reused=created;reused.instance=-103;check(!LeaseMatches(lease,reused));
     reused=created;reused.unique="game-reused";check(!LeaseMatches(lease,reused));
+    const std::string initialUnique;
+    reused=created;reused.unique=initialUnique;
+    check(!LeaseMatches(lease,reused)&&LeaseMatches(lease,reused,&initialUnique));
     reused=created;reused.index=0;check(!LeaseMatches(lease,reused));
     auto unproven=lease;unproven.fresh=false;check(!LeaseMatches(unproven,created));
     unproven=lease;unproven.preexisting.push_back(created.instance);check(!LeaseMatches(unproven,created));

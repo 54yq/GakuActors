@@ -37,11 +37,15 @@ inline bool FreshIdentity(const ActorIdentity& actor,int index,int scene,const s
     return actor.instance&&actor.scene&&actor.index==index&&actor.scene==scene&&
         std::find(before.begin(),before.end(),actor.instance)==before.end();
 }
-inline bool LeaseMatches(const ActorLease& lease,const ActorIdentity& current) {
+inline bool LeaseInstanceMatches(const ActorLease& lease,const ActorIdentity& current) {
     const auto& expected=lease.identity;
     return lease.fresh&&lease.manager&&FreshIdentity(expected,expected.index,expected.scene,lease.preexisting)&&
-        !expected.unique.empty()&&current.instance==expected.instance&&current.index==expected.index&&
-        current.scene==expected.scene&&current.unique==expected.unique;
+        current.instance==expected.instance&&current.index==expected.index&&current.scene==expected.scene;
+}
+inline bool LeaseMatches(const ActorLease& lease,const ActorIdentity& current,const std::string* initialUnique=nullptr) {
+    return LeaseInstanceMatches(lease,current)&&
+        ((!lease.identity.unique.empty()&&current.unique==lease.identity.unique)||
+         (initialUnique&&current.unique==*initialUnique));
 }
 inline bool BaselinePreserved(const std::vector<ActorIdentity>& before,const std::vector<ActorIdentity>& after) {
     for(const auto& a:before) {

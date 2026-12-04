@@ -77,10 +77,10 @@ class NativeApi {
         bool active{},cancelled{};
         void* task{},*awaiter{},*cancellation{},*resultClass{};
         ActorLease lease;ModelAssets requested;
-        std::string displayName;
+        std::string displayName,initialUnique,failure;
         std::vector<ActorIdentity> baseline;
         float position[3]{},rotation[4]{0,0,0,1};
-        std::chrono::steady_clock::time_point started;
+        std::chrono::steady_clock::time_point started,cleanupRetryAt;
     } pending_;
     struct ModelEdit {
         bool active{},restoring{},cancelled{};

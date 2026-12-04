@@ -42,11 +42,16 @@ void* Manager(int instance=0) {
     }
     return instance?nullptr:found;
 }
-ActorIdentity Identify(void* actor) {
+ActorIdentity IdentifyOwnership(void* actor) {
     ActorIdentity out;out.instance=Int(actor,"GetInstanceID");out.index=Int(actor,"get_index");
-    void* go=GameObject(actor);out.scene=SceneOf(go);out.active=Bool(go,"get_activeInHierarchy");
-    out.build=Bool(actor,"get_IsBuildSuccess");out.rendered=Bool(actor,"IsRendererActive");
+    out.scene=SceneOf(GameObject(actor));
     Pin descriptor(*this,Call(On(actor,"get_descriptor"),actor));out.unique=Text(descriptor.Get(),"get_uniqueId");return out;
+}
+ActorIdentity Identify(void* actor) {
+    auto out=IdentifyOwnership(actor);
+    out.active=Bool(GameObject(actor),"get_activeInHierarchy");
+    out.build=Bool(actor,"get_IsBuildSuccess");out.rendered=Bool(actor,"IsRendererActive");
+    return out;
 }
 std::vector<ActorIdentity> CaptureActors() {
     std::vector<ActorIdentity> result;
@@ -156,28 +161,74 @@ void DropPending(bool dispose=true) {
     for(void* h:{pending_.awaiter,pending_.task,pending_.cancellation})if(h)freeHandle_(h);
     pending_={};
 }
-void* ResolveLease(const ActorLease& lease) {
+void* ResolveLease(const ActorLease& lease,const std::string* initialUnique=nullptr) {
     if(!lease.fresh||!lease.manager||!FreshIdentity(lease.identity,lease.identity.index,lease.identity.scene,lease.preexisting))return nullptr;
     void* manager=Manager(lease.manager);if(!manager)return nullptr;
     void* actor=AtIndex(manager,lease.identity.index);if(!actor)return nullptr;
-    return LeaseMatches(lease,Identify(actor))?actor:nullptr;
+    return LeaseMatches(lease,IdentifyOwnership(actor),initialUnique)?actor:nullptr;
 }
-bool DestroyLease(const ActorLease& lease) {
-    if(!ResolveLease(lease)){Trace("Cleanup SKIPPED: exact actor lease/descriptor not confirmed; no destruction invoked");return false;}
+bool DestroyLease(const ActorLease& lease,const std::string* initialUnique=nullptr) {
+    if(!ResolveLease(lease,initialUnique)){Trace("Cleanup SKIPPED: exact actor lease/descriptor not confirmed; no destruction invoked");return false;}
     void* manager=Manager(lease.manager);if(!manager)return false;
     const auto destroy=Method(objectClass_(manager),"DestroyActor",1,false,{8});
     if(!destroy||typeCode_(result_(destroy))!=1)return false;
     Trace(("Cleanup owned actor: instance="+std::to_string(lease.identity.instance)+" index="+std::to_string(lease.identity.index)).c_str());
-    int index=lease.identity.index;void* args[]{&index};Call(destroy,manager,args);return true;
+    int index=lease.identity.index;void* args[]{&index};Call(destroy,manager,args);
+    void* occupant=AtIndex(manager,index);
+    if(occupant&&Int(occupant,"GetInstanceID")==lease.identity.instance)
+        throw std::runtime_error("独立人物仍占用管理器索引");
+    return true;
 }
-bool ReleaseLease(const ActorLease& lease) {
+bool ReleaseLease(const ActorLease& lease,const std::string* initialUnique=nullptr) {
     if(!lease.fresh||!lease.identity.instance)return false;
-    if(DestroyLease(lease))return true;
+    if(DestroyLease(lease,initialUnique))return true;
     // Scene unload may have already destroyed this exact object. Only a fresh
     // all-object enumeration can retire the record without invoking cleanup.
     for(void* a:Objects(Class("Campus.Common","CampusActorController")))
         if(Int(a,"GetInstanceID")==lease.identity.instance)return false;
     Trace("Cleanup confirmed: owned instance already absent; no destruction invoked");return true;
+}
+void FinishFailedSpawn(const std::string& reason) {
+    const auto& lease=pending_.lease;
+    bool released=false;
+    try {
+        if(lease.fresh)released=ReleaseLease(lease,&pending_.initialUnique);
+        else if(void* manager=Manager(lease.manager)) {
+            void* occupant=AtIndex(manager,lease.identity.index);
+            released=!occupant||std::find(lease.preexisting.begin(),lease.preexisting.end(),
+                Int(occupant,"GetInstanceID"))!=lease.preexisting.end();
+            if(released)for(void* actor:Objects(Class("Campus.Common","CampusActorController"))) {
+                if(Int(actor,"get_index")!=lease.identity.index||SceneOf(GameObject(actor))!=lease.identity.scene)continue;
+                const int instance=Int(actor,"GetInstanceID");
+                if(std::find(lease.preexisting.begin(),lease.preexisting.end(),instance)==lease.preexisting.end()){
+                    released=false;break;
+                }
+            }
+        }
+    } catch(const std::exception& e) {
+        // A native cleanup error can occur with the same lease still intact.
+        // Keep it reserved and retry without turning a cleanup error into an ownership fault.
+        bool owned=false;
+        try {owned=ResolveLease(lease,&pending_.initialUnique)!=nullptr;}catch(...) {}
+        if(owned) {
+            pending_.failure=reason;
+            pending_.cleanupRetryAt=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
+            notice="独立人物释放失败，正在重试："+std::string(e.what());
+            Trace(("Spawn cleanup RETRY: "+std::string(e.what())).c_str());
+            return;
+        }
+    }
+    const int instance=lease.identity.instance;
+    const bool cancelled=pending_.cancelled;
+    if(released&&instance)std::erase_if(owned_,[&](const auto& actor){return actor.identity.instance==instance;});
+    DropPending();
+    if(!released) {
+        Fault("无法确认失败构建的独立实例归属："+reason);
+        return;
+    }
+    notice=cancelled?"人物加入已取消":"加入人物失败："+reason;
+    Trace(("Spawn isolated "+std::string(cancelled?"CANCELLED":"FAILED")+
+        ": instance="+std::to_string(instance)+" cleanup=confirmed reason="+reason).c_str());
 }
 bool StartSpawn(const Preset& p,int reference) {
     if(!MutationsEnabled())return RejectMutation("spawn");
@@ -190,10 +241,11 @@ bool StartSpawn(const Preset& p,int reference) {
     void* primary=FindActor(reference,scene);if(!primary||!Bool(GameObject(primary),"get_activeInHierarchy")||!Bool(primary,"get_IsBuildSuccess")){notice="参考主角色尚未就绪";return false;}
     void* manager=Manager();if(!manager){notice="无法唯一确认人物管理器";return false;}
     const auto create=Method(objectClass_(manager),"CreateActor",2,false,{8,0x11});
+    const auto destroy=Method(objectClass_(manager),"DestroyActor",1,false,{8});
     const auto build=Method(objectClass_(primary),"BuildAsync",3,false,{0x12,0x12,0x11});
     const auto activate=Method(objectClass_(primary),"SetRendererAndCollidersActive",1,false,{2});
     uint32_t align{};
-    if(!create||!build||!activate||typeCode_(result_(activate))!=1||
+    if(!create||!destroy||typeCode_(result_(destroy))!=1||!build||!activate||typeCode_(result_(activate))!=1||
        ClassName(fromType_(param_(create,1)))!="UnityEngine.SceneManagement.Scene") {
         notice="独立创建、完整构建或渲染接口不匹配";return false;
     }
@@ -224,7 +276,7 @@ bool StartSpawn(const Preset& p,int reference) {
     // Check before assigning uniqueId, not after capturing a modified baseline.
     for(void* a:Objects(Class("Campus.Common","CampusActorController"))) {
         Pin existing(*this,Call(On(a,"get_descriptor"),a));
-        if(existing.Get()&&existing.Get()==descriptor.Get()){Fault("描述工厂返回既有角色共享对象，拒绝修改身份");return false;}
+        if(existing.Get()&&existing.Get()==descriptor.Get()){notice="描述工厂返回既有角色共享对象，拒绝修改身份";return false;}
     }
     Pending next;next.active=true;next.started=std::chrono::steady_clock::now();next.resultClass=tupleClass;next.displayName=p.name;
     next.lease.manager=Int(manager,"GetInstanceID");next.lease.identity.scene=scene;next.lease.identity.index=index;next.lease.preset=p.id;
@@ -233,7 +285,7 @@ bool StartSpawn(const Preset& p,int reference) {
     next.requested={p.character,Text(descriptor.Get(),"get_body"),Text(descriptor.Get(),"get_face"),Text(descriptor.Get(),"get_hair"),p.factory};
     if(next.requested.body.empty()||next.requested.face.empty()||next.requested.hair.empty()){notice="原生描述的身体、脸或头发资源为空";return false;}
     next.baseline=baseline;for(const auto& a:next.baseline)next.lease.preexisting.push_back(a.instance);
-    if(!BaselinePreserved(next.baseline,CaptureActors())){Fault("准备模型描述时既有角色状态变化，未创建人物");return false;}
+    if(!BaselinePreserved(next.baseline,CaptureActors())){notice="准备模型描述时既有角色状态变化，未创建人物";return false;}
     if(ActorIndexOccupied(manager,index)){notice="选定的人物索引已被占用，请重新加入";return false;}
     Pose(primary,next.position,next.rotation);
     void* sourceClass=Class("System.Threading","CancellationTokenSource");Pin source(*this,sourceClass?objectNew_(sourceClass):nullptr);
@@ -243,16 +295,18 @@ bool StartSpawn(const Preset& p,int reference) {
     if(!token.Get()||objectClass_(token.Get())!=tokenClass||ClassName(tokenClass)!="System.Threading.CancellationToken"||tokenSize<1||tokenSize>64)throw std::runtime_error("取消令牌契约不匹配");
     next.cancellation=newHandle_(source.Get(),false);if(!next.cancellation)throw std::runtime_error("取消源保留失败");
     pending_=std::move(next);
+    bool buildInvoked=false;
     try {
         Trace(("Spawn isolated BEGIN: index="+std::to_string(index)+" scene="+std::to_string(scene)+" baseline="+std::to_string(pending_.baseline.size())+" body="+pending_.requested.body+" face="+pending_.requested.face+" hair="+pending_.requested.hair).c_str());
         void* args[]{&pending_.lease.identity.index,unbox_(ownerScene.Get())};Pin actor(*this,Call(create,manager,args));
         void* expected=Class("Campus.Common","CampusActorController");
         if(!actor.Get()||!expected||!assignable_(expected,objectClass_(actor.Get())))throw std::runtime_error("创建结果不是原生人物控制器");
-        ActorIdentity identity;identity.instance=Int(actor.Get(),"GetInstanceID");identity.index=Int(actor.Get(),"get_index");identity.scene=SceneOf(GameObject(actor.Get()));
+        const auto identity=IdentifyOwnership(actor.Get());
         if(!FreshIdentity(identity,index,scene,pending_.lease.preexisting))throw std::runtime_error("创建结果复用了既有实例或场景索引不符，未修改该对象");
-        pending_.lease.identity.instance=identity.instance;pending_.lease.fresh=true;
         void* registered=AtIndex(manager,index);
         if(!registered||Int(registered,"GetInstanceID")!=identity.instance)throw std::runtime_error("独立控制器未注册到预期索引");
+        pending_.initialUnique=identity.unique;
+        pending_.lease.identity.instance=identity.instance;pending_.lease.fresh=true;
         owned_.push_back(pending_.lease);
         // Keep the GameObject active during BuildAsync to match native actor
         // initialization (avoiding deferred OnEnable / duplicate PlayableGraph
@@ -265,7 +319,9 @@ bool StartSpawn(const Preset& p,int reference) {
         if(ownBuild!=build)throw std::runtime_error("新人物构建方法与预检不一致");
         // Let native model initialization see the spawn pose from the start.
         SetPose(actor.Get(),pending_.position,pending_.rotation);
-        void* buildArgs[]{settings.Get(),descriptor.Get(),unbox_(token.Get())};Pin task(*this,Call(ownBuild,actor.Get(),buildArgs));
+        void* buildArgs[]{settings.Get(),descriptor.Get(),unbox_(token.Get())};
+        buildInvoked=true;
+        Pin task(*this,Call(ownBuild,actor.Get(),buildArgs));
         if(!task.Get())throw std::runtime_error("完整构建任务为空");
         pending_.task=newHandle_(task.Get(),false);if(!pending_.task)throw std::runtime_error("构建任务保留失败");
         Pin awaiter(*this,Call(getAwaiter,task.Get()));pending_.awaiter=awaiter.Get()?newHandle_(awaiter.Get(),false):nullptr;
@@ -273,10 +329,14 @@ bool StartSpawn(const Preset& p,int reference) {
         Trace(("Spawn isolated task started: instance="+std::to_string(identity.instance)+" index="+std::to_string(index)+" (CreateActor + actor.BuildAsync; no cache update)").c_str());
         notice="正在构建独立人物；加载完成前保持隐藏";return true;
     } catch(const std::exception& e) {
-        try{CancelPending();}catch(...){}
-        Fault(e.what());
-        // An unobservable build might still be using its own new actor. Do
-        // not destroy objects or release its cancellation root speculatively.
+        // A retained build task is observed by PollSpawn, including after a
+        // transient GetAwaiter failure. A synchronous failure has no task to drain.
+        if(buildInvoked)try {CancelPending();}catch(...) {}
+        if(pending_.task) {
+            notice=e.what();
+        } else {
+            FinishFailedSpawn(e.what());
+        }
         return false;
     }
 }
@@ -312,29 +372,41 @@ ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool ve
     return m;
 }
 void PollSpawn() {
-    if(!pending_.active||!pending_.awaiter)return;
+    if(!pending_.active)return;
+    if(!pending_.failure.empty()) {
+        if(std::chrono::steady_clock::now()>=pending_.cleanupRetryAt) {
+            const auto reason=pending_.failure;
+            FinishFailedSpawn(reason);
+        }
+        return;
+    }
     bool complete=false;
     try {
         if(PerformanceScene()!=pending_.lease.identity.scene)CancelPending();
+        if(!pending_.awaiter) {
+            void* task=pending_.task?handleTarget_(pending_.task):nullptr;
+            Pin awaiter(*this,Call(On(task,"GetAwaiter"),task));
+            pending_.awaiter=awaiter.Get()?newHandle_(awaiter.Get(),false):nullptr;
+            if(!pending_.awaiter)throw std::runtime_error("构建完成观察对象不可用");
+        }
         void* awaiter=handleTarget_(pending_.awaiter);if(!awaiter)throw std::runtime_error("构建观察对象已丢失");
         complete=Bool(awaiter,"get_IsCompleted");
         if(!complete) {
-            if(std::chrono::steady_clock::now()-pending_.started>std::chrono::seconds(60)){CancelPending();if(!faulted_)Fault("构建超时；等待取消完成，禁止再次创建");}
+            if(!pending_.cancelled&&std::chrono::steady_clock::now()-pending_.started>std::chrono::seconds(60)){
+                CancelPending();notice="构建超时，等待取消完成";Trace("Spawn isolated TIMEOUT: cancellation requested");
+            }
             return;
         }
         Pin tuple(*this,Call(On(awaiter,"GetResult"),awaiter));const auto result=DecodeBuildResult(tuple.Get(),pending_.resultClass);Pin actor(*this,result.actor);
         Trace(("Spawn isolated result: Item1="+std::to_string(result.success)+" controller="+std::to_string(actor.Get()!=nullptr)).c_str());
         if(pending_.cancelled) {
-            const int instance=pending_.lease.identity.instance;
-            if(!ReleaseLease(pending_.lease))throw std::runtime_error("取消后独立实例身份无法确认，保留记录并锁定操作");
-            owned_.erase(std::remove_if(owned_.begin(),owned_.end(),[&](const auto& o){return o.identity.instance==instance;}),owned_.end());
-            DropPending();notice="人物加入已取消";return;
+            FinishFailedSpawn("构建取消");return;
         }
         if(!result.success||!actor.Get())throw std::runtime_error("完整构建返回失败或空控制器");
         const auto current=Identify(actor.Get());
         if(!LeaseMatches(pending_.lease,current))throw std::runtime_error("构建返回控制器不属于本次独立实例，拒绝移动或销毁返回对象");
         if(!ResolveLease(pending_.lease))throw std::runtime_error("管理器索引的实例归属已变化");
-        if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("既有角色集合或身份发生变化，已锁定后续操作");
+        if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("构建期间既有角色集合或身份发生变化");
         if(!current.build)throw std::runtime_error("原生 IsBuildSuccess=false");
         SetPose(actor.Get(),pending_.position,pending_.rotation);
         if(!current.active) {
@@ -368,13 +440,8 @@ void PollSpawn() {
         Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" native_rig=1 render_registered=1 existing_actors_preserved=1").c_str());
         notice="独立人物已完成原生构建并显示在参考主角色位置；动作绑定仍需在动作插件中操作";DropPending();
     }catch(const std::exception& e) {
-        if(complete) {
-            bool released=false;try{released=ReleaseLease(pending_.lease);}catch(...){}
-            const int instance=pending_.lease.identity.instance;
-            if(released)owned_.erase(std::remove_if(owned_.begin(),owned_.end(),[&](const auto& o){return o.identity.instance==instance;}),owned_.end());
-            const bool cancelled=pending_.cancelled;DropPending();
-            if(cancelled&&released&&!faulted_)notice="人物加入已取消";else Fault(e.what());
-        }else {try{CancelPending();}catch(...){}Fault(e.what());}
+        if(!complete)try {CancelPending();}catch(...) {}
+        FinishFailedSpawn(e.what());
     }
 }
 bool RemoveActor(int instance) {
