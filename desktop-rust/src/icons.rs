@@ -2,7 +2,8 @@
 //! prefetch can download manifest-listed images into the plugin cache.
 use std::io::{BufRead,BufReader,Read,Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{collections::HashMap, fs};
 use std::process::{Child,ChildStdin,ChildStdout,Command,Stdio};
 use serde_json::{json,Value};
 
@@ -12,7 +13,11 @@ fn command(game:&Path)->Result<Command,String>{
     // Send the embedded sources over stdin instead of a large -c argument,
     // keeping well below the Windows command-line length limit.
     let bootstrap="import json,sys,types\nb=json.loads(sys.stdin.readline())\nm=types.ModuleType('music_catalog')\nexec(b['music'],m.__dict__)\nsys.modules['music_catalog']=m\nexec(b['icons'],globals())";
-    let mut command=Command::new(super::music::python()?);
+    let bundled = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("ResourceBackend/.venv/Scripts/python.exe")))
+        .filter(|path| path.is_file());
+    let python = bundled.map(Ok).unwrap_or_else(super::music::python)?;
+    let mut command=Command::new(python);
     command.args(["-u","-c",bootstrap]).arg(game).creation_flags(0x08000000).env("PYTHONIOENCODING","utf-8");
     if let Some(deps)=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join("GakuActors.Desktop.deps"))).filter(|p|p.is_dir()){command.env("PYTHONPATH",deps);}
     Ok(command)
@@ -29,11 +34,7 @@ impl Reader {
         Ok(Self{child,input,output})
     }
     pub fn read(&mut self,name:&str)->Result<super::thumbnail::Bitmap,String>{
-        self.read_mode(name,false)
-    }
-    pub fn read_cached(&mut self,name:&str)->Result<super::thumbnail::Bitmap,String>{self.read_mode(name,true)}
-    fn read_mode(&mut self,name:&str,cached_only:bool)->Result<super::thumbnail::Bitmap,String>{
-        let request=json!({"name":name,"cached_only":cached_only}).to_string()+"\n";self.input.write_all(request.as_bytes()).and_then(|_|self.input.flush()).map_err(|e|e.to_string())?;
+        let request=json!({"name":name}).to_string()+"\n";self.input.write_all(request.as_bytes()).and_then(|_|self.input.flush()).map_err(|e|e.to_string())?;
         let mut line=String::new();self.output.by_ref().take(750_000).read_line(&mut line).map_err(|e|e.to_string())?;
         let reply:Value=serde_json::from_str(&line).map_err(|_|"本地图标读取器未返回有效数据")?;
         let data=reply["data"].as_str().unwrap_or("");if data.is_empty(){return Err(reply["status"].as_str().unwrap_or("官方图标不可用").into());}super::thumbnail::decode(data)
@@ -54,14 +55,72 @@ pub fn prefetch(game:&Path,download:bool)->Result<(),String>{
     let mut child=command.spawn().map_err(|e|e.to_string())?;let mut input=child.stdin.take().ok_or("图标输入不可用")?;initialize(&mut input)?;drop(input);
     if child.wait().map_err(|e|e.to_string())?.success(){Ok(())}else{Err("部分图标未预缓存成功，请查看 model-icons/prefetch-report.json".into())}
 }
-pub fn cached_pair(names:&(String,String),reader:&mut Option<Reader>,start_failed:&mut bool)->Option<(Option<super::thumbnail::Bitmap>,Option<super::thumbnail::Bitmap>)>{
-    if names.0.is_empty()&&names.1.is_empty(){return None;}
-    if reader.is_none()&&!*start_failed{match super::music::game_root().and_then(|root|Reader::start(&root)){Ok(value)=>*reader=Some(value),Err(_)=>*start_failed=true}}
-    let reader=reader.as_mut()?;
-    let body=if names.0.is_empty(){None}else{Some(reader.read_cached(&names.0).ok()?)};
-    let head=if names.1.is_empty(){None}else{Some(reader.read_cached(&names.1).ok()?)};
-    Some((body,head))
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptHash(
+        algorithm: *mut std::ffi::c_void, key: *const u8, key_len: u32,
+        data: *const u8, data_len: u32, output: *mut u8, output_len: u32,
+    ) -> i32;
 }
+
+fn sha256(data: &[u8]) -> Result<String, String> {
+    // Windows 10+ CNG SHA-256 pseudo-handle (BCRYPT_SHA256_ALG_HANDLE).
+    let mut hash = [0u8; 32];
+    let len = u32::try_from(data.len()).map_err(|_| "图标数据过大")?;
+    let status = unsafe {
+        BCryptHash(0x41usize as _, std::ptr::null(), 0, data.as_ptr(), len,
+                   hash.as_mut_ptr(), hash.len() as u32)
+    };
+    if status < 0 { return Err("无法校验图标缓存".into()); }
+    Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[derive(Default)]
+pub struct Cache {
+    root: PathBuf,
+    records: HashMap<String, String>,
+}
+
+impl Cache {
+    pub fn load(game: &Path) -> Self {
+        let root = game.join("GakuLoader/Cache/gakuactors/model-icons");
+        let index: Option<Value> = fs::read(root.join("index.json")).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let mut records = HashMap::new();
+        if let Some(rows) = index.as_ref().and_then(|v| v["records"].as_array()) {
+            for row in rows {
+                if let (Some(name), Some(md5)) = (row["name"].as_str(), row["md5"].as_str()) {
+                    if md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        records.insert(name.to_owned(), md5.to_owned());
+                    }
+                }
+            }
+        }
+        Self { root, records }
+    }
+
+    pub fn read(&self, name: &str) -> Result<super::thumbnail::Bitmap, String> {
+        let missing = "官方图标尚未缓存";
+        let md5 = self.records.get(name).ok_or(missing)?;
+        let name_hash = sha256(name.as_bytes())?;
+        let stem = self.root.join("png").join(format!("{md5}-{}", &name_hash[..16]));
+        let mut meta_bytes = Vec::new();
+        fs::File::open(stem.with_extension("json")).map_err(|_| missing)?
+            .take(4097).read_to_end(&mut meta_bytes).map_err(|_| missing)?;
+        let mut data = Vec::new();
+        fs::File::open(stem.with_extension("png")).map_err(|_| missing)?
+            .take(512 * 1024 + 1).read_to_end(&mut data).map_err(|_| missing)?;
+        let invalid = "图标缓存校验失败";
+        if meta_bytes.len() > 4096 || data.len() > 512 * 1024 { return Err(invalid.into()); }
+        let meta: Value = serde_json::from_slice(&meta_bytes).map_err(|_| invalid)?;
+        if meta["version"] != 1 || meta["name"] != name || meta["source_md5"] != md5.as_str()
+            || meta["png_sha256"].as_str() != Some(sha256(&data)?.as_str()) {
+            return Err(invalid.into());
+        }
+        super::thumbnail::decode_png(&data)
+    }
+}
+
 // Only exact catalog relations are used; no filename or hairstyle guessing.
 pub fn names(snapshot:&Value,request:&Value)->(String,String){
     let find=|kind:&str,id:&str|snapshot[kind].as_array().and_then(|ps|ps.iter().find(|p|p["id"].as_str()==Some(id))).and_then(|p|p["thumbnail"].as_str()).unwrap_or("").to_owned();

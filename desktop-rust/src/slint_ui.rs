@@ -248,6 +248,10 @@ export component Manager inherits Window {
     init=>{Palette.color-scheme=ColorScheme.dark;}
     icon: @image-url("../../assets/scene-manager-window.png");
     in property <string> desktop-version;
+    in property <string> version-status;
+    in property <bool> version-checking: false;
+    in property <bool> version-has-update: false;
+    in property <string> version-latest-tag;
     in property <string> character-name;
     in property <int> character-count;
     in property <int> actor-count;
@@ -359,6 +363,13 @@ export component Manager inherits Window {
                     NavButton { text:"场景人物"; icon:"people"; selected:root.page==1; clicked=>{root.action("nav","1");} }
                     NavButton { text:"场景与道具"; icon:"scene"; selected:root.page==2; clicked=>{root.action("nav","2");} }
                     NavButton { text:"舞台导入"; icon:"stage"; selected:root.page==5; clicked=>{root.action("nav","5");} }
+                    Divider {}
+                    VerticalLayout { spacing:6px; padding-top:4px;
+                        Text { text:"版本 v" + root.desktop-version; color:ActorsTheme.muted; font-size:12px; overflow:elide; }
+                        if root.version-status!="": Text { text:root.version-status; color:root.version-has-update ? ActorsTheme.warning : ActorsTheme.muted; font-size:11px; wrap:word-wrap; min-width:0px; }
+                        if root.version-has-update: Button { text:"前往下载 " + root.version-latest-tag; primary:true; height:30px; clicked=>{root.action("open-release","");} }
+                        Button { text:root.version-checking ? "检查中…" : "检查更新"; enabled:!root.version-checking; height:30px; clicked=>{root.action("check-update","");} }
+                    }
                     Rectangle { vertical-stretch:1; }
                     if root.libraries-unlocked: NavButton { text:root.compact ? "资源库" : "资源库与导出"; icon:"library"; clicked=>{root.library-mode=true; root.library-action("refresh","");} }
                     if root.libraries-unlocked: NavButton { text:"打开乐库"; icon:"music";

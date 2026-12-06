@@ -644,7 +644,7 @@ fn start_worker(hwnd:Handle,mut client:pipe::Client) {
     let (tx,rx)=mpsc::channel::<Value>();let _=SENDER.set(tx);
     let latest=Arc::new(Mutex::new(Value::Null));let _=LATEST.set(latest.clone());
     let thumbs=Arc::new(Mutex::new(std::collections::VecDeque::new()));let _=THUMB.set(thumbs.clone());let target=hwnd as usize;
-    std::thread::spawn(move||{let mut pending:Option<(String,String,std::time::Instant)>=None;let mut queued=std::collections::VecDeque::new();let mut pending_icons=(String::new(),String::new());let mut icon_reader=None;let mut icon_reader_failed=false;loop {
+    std::thread::spawn(move||{let mut pending:Option<(String,String,std::time::Instant)>=None;let mut queued=std::collections::VecDeque::new();let mut pending_icons=(String::new(),String::new());let icon_cache=music::game_root().ok().as_deref().map(icons::Cache::load).unwrap_or_default();let mut icon_reader=None;let mut icon_reader_failed=false;loop {
         // A gallery has several independent icons. Finish each request before
         // issuing the next one so a later selection cannot overwrite its PNG.
         let mut request=if pending.is_some(){
@@ -660,10 +660,11 @@ fn start_worker(hwnd:Handle,mut client:pipe::Client) {
         if matches!(request["action"].as_str(),Some("load_thumbnail"|"load_part_thumbnail")) {
             let names=latest.lock().ok().map(|v|icons::names(&v["snapshot"],&request)).unwrap_or_default();
             let complete=if request["action"]=="load_thumbnail"{!names.0.is_empty()&&!names.1.is_empty()}else if request["kind"]=="head"{!names.1.is_empty()}else{!names.0.is_empty()};
-            if complete {if let Some((body,head))=icons::cached_pair(&names,&mut icon_reader,&mut icon_reader_failed){
+            let body=icon_cache.read(&names.0).ok();let head=icon_cache.read(&names.1).ok();
+            if complete && (names.0.is_empty() || body.is_some()) && (names.1.is_empty() || head.is_some()) {
                 if let Some((_,key,_))=pending.take(){if let Ok(mut v)=thumbs.lock(){v.push_back(ThumbResult{id:key,status:"系统模型预览图 · 预缓存".into(),bitmap:body,head_status:"系统模型预览图 · 预缓存".into(),head_bitmap:head});}}
                 unsafe{PostMessageW(target as Handle,WM_SNAPSHOT,0,0);}continue;
-            }}
+            }
         }
         match client.request(&request) {
             Ok(mut reply)=>{
@@ -976,7 +977,7 @@ pub(crate) fn main() {
         if let Err(error)=icons::prefetch(std::path::Path::new(&parts[1]),args.iter().any(|x|x=="--download")){eprintln!("{error}");std::process::exit(1);}return;
     }
     if let Some(parts)=args.windows(3).find(|p|p[0]=="--model-icon-check") {
-        let result=icons::Reader::start(std::path::Path::new(&parts[1])).and_then(|mut reader|reader.read(&parts[2].to_string_lossy()));
+        let result=icons::Cache::load(std::path::Path::new(&parts[1])).read(&parts[2].to_string_lossy());
         match result {Ok(image)=>println!("Official local icon decoded: {}x{}",image.width,image.height),Err(error)=>{eprintln!("{error}");std::process::exit(1);}}return;
     }
     if args.iter().any(|x|x=="--music-volume-get") {println!("{}",preview::load_volume());return;}

@@ -76,12 +76,25 @@ set(LOCALIFY_SHARED_SOURCES
 set(HOSTED_SOURCES
     "${ROOT}/src/host/HostedPlugin.cpp"
     "${ROOT}/src/host/HostedRuntime.cpp")
+set(ACTORS_MANIFEST "${ROOT}/../desktop-rust/Cargo.toml")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ACTORS_MANIFEST}")
+file(READ "${ACTORS_MANIFEST}" ACTORS_MANIFEST_TEXT)
+string(REGEX MATCH "\\[package\\][^[]*" ACTORS_PACKAGE "${ACTORS_MANIFEST_TEXT}")
+if(NOT ACTORS_PACKAGE MATCHES [=[
+version[ 	]*=[ 	]*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)"]=])
+    message(FATAL_ERROR "Missing GakuActors package version in ${ACTORS_MANIFEST}")
+endif()
+set(ACTORS_VERSION "${CMAKE_MATCH_1}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/GakuActorsVersion.h"
+    CONTENT [=[#pragma once
+#define GAKUACTORS_VERSION "@ACTORS_VERSION@"
+]=] @ONLY)
 set(LOCALIFY_TARGET GakuActors)
 set(LOCALIFY_OUTPUT_ROOT "${LOCALIFY_ARTIFACT_ROOT}/hosted")
 add_library(${LOCALIFY_TARGET} SHARED ${LOCALIFY_SHARED_SOURCES} ${HOSTED_SOURCES}
     "${ROOT}/../src/Plugin.cpp")
 target_compile_definitions(${LOCALIFY_TARGET} PRIVATE GKMS_HOSTED=1 GKMS_WINDOWS=1 GKMS_CAMERA_ONLY=1 GKMS_ACTORS_INTEGRATED=1)
-target_include_directories(${LOCALIFY_TARGET} PRIVATE "${ROOT}/../include" "${ROOT}/../src" "${ROOT}/../vendor" "${ROOT}/../vendor/imgui")
+target_include_directories(${LOCALIFY_TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${ROOT}/../include" "${ROOT}/../src" "${ROOT}/../vendor" "${ROOT}/../vendor/imgui")
 target_include_directories(${LOCALIFY_TARGET} PRIVATE
     "${ROOT}/src"
     "${ROOT}/src/imgui"

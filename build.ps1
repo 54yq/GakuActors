@@ -76,7 +76,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $repo 'camera-core/LICENSE') -Destination (Join-Path $OutputRoot 'GakuActors-GPL-3.0.txt') -Force
     }
     if($Target -in @('All','Tests') -and (Test-Path (Join-Path $OutputRoot 'GakuActors.dll'))){
-        & $compiler @common (Join-Path $repo 'tests/abi_tests.cpp') "/Fo$OutputRoot/obj/abi.obj" "/Fe$OutputRoot/abi_tests.exe"
+        & $compiler @common (Join-Path $repo 'tests/abi_tests.cpp') "/I$OutputRoot/integrated-cmake" "/Fo$OutputRoot/obj/abi.obj" "/Fe$OutputRoot/abi_tests.exe"
         if($LASTEXITCODE -ne 0){throw 'ABI tests did not compile.'}
         & (Join-Path $OutputRoot 'abi_tests.exe') (Join-Path $OutputRoot 'GakuActors.dll')
         if($LASTEXITCODE -ne 0){throw 'ABI tests failed.'}

@@ -21,6 +21,11 @@ impl Bitmap {
 pub fn decode(encoded:&str)->Result<Bitmap,String> {
     if encoded.len()>700_000{return Err("缩略图过大".into());}
     let bytes=base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_|"缩略图数据无效")?;
+    decode_png(&bytes)
+}
+
+pub fn decode_png(bytes: &[u8]) -> Result<Bitmap, String> {
+    if bytes.len() > 512 * 1024 { return Err("缩略图过大".into()); }
     let mut decoder=png::Decoder::new(Cursor::new(bytes));
     decoder.set_limits(png::Limits{bytes:8*1024*1024});
     decoder.set_transformations(png::Transformations::EXPAND|png::Transformations::STRIP_16);
