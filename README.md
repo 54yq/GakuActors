@@ -1,10 +1,10 @@
 # GakuActors · 桌面资源库与游戏内场景管理
 
-0.5.19 支持暂停和预览时安全释放角色动作绑定，并接入 GakuLoader Camera Authority。
+0.6.0 在游戏内 GakuActors 面板新增“打开桌面客户端”按钮，可一键启动 GakuActors 桌面客户端。
 
 GakuActors 是面向《学园偶像大师》的 **Windows 桌面客户端**，配套提供 **GakuLoader 游戏内插件**。客户端可以独立浏览、下载和导出资源，也能在游戏关闭时通过乐库试听和导出歌曲。连接游戏内插件后，同一个客户端可管理拍摄和 Live 场景中的人物、舞台、道具和相机。
 
-[v0.5.19 发布说明与插件更新包](https://github.com/54yq/GakuActors/releases/tag/v0.5.19) · [Windows x64 安装包 v0.5.7](https://github.com/54yq/GakuActors/releases/tag/v0.5.7) · [安装与升级说明](release/安装说明.md)
+[v0.6.0 发布说明与插件更新包](https://github.com/54yq/GakuActors/releases/tag/v0.6.0) · [Windows x64 安装包 v0.5.7](https://github.com/54yq/GakuActors/releases/tag/v0.5.7) · [安装与升级说明](release/安装说明.md)
 
 ## 功能一览
 

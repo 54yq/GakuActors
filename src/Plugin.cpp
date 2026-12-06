@@ -22,6 +22,7 @@
 #include <optional>
 #include <memory>
 #include <cmath>
+#include <filesystem>
 
 #ifdef GKMS_ACTORS_INTEGRATED
 extern "C" GakuStatus GakuActors_CameraCoreQuery(uint32_t,uint32_t,GakuPluginDescriptor*);
@@ -56,6 +57,7 @@ struct State {
     int resourceScene{};uint64_t photoPreparationSeen{},nextPhotoObservation{},photoHandoffDeadline{};bool photoHandoff{};int pendingPhotoChoice{};std::string resourceActiveScene;
     std::vector<Preset> modelQueue;size_t modelCursor{},modelFailures{};
     bool dialogOpen{false},preLiveDialogOpen{false},preLiveLogged{false},desktopResourceScan{false};
+    std::string desktopLaunchStatus;
     std::atomic<uint64_t> preLiveUiSeenMs{},desktopUiSeenMs{};
     std::chrono::steady_clock::time_point nextScan{};
     std::chrono::steady_clock::time_point nextPreLiveProbe{},lastPreLiveSlowLog{},nextPreLiveModelMonitor{};
@@ -992,6 +994,61 @@ static void RefreshMotionAssetsFromDesktop(State& s,const UiSnapshot& snapshot) 
         s.motionAssetCaptured=request;
     }
 }
+static std::filesystem::path ModuleDirectory(HMODULE module) {
+    std::wstring buffer(MAX_PATH,L'\0');
+    for(;;) {
+        const DWORD length=GetModuleFileNameW(module,buffer.data(),static_cast<DWORD>(buffer.size()));
+        if(length==0)return {};
+        if(length<buffer.size()){buffer.resize(length);return std::filesystem::path(buffer).parent_path();}
+        if(buffer.size()>=32768)return {};
+        buffer.resize(buffer.size()*2);
+    }
+}
+static std::filesystem::path ResolveDesktopClientPath() {
+    std::vector<std::filesystem::path> candidates;
+    HMODULE selfModule{};
+    if(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&ResolveDesktopClientPath),&selfModule)) {
+        const auto dllDir=ModuleDirectory(selfModule);
+        if(!dllDir.empty()) {
+            candidates.push_back(dllDir/".."/".."/"GakuActors"/"GakuActors.Desktop.exe");
+            candidates.push_back(dllDir/"GakuActors.Desktop.exe");
+        }
+    }
+    const auto hostDir=ModuleDirectory(nullptr);
+    if(!hostDir.empty())candidates.push_back(hostDir/"GakuActors"/"GakuActors.Desktop.exe");
+    std::error_code ec;
+    for(const auto& candidate:candidates) {
+        if(std::filesystem::is_regular_file(candidate,ec)) {
+            const auto canonical=std::filesystem::weakly_canonical(candidate,ec);
+            return ec?candidate:canonical;
+        }
+        ec.clear();
+    }
+    return {};
+}
+static void LaunchDesktopClient(State& s) {
+    const auto exePath=ResolveDesktopClientPath();
+    if(exePath.empty()) {
+        s.desktopLaunchStatus="未找到桌面客户端（GakuActors\\GakuActors.Desktop.exe）。";
+        Log(s,"Desktop client executable not found",GAKU_LOG_WARNING);
+        return;
+    }
+    const auto workDir=exePath.parent_path();
+    std::wstring commandLine=L"\""+exePath.wstring()+L"\"";
+    STARTUPINFOW si{};si.cb=sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if(!CreateProcessW(exePath.c_str(),commandLine.data(),nullptr,nullptr,FALSE,0,nullptr,workDir.c_str(),&si,&pi)) {
+        const DWORD error=GetLastError();
+        s.desktopLaunchStatus="启动桌面客户端失败（错误码 "+std::to_string(error)+"）。";
+        Log(s,"Failed to launch desktop client, error="+std::to_string(error),GAKU_LOG_WARNING);
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    s.desktopLaunchStatus="已启动桌面客户端。";
+    Log(s,"Launched desktop client");
+}
 static void DesktopImpl(void* context) {
     auto& s=*static_cast<State*>(context);if(s.stopped||!s.desktop.bind)return;
     const GakuImGuiAbi abi{IMGUI_VERSION_NUM,sizeof(ImGuiIO),sizeof(ImGuiStyle),sizeof(ImDrawVert),sizeof(ImDrawIdx),sizeof(ImWchar)};
@@ -1013,6 +1070,9 @@ static void DesktopImpl(void* context) {
     ImGui::SameLine();ImGui::BeginDisabled(!snapshot.runtime);
     if(ImGui::Button(s.preLiveDialogOpen?"收起 Live 入场前换装":"Live 入场前换装")){s.preLiveDialogOpen=!s.preLiveDialogOpen;s.dialogOpen=false;}
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    if(ImGui::Button("打开桌面客户端")){LaunchDesktopClient(s);}
+    if(!s.desktopLaunchStatus.empty())ImGui::TextWrapped("%s",s.desktopLaunchStatus.c_str());
     ImGui::TextWrapped("人物目录与头身预设；独立加载默认关闭，可显式启用实验。");
     if(s.dialogOpen) {
         ImGui::Separator();
@@ -1079,7 +1139,7 @@ static void Shutdown(void* context) noexcept {
 extern "C" GAKU_PLUGIN_EXPORT GakuStatus GakuPlugin_Query(uint32_t version,uint32_t bytes,GakuPluginDescriptor* output) {
     if(version!=GAKU_ABI_VERSION)return GAKU_E_VERSION;
     if(!output)return GAKU_E_INVALID_ARGUMENT;if(bytes<sizeof(*output))return GAKU_E_SIZE;
-    *output={1,sizeof(*output),"gakuactors","GakuActors · 场景资源管理","0.5.19",
+    *output={1,sizeof(*output),"gakuactors","GakuActors · 场景资源管理","0.6.0",
         GakuActors::Activate,GakuActors::RuntimeReady,GakuActors::Tick,GakuActors::ActorTick,GakuActors::Desktop,GakuActors::Shutdown};
     return GAKU_OK;
 }
