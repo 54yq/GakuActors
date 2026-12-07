@@ -67,6 +67,7 @@ std::function<void()> g_reload_all_data = [] { GkmsHosted::RequestReloadAllData(
 namespace {
 std::atomic_bool g_windowHookRequested{false};
 std::atomic_bool g_windowHookInstalled{false};
+HWND g_keyboardWindow{}; // Unity window thread only
 std::atomic_bool g_managedBootstrapDone{false};
 std::atomic_bool g_managedBootstrapStarted{false};
 GkmsHosted::FreeCameraInputApi g_freeInputApi;
@@ -294,8 +295,17 @@ void TickFreeCameraShortcutBlock(){
     }
     if(!g_windowHookInstalled.load(std::memory_order_acquire))InstallWindowHookOnMainThread();
     if(!g_windowHookInstalled.load(std::memory_order_acquire)){GakumasLocal::Config::enableFreeCamera=false;HostLog(GAKU_LOG_ERROR,"Free camera shortcut block: game keyboard chain unavailable; free camera disabled");return;}
-    HWND window=FindWindowW(L"UnityWndClass",L"gakumas");DWORD pid{};if(window)GetWindowThreadProcessId(window,&pid);
-    if(!window||pid!=GetCurrentProcessId())return;
+    // True End captions differ from DMM's. Use the process-owned window the
+    // keyboard chain has already subclassed for the standalone player.
+    const bool trueEnd=GetModuleHandleW(L"TrueEnd.exe")==GetModuleHandleW(nullptr);
+    const HWND window=trueEnd?g_keyboardWindow:FindWindowW(L"UnityWndClass",L"gakumas");
+    DWORD pid{};
+    if(window)GetWindowThreadProcessId(window,&pid);
+    if(!window||pid!=GetCurrentProcessId()){
+        HostLog(GAKU_LOG_ERROR,"Free camera shortcut block: Unity keyboard window unavailable (status="+
+            std::to_string(GAKU_E_UNAVAILABLE)+")");
+        return;
+    }
     if(!g_freeInputConfigured){
         if(!g_freeInputApi.Resolve(GameAssembly())){GakumasLocal::Config::enableFreeCamera=false;HostLog(GAKU_LOG_ERROR,"Free camera shortcut block: IL2CPP input exports unavailable; free camera disabled");return;}
         g_freeInputFence.Configure(&g_freeInputApi,g_services.hooks,&g_freeInputActive,&g_freeInputScene,&g_freeInputText);g_freeInputConfigured=true;
@@ -636,6 +646,7 @@ void InstallWindowHookOnMainThread() {
     SetLastError(0);
     const LONG_PTR previous=SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WndProcCallback));
     if(!previous&&GetLastError()!=0){g_windowHookInstalled.store(false);GakumasLocal::Log::Error("Game window keyboard chain: installation failed");return;}
+    g_keyboardWindow = window;
 #ifndef GKMS_CAMERA_ONLY
     LONG style = GetWindowLongW(window, GWL_STYLE);
     style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
