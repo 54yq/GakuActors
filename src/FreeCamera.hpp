@@ -68,14 +68,12 @@ class FreeCamera {
         status=reason;
         return false;
     }
-    bool EnableNative(const GakuHostApi& host,const GakuActorsCameraInputV1& input) {
+    bool EnableNativeInput(const GakuHostApi& host,const GakuActorsCameraInputV1& input,
+                           const GakuActorsCameraPoseV1& seed) {
         GakuStatus lookupStatus{};
         const auto service=Provider(host,true,&lookupStatus);
         if(!service.setEnabled)
             return StartFailed("queryService(gakuactors.camera-core)",lookupStatus,"自由视角不可用：相机输入组件未准备就绪");
-        GakuActorsCameraPoseV1 seed{};
-        if(!native_.Start(seed))
-            return StartFailed("NativeFreeCamera::Start",GAKU_E_UNAVAILABLE,"自由视角不可用：原生相机尚未就绪");
         input_=input;
         service_=service;
         const auto result=input.setSeed(&seed);
@@ -182,7 +180,11 @@ class FreeCamera {
         }
         // With a native source, the lease reserves the output and Cinemachine
         // applies the shot. The broker receives no pose or suppression state.
-        return nativeOutput?EnableNative(host,input):EnableBroker(host,output);
+        if(!nativeOutput)return EnableBroker(host,output);
+        GakuActorsCameraPoseV1 seed{};
+        if(!native_.Start(seed))
+            return StartFailed("NativeFreeCamera::Start",GAKU_E_UNAVAILABLE,"自由视角不可用：原生相机尚未就绪");
+        return EnableNativeInput(host,input,seed);
     }
 public:
     ~FreeCamera(){Shutdown();}
@@ -223,16 +225,19 @@ public:
         bool started=false;
         if(HasAuthority()) {
             started=EnableAuthority(host,input,nativeOutput);
-        } else if(nativeOutput) {
-            started=EnableNative(host,input);
         } else {
-            GakuStatus lookupStatus{};
-            const auto service=Provider(host,false,&lookupStatus);
-            if(service.setEnabled)lookupStatus=service.setEnabled(1);
-            if(lookupStatus==GAKU_OK) {
-                service_=service;
-                started=true;
-            } else StartFailed("legacy camera control",lookupStatus,"自由视角不可用：相机组件未准备就绪");
+            GakuActorsCameraPoseV1 seed{};
+            if(nativeOutput&&native_.Start(seed)) {
+                started=EnableNativeInput(host,input,seed);
+            } else if(native_.Stop()) {
+                GakuStatus lookupStatus{};
+                const auto service=Provider(host,false,&lookupStatus);
+                if(service.setEnabled)lookupStatus=service.setEnabled(1);
+                if(lookupStatus==GAKU_OK) {
+                    service_=service;
+                    started=true;
+                } else StartFailed("legacy camera control",lookupStatus,"自由视角不可用：相机组件未准备就绪");
+            }
         }
         if(!started) {
             if(!StopAndRelease())Warn("camera cleanup after failed enable is still pending");
