@@ -691,12 +691,13 @@ static void TickImpl(void* context,float) {
                 const bool logMove=command.action!=Action::Move||now-s.lastMoveLog>=std::chrono::milliseconds(250);
                 if(logMove){Log(s,std::string("Pose requested op=")+operation+" instance="+std::to_string(command.instance));if(command.action==Action::Move)s.lastMoveLog=now;}
                 auto actor=std::find_if(next.actors.begin(),next.actors.end(),[&](const SceneActor& a){return a.instance==command.instance&&a.scene==currentScene;});
-                if(!next.admitted||next.playing||actor==next.actors.end()) {
-                    s.native.notice=next.playing?"请先停止动作播放":"人物未在当前场景名单中，请扫描";
+                if(!next.admitted||actor==next.actors.end()) {
+                    s.native.notice="人物未在当前场景名单中，请扫描";
                     Log(s,std::string("Pose BLOCKED op=")+operation+" instance="+std::to_string(command.instance)+" reason="+s.native.notice,GAKU_LOG_WARNING);break;
                 }
                 float before[3]{},rotationBefore[4]{};
                 if(!s.native.ReadScenePose(*actor,before,rotationBefore)) {s.native.notice="人物身份已变化，请重新扫描";Log(s,std::string("Pose BLOCKED op=")+operation+" instance="+std::to_string(command.instance)+" reason=identity-mismatch",GAKU_LOG_WARNING);break;}
+                if(!EnsureMotionSafeForActorMutation(s,next,actor->scene,actor->instance,true,operation))break;
                 bool ok=false;float resetTarget[3]{},targetRotation[4]{};
                 if(command.action==Action::Move)ok=s.native.MoveSceneActor(*actor,command.position);
                 else if(command.action==Action::ResetPosition)ok=s.native.ResetSceneActor(*actor,false,resetTarget);
