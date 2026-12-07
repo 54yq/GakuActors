@@ -354,11 +354,14 @@ int main() {
             bool camReady{true};
             void* mainCam{reinterpret_cast<void*>(0x4444)};
             uint32_t enabled{0};
-            bool syncAcquire{false};
+            bool authorityAvailable{true};
+            GakuStatus acquireResult{GAKU_OK};
             uint64_t leaseId{500};
-            uint32_t leaseState{GAKU_CAMERA_LEASE_PENDING};
+            uint32_t leaseState{GAKU_CAMERA_LEASE_NONE};
             uint64_t epoch{1};
             int acquireCalls{0}, releaseCalls{0}, submitCalls{0}, seedCalls{0};
+            GakuCameraProviderCallbacksV1 provider{};
+            GakuStatus handoffStatus{GAKU_OK};
             uint32_t lastReleaseMode{999};
             GakuCameraDesiredStateV1 lastDesired{};
             float seededPos[3]{}, seededRot[4]{}, seededFov{0};
@@ -389,15 +392,26 @@ int main() {
                     return GAKU_OK;
                 }
                 if (std::string(name) == GAKU_SERVICE_CAMERA_AUTHORITY && ver == GAKU_CAMERA_AUTHORITY_VERSION && size >= sizeof(GakuCameraAuthorityServiceV1)) {
+                    if (!h.authorityAvailable) return GAKU_E_UNAVAILABLE;
                     auto* auth = static_cast<GakuCameraAuthorityServiceV1*>(out);
                     *auth = {};
                     auth->abiVersion = GAKU_CAMERA_AUTHORITY_VERSION;
                     auth->structSize = sizeof(*auth);
                     auth->context = &h;
+                    auth->registerProvider = [](void*, const GakuCameraProviderCallbacksV1* provider) -> GakuStatus {
+                        h.provider = *provider;
+                        return GAKU_OK;
+                    };
+                    auth->unregisterProvider = [](void*) -> GakuStatus { h.provider = {}; return GAKU_OK; };
+                    auth->confirmRelease = [](void*, uint64_t, GakuStatus status) -> GakuStatus {
+                        h.handoffStatus = status;
+                        return status;
+                    };
                     auth->acquireLease = [](void*, void*, uint32_t mask, uint32_t flags, uint64_t* outId, uint32_t* outSt, uint64_t* outEp) -> GakuStatus {
-                        if (!(mask & GAKU_CAMERA_RES_POSE) || !(flags & GAKU_CAMERA_ACQUIRE_REQUEST_HANDOFF)) return GAKU_E_INVALID_ARGUMENT;
+                        if (!(mask & GAKU_CAMERA_RES_POSE) || flags != GAKU_CAMERA_ACQUIRE_DEFAULT) return GAKU_E_INVALID_ARGUMENT;
                         ++h.acquireCalls;
-                        h.leaseState = h.syncAcquire ? GAKU_CAMERA_LEASE_ACTIVE : GAKU_CAMERA_LEASE_PENDING;
+                        if (h.acquireResult != GAKU_OK) return h.acquireResult;
+                        h.leaseState = GAKU_CAMERA_LEASE_ACTIVE;
                         ++h.epoch;
                         *outId = ++h.leaseId;
                         *outSt = h.leaseState;
@@ -462,30 +476,39 @@ int main() {
         };
         FreeCamera fc;
         fc.Configure(nullptr, {}, mainSvc);
+        fc.PrewarmAuthority(host);
         h.camReady = false;
-        check(!fc.HasAuthority(host));
+        check(fc.HasAuthority() && !fc.Enable(host,PerformanceMode::None,1) && h.enabled == 0 && h.acquireCalls == 0);
         h.camReady = true;
-        check(fc.HasAuthority(host));
-        bool pending = false;
-        check(fc.BeginAuthorityEnable(host, pending) && pending && fc.IsAuthorityPending() && !fc.Active());
-        check(fc.PollAuthorityEnable() == 0);
-        h.leaseState = GAKU_CAMERA_LEASE_ACTIVE;
-        ++h.epoch;
-        check(fc.PollAuthorityEnable() == 1 && !fc.IsAuthorityPending() && fc.Active() && fc.UsingAuthority());
+        h.acquireResult = GAKU_E_CONFLICT;
+        check(!fc.Enable(host,PerformanceMode::None,1) && !fc.Active() && h.enabled == 0 && h.submitCalls == 0 &&
+              h.acquireCalls == 1 && fc.status.find("(-5)") != std::string::npos);
+        h.acquireResult = GAKU_OK;
+        check(fc.Enable(host,PerformanceMode::None,1) && fc.Active());
         check(h.enabled == 1u && h.seedCalls == 1 && h.submitCalls == 1);
         check(h.seededPos[0] == 3.0f && h.lastDesired.fov == 52.0f && h.lastDesired.nearClipPlane == 0.001f);
         check((h.lastDesired.suppressMask & (GAKU_CAMERA_RES_FOCUS | GAKU_CAMERA_RES_CINEMACHINE)) ==
               (GAKU_CAMERA_RES_FOCUS | GAKU_CAMERA_RES_CINEMACHINE));
-        fc.TickAuthority();
+        if (h.provider.onReleaseRequested)
+            h.provider.onReleaseRequested(h.provider.userData,h.leaseId,GAKU_CAMERA_RELEASE_HANDOFF);
+        check(h.handoffStatus == GAKU_E_CONFLICT && h.enabled == 1u && fc.Active());
+        fc.Scene(true);
         check(h.submitCalls == 2);
         fc.Disable();
         check(!fc.Active() && h.enabled == 0u && h.releaseCalls == 1 && h.lastReleaseMode == GAKU_CAMERA_RELEASE_RESTORE_NATIVE);
 
-        h.syncAcquire = true;
-        check(fc.BeginAuthorityEnable(host, pending) && !pending && fc.Active());
+        check(fc.Enable(host,PerformanceMode::None,1) && fc.Active());
         h.leaseState = GAKU_CAMERA_LEASE_REVOKED;
-        fc.TickAuthority();
+        fc.Scene(true);
         check(!fc.Active() && h.enabled == 0u);
+        fc.Shutdown();
+
+        h.authorityAvailable = false;
+        FreeCamera legacy;
+        legacy.Configure(nullptr, {}, mainSvc);
+        legacy.PrewarmAuthority(host);
+        check(!legacy.HasAuthority() && legacy.Enable(host,PerformanceMode::None,1) && legacy.Active());
+        check(legacy.Disable() && h.enabled == 0u && h.acquireCalls == 3);
     }
     raw.character="hski";raw.bodyAsset="mdl_chr_nasr-casl-0000_body";
     check(ValidatePreset(raw,error)); // classification never restricts model identity

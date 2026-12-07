@@ -33,6 +33,10 @@
 #include <chrono>
 #include <memory>
 
+#ifdef GKMS_CAMERA_ONLY
+#include <GakuActorsCameraInput.h>
+#endif
+
 namespace {
 std::atomic_bool g_guiBindFailureLogged{false};
 std::atomic_bool g_injected{false};
@@ -228,6 +232,28 @@ private:
 };
 
 #ifdef GKMS_CAMERA_ONLY
+GakuStatus SetFreeCameraActive(bool enabled, const GakuActorsCameraPoseV1* seed = nullptr) {
+    if (enabled) {
+        if (!g_injected.load(std::memory_order_acquire))
+            return GAKU_E_UNAVAILABLE;
+        static bool cameraInitialized = false;
+        if (!cameraInitialized) {
+            GKCamera::initCameraSettings();
+            cameraInitialized = true;
+        }
+        if (seed) GakumasLocal::HookMain::SeedFreeCameraFromState(seed->position, seed->rotation, seed->fov);
+        GakumasLocal::HookMain::SetCameraInputOnly(seed != nullptr);
+        GakumasLocal::Config::blockFreeCameraShortcuts = true;
+        GakumasLocal::Config::enableFreeCamera = true;
+        GkmsHosted::TickFreeCameraShortcutBlock();
+        if (GkmsHosted::FreeCameraShortcutBlockReady()) return GAKU_OK;
+    }
+    GakumasLocal::Config::enableFreeCamera = false;
+    GakumasLocal::HookMain::SetCameraInputOnly(false);
+    GkmsHosted::StopFreeCameraShortcutBlock();
+    return enabled ? GAKU_E_UNAVAILABLE : GAKU_OK;
+}
+
 GakuStatus Activate(const GakuHostApi* host, void**) {
     if (!GkmsHosted::QueryServices(host) || !host->registerService) return GAKU_E_UNAVAILABLE;
     // Touch gakuloader.camera / gakuloader.camera-authority early during Activate so
@@ -242,24 +268,7 @@ GakuStatus Activate(const GakuHostApi* host, void**) {
     }
     struct CameraControl {uint32_t abiVersion,structSize;GakuStatus(*setEnabled)(uint32_t);uint32_t(*isEnabled)();uint32_t(*protectionReady)();void(*stats)(uint64_t*,uint64_t*,uint64_t*);};
     const CameraControl control{1u,sizeof(CameraControl),
-        [](uint32_t enabled)->GakuStatus {
-            if (enabled) {
-                if (!g_injected.load(std::memory_order_acquire)) return GAKU_E_UNAVAILABLE;
-                static bool cameraInitialized = false;
-                if (!cameraInitialized) { GKCamera::initCameraSettings(); cameraInitialized = true; }
-                GakumasLocal::Config::blockFreeCameraShortcuts = true;
-                GakumasLocal::Config::enableFreeCamera = true;
-                GkmsHosted::TickFreeCameraShortcutBlock();
-                if (!GkmsHosted::FreeCameraShortcutBlockReady()) {
-                    GakumasLocal::Config::enableFreeCamera = false;
-                    return GAKU_E_UNAVAILABLE;
-                }
-            } else {
-                GakumasLocal::Config::enableFreeCamera = false;
-                GkmsHosted::StopFreeCameraShortcutBlock();
-            }
-            return GAKU_OK;
-        },
+        [](uint32_t enabled) {return SetFreeCameraActive(enabled != 0);},
         []()->uint32_t{return GakumasLocal::Config::enableFreeCamera?1u:0u;},
         GkmsHosted::FreeCameraShortcutBlockReady,GkmsHosted::FreeCameraShortcutBlockStats};
     const auto controlStatus = host->registerService(host->hostContext,"gakuactors.camera-core",sizeof(control),&control);
@@ -279,29 +288,34 @@ GakuStatus Activate(const GakuHostApi* host, void**) {
         }
     };
     (void)host->registerService(host->hostContext, "gakuactors.camera-core-pose", sizeof(poseService), &poseService);
-    return GAKU_OK;
+    const GakuActorsCameraInputV1 input{1u, sizeof(input),
+        [](const GakuActorsCameraPoseV1* seed) {return SetFreeCameraActive(seed != nullptr, seed);},
+        [](GakuActorsCameraPoseV1* output) -> uint32_t {
+            if (!output || !GakumasLocal::Config::enableFreeCamera) return 0;
+            uint32_t mode{};
+            if (!GakumasLocal::HookMain::SampleFreeCameraState(output->position, output->rotation, &output->fov, &mode))
+                return 0;
+            output->firstPerson = mode == static_cast<uint32_t>(GKCamera::CameraMode::FIRST_PERSON);
+            return 1;
+        },
+        []() -> uint32_t {return g_injected.load(std::memory_order_acquire) ? 1u : 0u;}};
+    return host->registerService(host->hostContext, GAKU_SERVICE_ACTORS_CAMERA_INPUT, sizeof(input), &input);
 }
 
 void RuntimeReady(void*) {
     auto& services = GkmsHosted::g_services;
-    GakuCameraServiceV1 gakuCam{};
     GakuCameraAuthorityServiceV1 gakuAuth{};
-    const bool hasAuthority =
-        services.host.queryService(services.host.hostContext, GAKU_SERVICE_CAMERA,
-            GAKU_CAMERA_VERSION, sizeof(gakuCam), &gakuCam) == GAKU_OK &&
-        services.host.queryService(services.host.hostContext, GAKU_SERVICE_CAMERA_AUTHORITY,
-            GAKU_CAMERA_AUTHORITY_VERSION, sizeof(gakuAuth), &gakuAuth) == GAKU_OK &&
-        gakuCam.abiVersion == GAKU_CAMERA_VERSION && gakuAuth.abiVersion == GAKU_CAMERA_AUTHORITY_VERSION &&
-        gakuCam.isReady && gakuCam.isReady(gakuCam.context) != 0;
-    if (hasAuthority) {
+    const auto authorityStatus = services.host.queryService(services.host.hostContext, GAKU_SERVICE_CAMERA_AUTHORITY,
+        GAKU_CAMERA_AUTHORITY_VERSION, sizeof(gakuAuth), &gakuAuth);
+    if (authorityStatus != GAKU_E_UNAVAILABLE) {
         if (!GkmsHosted::GameAssembly()) return;
-        if (!GakumasLocal::HookMain::StartCameraAuthorityHosted()) {
-            GkmsHosted::HostLog(GAKU_LOG_ERROR,"Camera core authority-mode init failed; free camera disabled");
+        if (!GakumasLocal::HookMain::StartCameraInputHosted()) {
+            GkmsHosted::HostLog(GAKU_LOG_ERROR,"Camera core input initialization failed");
             return;
         }
         GakumasLocal::WinHooks::Keyboard::InstallWndProcHook();
         g_injected.store(true,std::memory_order_release);
-        GkmsHosted::HostLog(GAKU_LOG_INFO,"Standalone camera core ready in GakuLoader Camera Authority mode (no duplicate camera hooks)");
+        GkmsHosted::HostLog(GAKU_LOG_INFO,"Camera core input ready for native Cinemachine selection");
         return;
     }
     // Fallback for older hosts without GakuLoader Camera Authority:
@@ -338,8 +352,7 @@ void Tick(void*, float) {
     if (g_injected.load(std::memory_order_acquire)) GkmsHosted::TickFreeCameraShortcutBlock();
 }
 void Shutdown(void*) {
-    GakumasLocal::Config::enableFreeCamera=false;
-    GkmsHosted::StopFreeCameraShortcutBlock();
+    SetFreeCameraActive(false);
     g_cameraRenders.Close();
     g_cameraWrites.Close();
 }
