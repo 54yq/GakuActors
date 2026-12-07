@@ -55,8 +55,8 @@ public:
     };
 
 	inline static bool startInit;
-	inline static Progress assembliesProgress;
-	inline static Progress classProgress;
+	inline static Progress assembliesProgress{0, 1};
+	inline static Progress classProgress{0, 1};
 };
 
 class UnityResolve final {
@@ -546,7 +546,7 @@ public:
 
 		// 检查函数是否已经获取地址, 没有则自动获取
 #if WINDOWS_MODE
-		if (!address_.contains(funcName) || !address_[funcName]) address_[funcName] = static_cast<void*>(GetProcAddress(static_cast<HMODULE>(hmodule_), funcName.c_str()));
+		if (!address_.contains(funcName) || !address_[funcName]) address_[funcName] = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(hmodule_), funcName.c_str()));
 #elif  ANDROID_MODE || LINUX_MODE
 		if (address_.find(funcName) == address_.end() || !address_[funcName]) {
             auto xdlAddr = xdl_sym(hmodule_, funcName.c_str(), NULL);

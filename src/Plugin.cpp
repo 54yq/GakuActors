@@ -83,8 +83,7 @@ struct State {
     bool handoffRequested{},resourceEnablePending{};
     std::chrono::steady_clock::time_point resourceEnableDeadline{};
     bool cameraHandoffRequested{},freeCameraPending{};
-    bool cameraPerformanceScene{};
-    int cameraScene{};
+    int cameraScene{},cameraActorScene{};
     std::chrono::steady_clock::time_point nextCameraProbe{};
     std::chrono::steady_clock::time_point freeCameraDeadline{};
     struct PoseCheck {SceneActor actor;float position[3]{},rotation[4]{};std::chrono::steady_clock::time_point due;std::string operation;};
@@ -255,7 +254,7 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     Query(s,GAKU_SERVICE_HOOKS,s.hooks);Query(s,GAKU_SERVICE_MAIN_THREAD,s.mainThread);
     s.stageHook.Configure(&s.native,&s.gate,s.hooks,s.mainThread);
     s.preLiveHook.Configure(&s.native,s.hooks,s.mainThread);
-    s.freeCamera.Configure(&s.native,s.hooks,s.mainThread);
+    s.freeCamera.Configure(&s.native,s.log,s.mainThread);
     s.freeCamera.PrewarmAuthority(s.host);
     s.native.trace=s.diagnostics?+[](const char* text){Log(state,text);}:nullptr;
     const auto root=ConfigRoot(s);if(!root.empty())s.store.SetFile(root/L"actor_presets.json");
@@ -364,6 +363,8 @@ static void TickImpl(void* context,float) {
         if(next.admitted&&!s.gate.MatchesActive(activeScene)){s.gate.Reset();next.admitted=false;}
         if(next.admitted||!s.previewScene)next.activeSceneName=next.admitted?activeScene:std::string{};
         next.inLive=next.admitted&&s.gate.Mode()==PerformanceMode::Live;
+        const auto cameraMode=next.admitted?s.gate.Mode():PerformanceMode::None;
+        const int currentScene=next.admitted?s.gate.Scene():0;
         if(!next.inLive){next.liveModels.clear();next.preLiveModelStatus.clear();}
         const bool cameraRequested=std::any_of(commands.begin(),commands.end(),[](const Command& command){
             return command.action==Action::FreeCamera;
@@ -374,33 +375,21 @@ static void TickImpl(void* context,float) {
             int cameraScene=0;
             try {cameraScene=s.native.ActiveSceneHandle();}catch(const std::exception&){}
             next.freeCameraCanEnable=cameraScene!=0&&s.freeCamera.Available(s.host);
-            if(cameraOwned&&(cameraScene!=s.cameraScene||next.admitted!=s.cameraPerformanceScene)){
+            if(cameraOwned&&(cameraScene!=s.cameraScene||currentScene!=s.cameraActorScene)){
                 s.freeCameraPending=false;
                 s.freeCamera.Disable();
                 s.freeCamera.status="场景发生变化，自由视角已关闭";
             }
             s.cameraScene=cameraScene;
-            s.cameraPerformanceScene=next.admitted;
+            s.cameraActorScene=currentScene;
         }
+        const int cameraOutputScene=currentScene?currentScene:s.cameraScene;
         s.freeCamera.Scene(next.freeCameraCanEnable);
         if(s.freeCameraPending){
-            if(s.freeCamera.IsAuthorityPending()){
-                const int poll=s.freeCamera.PollAuthorityEnable();
-                if(poll>0){
-                    s.freeCameraPending=false;
-                    Log(s,std::string("Free camera authority handoff completed (lease=")+std::to_string(s.freeCamera.LeaseId())+", epoch="+std::to_string(s.freeCamera.LeaseEpoch())+"): "+s.freeCamera.status);
-                }else if(poll<0){
-                    s.freeCameraPending=false;s.freeCamera.Disable();
-                    Log(s,std::string("Free camera authority handoff failed: ")+s.freeCamera.status,GAKU_LOG_WARNING);
-                }else if(now>=s.freeCameraDeadline){
-                    s.freeCameraPending=false;s.freeCamera.Disable();
-                    s.freeCamera.status="等待 Camera Authority 释放相机超时，自由视角未启用";
-                    Log(s,s.freeCamera.status,GAKU_LOG_WARNING);
-                }
-            }else if(s.cameraHandoffRequested){
+            if(s.cameraHandoffRequested){
                 if(s.cameraHandoff.isReleased&&s.cameraHandoff.isReleased()){
                     s.freeCameraPending=false;
-                    if(!s.freeCamera.Enable(s.host)){if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;}
+                    s.freeCamera.Enable(s.host,cameraMode,cameraOutputScene);
                     Log(s,std::string("Free camera handoff completed: ")+s.freeCamera.status);
                 }else if(now>=s.freeCameraDeadline){
                     s.freeCameraPending=false;if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
@@ -411,14 +400,12 @@ static void TickImpl(void* context,float) {
                 s.freeCameraPending=false;
             }
         }
-        s.freeCamera.TickAuthority();
         if(s.cameraHandoffRequested&&!s.freeCameraPending&&!s.freeCamera.Active()){
             if(s.cameraHandoff.request)s.cameraHandoff.request(0);
             s.cameraHandoffRequested=false;
             Log(s,"Free camera ended; Motion camera handoff released");
         }
         if(s.diagnostics&&s.freeCamera.Active()&&now-s.lastFreeCameraLog>=std::chrono::seconds(5)){Log(s,s.freeCamera.Diagnostics());s.lastFreeCameraLog=now;}
-        const int currentScene=next.admitted?s.gate.Scene():0;
         if(s.resourceScene!=currentScene||s.resourceActiveScene!=(next.admitted?activeScene:std::string{})){
             ++s.motionAssetRequest;
             s.liveResourceScanned=false;s.previewScene=0;next.resourceStatus.clear();
@@ -647,23 +634,13 @@ static void TickImpl(void* context,float) {
             case Action::FreeCamera:
                 if(command.instance) {
                     if(!next.freeCameraCanEnable){s.freeCamera.status="当前场景的相机组件尚未就绪";break;}
-                    if(s.freeCamera.Active()||s.freeCameraPending||s.freeCamera.ProviderActive(s.host))break;
-                    if(s.freeCamera.HasAuthority(s.host)){
-                        bool pending=false;
-                        if(!s.freeCamera.BeginAuthorityEnable(s.host,pending)){
-                            Log(s,std::string("Free camera authority enable failed: ")+s.freeCamera.status,GAKU_LOG_WARNING);
-                        } else if(pending){
-                            s.freeCameraPending=true;s.freeCameraDeadline=now+std::chrono::seconds(15);
-                            Log(s,"Free camera authority handoff requested (pending lease)");
-                        } else {
-                            Log(s,std::string("Free camera authority enabled synchronously (lease=")+std::to_string(s.freeCamera.LeaseId())+", epoch="+std::to_string(s.freeCamera.LeaseEpoch())+")");
-                        }
-                    } else if(next.admitted&&(s.playback.isPlaying||s.cameraHandoff.request)){
+                    if(s.freeCameraPending||s.freeCamera.ProviderActive(s.host))break;
+                    if(!s.freeCamera.HasAuthority()&&next.admitted&&(s.playback.isPlaying||s.cameraHandoff.request)){
                         if(!s.cameraHandoff.request||!s.cameraHandoff.isReleased){s.freeCamera.status="Motion 版本不支持相机交接，请更新配套版本";break;}
                         if(!s.cameraHandoff.request(1)){s.freeCamera.status="Motion 拒绝释放相机";break;}
                         s.cameraHandoffRequested=true;s.freeCameraPending=true;s.freeCameraDeadline=now+std::chrono::seconds(15);
                         s.freeCamera.status="正在等待 Motion 释放相机";
-                    } else s.freeCamera.Enable(s.host);
+                    } else s.freeCamera.Enable(s.host,cameraMode,cameraOutputScene);
                 } else {
                     s.freeCameraPending=false;s.freeCamera.DisableFromUser(s.host);
                     if(s.cameraHandoffRequested&&s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;

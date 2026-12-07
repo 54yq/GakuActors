@@ -19,6 +19,7 @@ namespace GakuActors {
 // addresses, field offsets or managed objects are persisted in presets/UI.
 class NativeApi {
     friend struct NativeApiTestAccess;
+    friend class NativeFreeCamera;
     HMODULE module_{};
     void* (*domainGet_)(){};
     const void** (*assemblies_)(void*,size_t*){};

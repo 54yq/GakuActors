@@ -34,7 +34,6 @@
 #ifdef GKMS_WINDOWS
     #include "../windowsPlatform.hpp"
     #include "GyroEmu.hpp"
-    #include "cpprest/details/http_helpers.h"
     #include "../resourceUpdate/resourceUpdate.hpp"
 #endif
 #ifdef GKMS_HOSTED
@@ -76,8 +75,26 @@ namespace GakumasLocal::HookMain {
         std::atomic<unsigned long long> g_i18nDetoursSeen{0};
         std::atomic<unsigned long long> g_i18nDetoursTranslated{0};
         std::atomic<unsigned long long> g_freeCameraPushes{0};
+#ifdef GKMS_CAMERA_ONLY
+        std::atomic_bool g_cameraInputOnly{false};
+#endif
+        UnityResolve::UnityType::Vector3 g_freeCameraUp{0, 1, 0};
     }
     unsigned long long FreeCameraPushCount(){return g_freeCameraPushes.load(std::memory_order_relaxed);}
+
+#ifdef GKMS_CAMERA_ONLY
+    void SetCameraInputOnly(bool enabled) {
+        g_cameraInputOnly.store(enabled, std::memory_order_release);
+    }
+#endif
+
+    static bool FreeCameraWritesEnabled() {
+#ifdef GKMS_CAMERA_ONLY
+        if (g_cameraInputOnly.load(std::memory_order_acquire)) return false;
+#endif
+        return Config::enableFreeCamera;
+    }
+
 
     inline void NoteTextSeen() { g_textDetoursSeen.fetch_add(1, std::memory_order_relaxed); }
     inline void NoteTextTranslated() { g_textDetoursTranslated.fetch_add(1, std::memory_order_relaxed); }
@@ -162,7 +179,7 @@ namespace GakumasLocal::HookMain {
     UnityResolve::UnityType::Transform* cameraTransformCache = nullptr;
 
     void CheckAndUpdateMainCamera(UnityResolve::UnityType::Camera* fallbackCamera = nullptr) {
-        if (!Config::enableFreeCamera) return;
+        if (!FreeCameraWritesEnabled()) return;
         if (IsNativeObjectAlive(mainCameraCache) && IsNativeObjectAlive(cameraTransformCache)) return;
 
         // 优先使用游戏传入的真实相机（渲染回调 / FOV hook 捕获）。
@@ -203,7 +220,7 @@ namespace GakumasLocal::HookMain {
     }
 
     DEFINE_HOOK(void, Unity_set_fieldOfView, (UnityResolve::UnityType::Camera* self, float value)) {
-        if (Config::enableFreeCamera) {
+        if (FreeCameraWritesEnabled()) {
             // self 是游戏传的真实相机，直接捕获。
             // Cinemachine 每帧会把镜头参数应用到输出相机，这里拿到的就是实际游戏相机。
             if (self != mainCameraCache) {
@@ -218,7 +235,7 @@ namespace GakumasLocal::HookMain {
     }
 
     DEFINE_HOOK(float, Unity_get_fieldOfView, (UnityResolve::UnityType::Camera* self)) {
-        if (Config::enableFreeCamera) {
+        if (FreeCameraWritesEnabled()) {
             if (self != mainCameraCache) {
                 mainCameraCache = self;
                 cameraTransformCache = nullptr;
@@ -442,7 +459,7 @@ namespace GakumasLocal::HookMain {
         if (GkmsHosted::NotifyMainCamera(&result))
             return static_cast<UnityResolve::UnityType::Camera*>(result);
 #endif
-        if (Config::enableFreeCamera && ret && ret != mainCameraCache) {
+        if (FreeCameraWritesEnabled() && ret && ret != mainCameraCache) {
             mainCameraCache = ret;
             cameraTransformCache = nullptr;
         }
@@ -451,7 +468,7 @@ namespace GakumasLocal::HookMain {
 
     DEFINE_HOOK(UnityResolve::UnityType::Transform*, Component_get_transform, (void* self, void* mtd)) {
         auto ret = Component_get_transform_Orig(self, mtd);
-        if (Config::enableFreeCamera && mainCameraCache && self == mainCameraCache) {
+        if (FreeCameraWritesEnabled() && mainCameraCache && self == mainCameraCache) {
             cameraTransformCache = ret;
         }
         return ret;
@@ -510,9 +527,9 @@ namespace GakumasLocal::HookMain {
     DEFINE_HOOK(void, CinemachineBrain_PushStateToUnityCamera, (void* self, void* state, void* mtd)) {
 #ifdef GKMS_HOSTED
         const auto vrDispatch = GkmsHosted::BeforeCameraRenderPush(self, state);
-        if (!vrDispatch.active && Config::enableFreeCamera && state) {
+        if (!vrDispatch.active && FreeCameraWritesEnabled() && state) {
 #else
-        if (Config::enableFreeCamera && state) {
+        if (FreeCameraWritesEnabled() && state) {
 #endif
             CheckAndUpdateMainCamera();
 
@@ -545,7 +562,7 @@ namespace GakumasLocal::HookMain {
     DEFINE_HOOK(void, Unity_SetPositionAndRotation_Injected, (UnityResolve::UnityType::Transform* self,
                                                               UnityResolve::UnityType::Vector3* position,
                                                               UnityResolve::UnityType::Quaternion* rotation)) {
-        if (Config::enableFreeCamera) {
+        if (FreeCameraWritesEnabled()) {
             CheckAndUpdateMainCamera();
 
             const auto isControl = IsCameraControlTransform(self);
@@ -568,7 +585,7 @@ namespace GakumasLocal::HookMain {
     // 兜底：游戏若用局部坐标写相机（rig 挂载场景），位置同样接管。
     DEFINE_HOOK(void, Unity_set_localPosition_Injected, (UnityResolve::UnityType::Transform* self,
                                                          UnityResolve::UnityType::Vector3* data)) {
-        if (Config::enableFreeCamera) {
+        if (FreeCameraWritesEnabled()) {
             CheckAndUpdateMainCamera();
 
             const auto isControl = IsCameraControlTransform(self);
@@ -602,7 +619,7 @@ namespace GakumasLocal::HookMain {
     }
 
     DEFINE_HOOK(void, Unity_set_rotation_Injected, (UnityResolve::UnityType::Transform* self, UnityResolve::UnityType::Quaternion* value)) {
-        if (Config::enableFreeCamera) {
+        if (FreeCameraWritesEnabled()) {
             const auto isControl = IsCameraControlTransform(self);
             if (isControl) {
                 const auto cameraMode = GKCamera::GetCameraMode();
@@ -658,7 +675,7 @@ namespace GakumasLocal::HookMain {
     }
 
     DEFINE_HOOK(void, Unity_set_position_Injected, (UnityResolve::UnityType::Transform* self, UnityResolve::UnityType::Vector3* data)) {
-        if (Config::enableFreeCamera) {
+        if (FreeCameraWritesEnabled()) {
             CheckAndUpdateMainCamera();
 
             const auto isControl = IsCameraControlTransform(self);
@@ -777,7 +794,7 @@ namespace GakumasLocal::HookMain {
         if (GkmsHosted::NotifyEndCamera(camera)) return;
 #endif
 
-        if (Config::enableFreeCamera) {
+        if (FreeCameraWritesEnabled()) {
             // Camera.main 可能拿不到 3.0.0 实际渲染相机，用当前正在渲染的相机兜底
             CheckAndUpdateMainCamera(static_cast<UnityResolve::UnityType::Camera*>(camera));
             if (mainCameraCache && IsNativeObjectAlive(mainCameraCache)) {
@@ -927,7 +944,7 @@ namespace GakumasLocal::HookMain {
     }
 
 #ifdef GKMS_WINDOWS
-    struct TransparentStringHash : std::hash<std::wstring>, std::hash<std::wstring_view>
+    struct TransparentStringHash : std::hash<std::wstring_view>
     {
         using is_transparent = void;
     };
@@ -1016,7 +1033,8 @@ namespace GakumasLocal::HookMain {
     }
 
     Il2CppGCHandle GetBundleHandleByAssetName(std::string assetName) {
-        return GetBundleHandleByAssetName(utility::conversions::to_string_t(assetName));
+        const auto utf16 = Misc::ToUTF16(assetName);
+        return GetBundleHandleByAssetName(std::wstring(utf16.begin(), utf16.end()));
     }
 
     Il2CppGCHandle ReplaceFontHandle = nullptr;
@@ -2562,7 +2580,7 @@ namespace GakumasLocal::HookMain {
 #endif
 
     DEFINE_HOOK(bool, VLDOF_IsActive, (void* self)) {
-        if (Config::enableFreeCamera) return false;
+        if (FreeCameraWritesEnabled()) return false;
         return VLDOF_IsActive_Orig(self);
     }
 
@@ -3871,7 +3889,7 @@ namespace GakumasLocal::HookMain {
     }
 
 #ifdef GKMS_HOSTED
-    bool StartCameraAuthorityHosted() {
+    bool StartCameraInputHosted() {
         auto il2cpp_module = GetModuleHandle("GameAssembly.dll");
         if (!il2cpp_module) {
             Log::ErrorFmt("GameAssembly.dll not loaded.");
@@ -3879,7 +3897,7 @@ namespace GakumasLocal::HookMain {
         }
         UnityResolve::Init(il2cpp_module, UnityResolve::Mode::Il2Cpp, Config::lazyInit);
         if (!GkmsHosted::RegisterActorEntryBefore("gakuactors.camera-follow", &HookMain::HostedActorEntryBefore)) {
-            Log::ErrorFmt("StartCameraAuthorityHosted: actor entry registration failed");
+            Log::ErrorFmt("StartCameraInputHosted: actor entry registration failed");
             return false;
         }
         return true;
@@ -3911,9 +3929,10 @@ namespace GakumasLocal::HookMain {
         } break;
         }
         UnityResolve::UnityType::Quaternion q{};
-        if (!TryLookRotationQuat(forward, UnityResolve::UnityType::Vector3(0.0f, 1.0f, 0.0f), &q)) {
+        const UnityResolve::UnityType::Vector3 worldUp{0, 1, 0};
+        const auto& up = mode == GKCamera::CameraMode::FREE ? g_freeCameraUp : worldUp;
+        if (!TryLookRotationQuat(forward, up, &q) && !TryLookRotationQuat(forward, worldUp, &q))
             return 0u;
-        }
         outPos[0] = pos.x;
         outPos[1] = pos.y;
         outPos[2] = pos.z;
@@ -3948,7 +3967,10 @@ namespace GakumasLocal::HookMain {
         constexpr float kRadToDeg = 57.2957795f;
         GKCamera::baseCamera.horizontalAngle = std::asin(uy) * kRadToDeg;
         GKCamera::baseCamera.verticalAngle = std::atan2(ux, -uz) * kRadToDeg;
-        if (std::isfinite(fov) && fov >= 5.0f && fov <= 160.0f) {
+        g_freeCameraUp = {2.0f * (x * y - w * z), 1.0f - 2.0f * (x * x + z * z),
+                          2.0f * (y * z + w * x)};
+        GKCamera::SetCameraMode(GKCamera::CameraMode::FREE);
+        if (std::isfinite(fov) && fov >= 1.0f && fov <= 179.0f) {
             GKCamera::baseCamera.fov = fov;
         }
     }

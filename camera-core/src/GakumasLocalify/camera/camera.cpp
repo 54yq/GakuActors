@@ -2,15 +2,10 @@
 #include "camera.hpp"
 #include <thread>
 #include <cmath>
+#include <numbers>
 #include "../Misc.hpp"
 #include "../BaseDefine.h"
 #include "../../platformDefine.hpp"
-
-#ifdef GKMS_WINDOWS
-    #include <corecrt_math_defines.h>
-#endif // GKMS_WINDOWS
-
-
 
 namespace GKCamera {
 	BaseCamera::Camera baseCamera{};
@@ -401,7 +396,7 @@ namespace GKCamera {
         // offset: z 远近, y 高低, x角度
         const float angleX = offset.x;
         const float distanceZ = offset.z;
-        const float angleRad = angleX * (M_PI / 180.0f);
+        const float angleRad = angleX * (std::numbers::pi / 180.0f);
         const float newX = target.x + distanceZ * std::sin(angleRad);
         const float newZ = target.z + distanceZ * std::cos(angleRad);
         const float newY = target.y + offset.y;
@@ -452,7 +447,7 @@ namespace GKCamera {
         static GakumasLocal::Misc::FixedSizeQueue<float> recordsY(60);
 
         const float angleX = posOffset.x;
-        const float angleRad = (angleX + (followPosOffset.z >= 0 ? 90.0f : -90.0f)) * (M_PI / 180.0f);
+        const float angleRad = (angleX + (followPosOffset.z >= 0 ? 90.0f : -90.0f)) * (std::numbers::pi / 180.0f);
 
         UnityResolve::UnityType::Vector3 newTargetPos = targetPos;
         newTargetPos.y = CheckNewY(targetPos, recordY, recordsY);
@@ -625,6 +620,7 @@ namespace GKCamera {
 	}
 
 	void on_cam_rawinput_keyboard(int message, int key) {
+		std::lock_guard lock(baseCameraMutex);
 		if (message == WM_KEYDOWN || message == WM_KEYUP) {
 			switch (key) {
 			case KEY_W:
@@ -731,6 +727,7 @@ namespace GKCamera {
 
     void
     on_cam_rawinput_joystick(JoystickEvent event) {
+        std::lock_guard lock(baseCameraMutex);
         int message = event.getMessage();
         float leftStickX = event.getLeftStickX();
         float leftStickY = event.getLeftStickY();
