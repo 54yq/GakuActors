@@ -1,15 +1,10 @@
 #pragma once
-#include "NativeApi.hpp"
-#include <GakuCamera.h>
+#include "NativeFreeCamera.hpp"
 #include <GakuCameraAuthority.h>
-#include <GakuPlugin.h>
 #include <atomic>
-#include <memory>
 #include <string>
 
 namespace GakuActors {
-// Coordinates the button and scene lifetime with the hosted camera service
-// (either GakuLoader Camera Authority or legacy Localify camera hooks).
 struct LocalifyFreeCameraControl {
     uint32_t abiVersion,structSize;
     GakuStatus(*setEnabled)(uint32_t);
@@ -22,268 +17,303 @@ struct CameraCorePoseControl {
     uint32_t(*sampleDesiredState)(float outPos[3],float outRot[4],float* outFov,uint32_t* outMode);
     void(*seedFromCameraState)(const float pos[3],const float rot[4],float fov);
 };
+
 class FreeCamera {
     GakuMainThreadService main_{};
+    GakuLogService log_{};
     LocalifyFreeCameraControl service_{};
+    GakuActorsCameraInputV1 input_{};
     CameraCorePoseControl poseSvc_{};
+    NativeFreeCamera native_;
     GakuCameraServiceV1 camSvc_{};
     GakuCameraAuthorityServiceV1 authSvc_{};
-    struct ProviderControl { std::atomic<FreeCamera*> owner{nullptr}; };
-    std::shared_ptr<ProviderControl> providerCtrl_;
-    bool providerRegistered_{false};
-    void* targetCamera_{nullptr};
-    bool usingAuthority_{false};
-    bool pendingAuthority_{false};
-    uint64_t leaseId_{0};
-    uint64_t leaseEpoch_{0};
+    GakuStatus authorityLookup_{GAKU_E_UNAVAILABLE};
+    bool providerRegistered_{};
+    uint64_t leaseId_{}, leaseEpoch_{};
     std::atomic_bool active_{false};
     uint64_t startPushes_{};
-    static LocalifyFreeCameraControl Provider(const GakuHostApi& host){
+
+    template<class Service>
+    static GakuStatus Query(const GakuHostApi& host,const char* name,Service& service) {
+        if(!host.queryService)return GAKU_E_UNAVAILABLE;
+        const auto result=host.queryService(host.hostContext,name,1,sizeof(service),&service);
+        if(result!=GAKU_OK)return result;
+        if(service.abiVersion!=1)return GAKU_E_VERSION;
+        return service.structSize>=sizeof(service)?GAKU_OK:GAKU_E_SIZE;
+    }
+    static LocalifyFreeCameraControl Provider(const GakuHostApi& host,bool integratedOnly=false,
+        GakuStatus* lookupStatus=nullptr) {
         LocalifyFreeCameraControl service{};
-        if(!host.queryService)return {};
-        auto result=host.queryService(host.hostContext,"gakulocalify.free-camera-control",1,sizeof(service),&service);
+        auto result=integratedOnly?GAKU_E_UNAVAILABLE:Query(host,"gakulocalify.free-camera-control",service);
         if(result!=GAKU_OK){
             service={};
-            result=host.queryService(host.hostContext,"gakuactors.camera-core",1,sizeof(service),&service);
+            result=Query(host,"gakuactors.camera-core",service);
         }
-        if(result!=GAKU_OK||service.abiVersion!=1||service.structSize<sizeof(service)||!service.setEnabled||
-           !service.isEnabled||!service.protectionReady||!service.stats)return {};
-        return service;
+        if(result==GAKU_OK&&(!service.setEnabled||!service.isEnabled||!service.protectionReady||!service.stats))
+            result=GAKU_E_UNAVAILABLE;
+        if(lookupStatus)*lookupStatus=result;
+        return result==GAKU_OK?service:LocalifyFreeCameraControl{};
     }
-
-    bool QueryControl(const GakuHostApi& host){
-        const auto service=Provider(host);
-        if(!service.setEnabled){
-            return false;
-        }
+    static GakuActorsCameraInputV1 Input(const GakuHostApi& host) {
+        GakuActorsCameraInputV1 input{};
+        if(Query(host,GAKU_SERVICE_ACTORS_CAMERA_INPUT,input)!=GAKU_OK||
+           !input.setSeed||!input.sample||!input.isReady||!input.isReady())return {};
+        return input;
+    }
+    void Warn(const std::string& message) const {
+        if(log_.write)log_.write(log_.context,GAKU_LOG_WARNING,("[GakuActors] Free camera: "+message).c_str());
+    }
+    bool StartFailed(const char* call,GakuStatus result,const char* reason) {
+        Warn(std::string(call)+" failed (status="+std::to_string(result)+")");
+        status=reason;
+        return false;
+    }
+    bool EnableNativeInput(const GakuHostApi& host,const GakuActorsCameraInputV1& input,
+                           const GakuActorsCameraPoseV1& seed) {
+        GakuStatus lookupStatus{};
+        const auto service=Provider(host,true,&lookupStatus);
+        if(!service.setEnabled)
+            return StartFailed("queryService(gakuactors.camera-core)",lookupStatus,"自由视角不可用：相机输入组件未准备就绪");
+        input_=input;
         service_=service;
-        CameraCorePoseControl pose{};
-        if(host.queryService(host.hostContext,"gakuactors.camera-core-pose",1,sizeof(pose),&pose)==GAKU_OK&&
-            pose.abiVersion==1&&pose.structSize>=sizeof(pose)&&pose.sampleDesiredState&&pose.seedFromCameraState){
-            poseSvc_=pose;
-        } else {
-            poseSvc_={};
-        }
+        const auto result=input.setSeed(&seed);
+        if(result!=GAKU_OK)
+            return StartFailed("gakuactors.camera-input.setSeed",result,"自由视角不可用：相机输入组件未准备就绪");
         return true;
     }
-    bool SubmitAuthorityFrame(){
-        if(!usingAuthority_||leaseId_==0||!authSvc_.submitState||!poseSvc_.sampleDesiredState)return false;
-        float pos[3]{},rot[4]{},fov=60.0f;uint32_t mode=0;
-        if(!poseSvc_.sampleDesiredState(pos,rot,&fov,&mode))return false;
+    bool SubmitAuthorityFrame() {
         GakuCameraDesiredStateV1 desired{};
         desired.abiVersion=GAKU_CAMERA_AUTHORITY_VERSION;
         desired.structSize=sizeof(desired);
+        uint32_t mode=0;
+        if(!poseSvc_.sampleDesiredState(desired.position,desired.rotation,&desired.fov,&mode))return false;
         desired.resourceMask=GAKU_CAMERA_RES_POSE|GAKU_CAMERA_RES_LENS;
         desired.suppressMask=GAKU_CAMERA_RES_FOCUS|GAKU_CAMERA_RES_CINEMACHINE;
-        desired.position[0]=pos[0];desired.position[1]=pos[1];desired.position[2]=pos[2];
-        desired.rotation[0]=rot[0];desired.rotation[1]=rot[1];desired.rotation[2]=rot[2];desired.rotation[3]=rot[3];
-        desired.fov=fov;
-        if(mode==1u){
+        if(mode==1u) {
             desired.stateFlags=GAKU_CAMERA_STATE_HAS_CLIP;
             desired.nearClipPlane=0.001f;
             desired.farClipPlane=1000.0f;
         }
         return authSvc_.submitState(authSvc_.context,leaseId_,&desired)==GAKU_OK;
     }
-    static void OnAuthorityReleaseRequested(void* userData,uint64_t leaseId,uint32_t){
-        if(!userData)return;
-        if(auto* self=static_cast<ProviderControl*>(userData)->owner.load(std::memory_order_acquire)){
-            self->HandleAuthorityReleaseRequested(leaseId);
-        }
+    bool EnableBroker(const GakuHostApi& host,void* output) {
+        const auto service=Provider(host,true);
+        CameraCorePoseControl pose{};
+        if(!service.setEnabled||Query(host,"gakuactors.camera-core-pose",pose)!=GAKU_OK||
+           !pose.seedFromCameraState||!pose.sampleDesiredState)
+            return StartFailed("queryService(gakuactors.camera-core-pose)",GAKU_E_UNAVAILABLE,"自由视角不可用：相机姿态组件未加载");
+        GakuCameraStateV1 seed{};
+        seed.abiVersion=GAKU_CAMERA_VERSION;
+        seed.structSize=sizeof(seed);
+        const auto read=camSvc_.readState(camSvc_.context,output,sizeof(seed),&seed);
+        if(read!=GAKU_OK)return StartFailed("gakuloader.camera.readState",read,"自由视角不可用：无法读取相机姿态");
+        service_=service;
+        const auto result=service.setEnabled(1);
+        if(result!=GAKU_OK)
+            return StartFailed("gakuactors.camera-core.setEnabled",result,"自由视角不可用：相机组件未准备就绪");
+        poseSvc_=pose;
+        poseSvc_.seedFromCameraState(seed.position,seed.rotation,seed.fov);
+        if(!SubmitAuthorityFrame())
+            return StartFailed("Camera Authority initial pose",GAKU_E_UNAVAILABLE,"自由视角不可用：无法应用相机姿态");
+        return true;
     }
-    static void OnAuthorityAvailable(void* userData,uint64_t){
-        if(!userData)return;
-    }
-    void HandleAuthorityReleaseRequested(uint64_t leaseId){
-        if(leaseId==0||(leaseId_!=0&&leaseId_!=leaseId))return;
-        const bool ok=!service_.setEnabled||service_.setEnabled(0)==GAKU_OK;
+    bool StopSource() {
         active_.store(false,std::memory_order_release);
-        usingAuthority_=false;pendingAuthority_=false;leaseId_=0;leaseEpoch_=0;targetCamera_=nullptr;
-        service_={};
-        status=ok?"自由视角已让出相机控制权":"自由视角释放相机失败";
-        if(authSvc_.confirmRelease){
-            authSvc_.confirmRelease(authSvc_.context,leaseId,ok?GAKU_OK:GAKU_E_INTERNAL);
-        }
+        const bool inputStopped=input_.setSeed?input_.setSeed(nullptr)==GAKU_OK:
+            !service_.setEnabled||service_.setEnabled(0)==GAKU_OK;
+        if(inputStopped){input_={};service_={};poseSvc_={};}
+        return native_.Stop()&&inputStopped;
     }
-    bool FinishAuthorityEnable(){
-        GakuCameraStateV1 liveSeed{};
-        liveSeed.abiVersion=GAKU_CAMERA_VERSION;liveSeed.structSize=sizeof(liveSeed);
-        void* cam=targetCamera_;
-        if((!cam||(camSvc_.isCameraAlive&&camSvc_.isCameraAlive(camSvc_.context,cam)==0))&&camSvc_.getMainCamera){
-            void* mainCam=nullptr;
-            if(camSvc_.getMainCamera(camSvc_.context,&mainCam)==GAKU_OK&&mainCam)cam=mainCam;
-        }
-        const bool hasLiveSeed=cam&&camSvc_.readState&&
-            camSvc_.readState(camSvc_.context,cam,sizeof(liveSeed),&liveSeed)==GAKU_OK;
-        if(!service_.setEnabled||service_.setEnabled(1)!=GAKU_OK){
-            if(leaseId_!=0&&authSvc_.releaseLease){
-                authSvc_.releaseLease(authSvc_.context,leaseId_,GAKU_CAMERA_RELEASE_RESTORE_NATIVE);
+    bool StopAndRelease() {
+        if(!StopSource())return false;
+        if(leaseId_) {
+            const auto result=authSvc_.releaseLease(authSvc_.context,leaseId_,GAKU_CAMERA_RELEASE_RESTORE_NATIVE);
+            if(result!=GAKU_OK&&result!=GAKU_E_CAMERA_STALE_LEASE&&result!=GAKU_E_SHUTTING_DOWN) {
+                Warn("Camera Authority releaseLease failed (status="+std::to_string(result)+")");
+                return false;
             }
-            leaseId_=0;leaseEpoch_=0;targetCamera_=nullptr;usingAuthority_=false;pendingAuthority_=false;
-            status="自由视角不可用：相机组件未准备就绪，请检查日志";return false;
         }
-        if(hasLiveSeed&&poseSvc_.seedFromCameraState){
-            poseSvc_.seedFromCameraState(liveSeed.position,liveSeed.rotation,liveSeed.fov);
+        leaseId_=0;leaseEpoch_=0;
+        return true;
+    }
+    static void GAKU_CALL OnReleaseRequested(void* data,uint64_t lease,uint32_t) noexcept {
+        auto& self=*static_cast<FreeCamera*>(data);
+        if(lease!=self.leaseId_)return;
+        // Match the default acquire policy in both directions.
+        self.authSvc_.confirmRelease(self.authSvc_.context,lease,GAKU_E_CONFLICT);
+    }
+    bool RegisterProvider() {
+        if(providerRegistered_)return true;
+        const GakuCameraProviderCallbacksV1 callbacks{GAKU_CAMERA_AUTHORITY_VERSION,sizeof(callbacks),
+            "gakuactors",this,OnReleaseRequested,nullptr,nullptr};
+        const auto result=authSvc_.registerProvider(authSvc_.context,&callbacks);
+        if(result!=GAKU_OK)
+            return StartFailed("Camera Authority registerProvider",result,"自由视角不可用：相机控制权服务未就绪");
+        providerRegistered_=true;
+        return true;
+    }
+    bool EnableAuthority(const GakuHostApi& host,const GakuActorsCameraInputV1& input,void* nativeOutput) {
+        if(!authSvc_.acquireLease)
+            return StartFailed("queryService(gakuloader.camera-authority)",authorityLookup_,"自由视角不可用：Camera Authority 服务未就绪");
+
+        void* output=nativeOutput;
+        uint32_t mask=GAKU_CAMERA_RES_POSE|GAKU_CAMERA_RES_LENS;
+        if(!output) {
+            if(!camSvc_.isReady||!camSvc_.isReady(camSvc_.context)||!camSvc_.getMainCamera||
+               !camSvc_.readState||!authSvc_.submitState)
+                return StartFailed("gakuloader.camera readiness",GAKU_E_UNAVAILABLE,"自由视角不可用：相机服务未就绪");
+            const auto result=camSvc_.getMainCamera(camSvc_.context,&output);
+            if(result!=GAKU_OK||!output)
+                return StartFailed("gakuloader.camera.getMainCamera",result==GAKU_OK?GAKU_E_UNAVAILABLE:result,
+                    "自由视角不可用：未找到主相机");
+            mask|=GAKU_CAMERA_RES_FOCUS|GAKU_CAMERA_RES_CINEMACHINE;
         }
-        usingAuthority_=true;pendingAuthority_=false;
-        SubmitAuthorityFrame();
-        uint64_t keys{},queries{};service_.stats(&keys,&queries,&startPushes_);
+        if(!RegisterProvider())return false;
+
+        uint32_t state=GAKU_CAMERA_LEASE_NONE;
+        const auto result=authSvc_.acquireLease(authSvc_.context,output,mask,GAKU_CAMERA_ACQUIRE_DEFAULT,
+            &leaseId_,&state,&leaseEpoch_);
+        if(result!=GAKU_OK||!leaseId_||state!=GAKU_CAMERA_LEASE_ACTIVE) {
+            const auto error=result==GAKU_OK?GAKU_E_UNAVAILABLE:result;
+            const auto reason="自由视角不可用：无法获取 Camera Authority 租约 ("+std::to_string(error)+")";
+            return StartFailed("Camera Authority acquireLease",error,reason.c_str());
+        }
+        // With a native source, the lease reserves the output and Cinemachine
+        // applies the shot. The broker receives no pose or suppression state.
+        if(!nativeOutput)return EnableBroker(host,output);
+        GakuActorsCameraPoseV1 seed{};
+        if(!native_.Start(seed))
+            return StartFailed("NativeFreeCamera::Start",GAKU_E_UNAVAILABLE,"自由视角不可用：原生相机尚未就绪");
+        return EnableNativeInput(host,input,seed);
+    }
+public:
+    ~FreeCamera(){Shutdown();}
+    std::string status{"自由视角未启用"};
+    void Configure(NativeApi* api,const GakuLogService& log,const GakuMainThreadService& main) {
+        main_=main;log_=log;native_.Configure(api);
+    }
+    void PrewarmAuthority(const GakuHostApi& host) {
+        GakuCameraAuthorityServiceV1 auth{};
+        authorityLookup_=Query(host,GAKU_SERVICE_CAMERA_AUTHORITY,auth);
+        if(authorityLookup_!=GAKU_OK)return;
+        if(!auth.registerProvider||!auth.unregisterProvider||!auth.acquireLease||!auth.getLeaseState||
+           !auth.confirmRelease||!auth.releaseLease) {
+            authorityLookup_=GAKU_E_INVALID_ARGUMENT;
+            return;
+        }
+        authSvc_=auth;
+        GakuCameraServiceV1 camera{};
+        if(Query(host,GAKU_SERVICE_CAMERA,camera)==GAKU_OK)camSvc_=camera;
+    }
+    bool HasAuthority() const {return authorityLookup_!=GAKU_E_UNAVAILABLE;}
+    bool Active() const {return active_.load(std::memory_order_acquire);}
+    bool FrameReady() const {
+        return Active()&&service_.isEnabled()&&service_.protectionReady();
+    }
+    void SetTextInput(bool){}
+    bool Enable(const GakuHostApi& host,PerformanceMode mode,int scene) {
+        if(Active())return true;
+        if(!main_.isMainThread||!main_.isMainThread(main_.context)||!host.queryService) {
+            status="自由视角不可用：主线程服务缺失";return false;
+        }
+        if(!StopAndRelease()) {
+            status="自由视角未能关闭，请检查日志";return false;
+        }
+
+        const auto input=Input(host);
+        void* nativeOutput=input.setSeed?native_.FindOutput(mode,scene):nullptr;
+        bool started=false;
+        if(HasAuthority()) {
+            started=EnableAuthority(host,input,nativeOutput);
+        } else {
+            GakuActorsCameraPoseV1 seed{};
+            if(nativeOutput&&native_.Start(seed)) {
+                started=EnableNativeInput(host,input,seed);
+            } else if(native_.Stop()) {
+                GakuStatus lookupStatus{};
+                const auto service=Provider(host,false,&lookupStatus);
+                if(service.setEnabled)lookupStatus=service.setEnabled(1);
+                if(lookupStatus==GAKU_OK) {
+                    service_=service;
+                    started=true;
+                } else StartFailed("legacy camera control",lookupStatus,"自由视角不可用：相机组件未准备就绪");
+            }
+        }
+        if(!started) {
+            if(!StopAndRelease())Warn("camera cleanup after failed enable is still pending");
+            return false;
+        }
+        uint64_t keys{},queries{};
+        service_.stats(&keys,&queries,&startPushes_);
         active_.store(true,std::memory_order_release);
         status="已启用自由视角：WASD 移动，方向键转向，空格 / Ctrl 升降，Q / E 视野，F 切换模式";
         return true;
     }
-    void DisableInternal(bool releaseLease){
-        const bool wasActive=active_.exchange(false,std::memory_order_acq_rel);
-        const bool wasAuth=usingAuthority_||pendingAuthority_;
-        const uint64_t lease=leaseId_;
-        usingAuthority_=false;pendingAuthority_=false;leaseId_=0;leaseEpoch_=0;targetCamera_=nullptr;
-        if(service_.setEnabled)service_.setEnabled(0);
-        if(releaseLease&&wasAuth&&lease!=0&&authSvc_.releaseLease){
-            authSvc_.releaseLease(authSvc_.context,lease,GAKU_CAMERA_RELEASE_RESTORE_NATIVE);
-        }
-        service_={};
-        status=(wasActive||wasAuth)?"自由视角已关闭":"自由视角已关闭";
-    }
-public:
-    ~FreeCamera(){Shutdown();}
-    void Shutdown(){
-        DisableInternal(true);
-        if(providerCtrl_)providerCtrl_->owner.store(nullptr,std::memory_order_release);
-        if(providerRegistered_&&authSvc_.unregisterProvider){
-            authSvc_.unregisterProvider(authSvc_.context);
-            providerRegistered_=false;
-        }
-    }
-    std::string status{"自由视角未启用"};
-    void Configure(NativeApi*,const GakuHookService&,const GakuMainThreadService& main){main_=main;}
-    bool Active()const{return active_.load(std::memory_order_acquire);}
-    bool IsAuthorityPending()const{return pendingAuthority_;}
-    bool UsingAuthority()const{return usingAuthority_;}
-    uint64_t LeaseId()const{return leaseId_;}
-    uint64_t LeaseEpoch()const{return leaseEpoch_;}
-    bool FrameReady()const{return Active()&&service_.isEnabled&&service_.isEnabled()&&service_.protectionReady&&service_.protectionReady();}
-    void SetTextInput(bool){}
-    void PrewarmAuthority(const GakuHostApi& host){
-        if(!host.queryService)return;
-        GakuCameraServiceV1 cam{};GakuCameraAuthorityServiceV1 auth{};
-        if(host.queryService(host.hostContext,GAKU_SERVICE_CAMERA,GAKU_CAMERA_VERSION,sizeof(cam),&cam)==GAKU_OK&&
-            cam.abiVersion==GAKU_CAMERA_VERSION&&cam.structSize>=sizeof(cam))camSvc_=cam;
-        if(host.queryService(host.hostContext,GAKU_SERVICE_CAMERA_AUTHORITY,GAKU_CAMERA_AUTHORITY_VERSION,sizeof(auth),&auth)==GAKU_OK&&
-            auth.abiVersion==GAKU_CAMERA_AUTHORITY_VERSION&&auth.structSize>=sizeof(auth))authSvc_=auth;
-        if(authSvc_.registerProvider&&!providerRegistered_){
-            if(!providerCtrl_)providerCtrl_=std::make_shared<ProviderControl>();
-            providerCtrl_->owner.store(this,std::memory_order_release);
-            GakuCameraProviderCallbacksV1 callbacks{};
-            callbacks.abiVersion=GAKU_CAMERA_AUTHORITY_VERSION;
-            callbacks.structSize=sizeof(callbacks);
-            callbacks.providerId="gakuactors";
-            callbacks.userData=providerCtrl_.get();
-            callbacks.onReleaseRequested=&FreeCamera::OnAuthorityReleaseRequested;
-            callbacks.onAuthorityAvailable=&FreeCamera::OnAuthorityAvailable;
-            if(authSvc_.registerProvider(authSvc_.context,&callbacks)==GAKU_OK){
-                providerRegistered_=true;
-            }
-        }
-    }
-    bool HasAuthority(const GakuHostApi& host){
-        PrewarmAuthority(host);
-        return camSvc_.isReady&&camSvc_.isReady(camSvc_.context)!=0&&
-            camSvc_.getMainCamera&&camSvc_.readState&&
-            authSvc_.acquireLease&&authSvc_.releaseLease&&authSvc_.submitState&&authSvc_.getLeaseState;
-    }
-    bool BeginAuthorityEnable(const GakuHostApi& host,bool& outPending){
-        outPending=false;
+    bool Available(const GakuHostApi& host) const {return Provider(host,HasAuthority()).setEnabled!=nullptr;}
+    bool ProviderActive(const GakuHostApi& host) const {
         if(Active())return true;
-        if(!main_.isMainThread||!main_.isMainThread(main_.context)||!host.queryService){status="自由视角不可用：主线程服务缺失";return false;}
-        if(!HasAuthority(host)){status="自由视角不可用：Camera Authority 服务未就绪";return false;}
-        if(!QueryControl(host)||!poseSvc_.sampleDesiredState){status="自由视角不可用：相机组件未加载或缺少姿态接口";return false;}
-        void* mainCam=nullptr;
-        if(camSvc_.getMainCamera(camSvc_.context,&mainCam)!=GAKU_OK||!mainCam){status="自由视角不可用：未找到主相机";return false;}
-        targetCamera_=mainCam;
-        uint64_t leaseId=0,epoch=0;uint32_t leaseState=GAKU_CAMERA_LEASE_NONE;
-        const auto st=authSvc_.acquireLease(authSvc_.context,mainCam,
-            GAKU_CAMERA_RES_POSE|GAKU_CAMERA_RES_LENS|GAKU_CAMERA_RES_FOCUS|GAKU_CAMERA_RES_CINEMACHINE,
-            GAKU_CAMERA_ACQUIRE_REQUEST_HANDOFF,&leaseId,&leaseState,&epoch);
-        if(st!=GAKU_OK||leaseId==0){
-            targetCamera_=nullptr;
-            status="自由视角不可用：无法获取 Camera Authority 租约 ("+std::to_string(st)+")";
-            return false;
-        }
-        leaseId_=leaseId;leaseEpoch_=epoch;
-        if(leaseState==GAKU_CAMERA_LEASE_ACTIVE){
-            return FinishAuthorityEnable();
-        }
-        if(leaseState==GAKU_CAMERA_LEASE_PENDING){
-            pendingAuthority_=true;outPending=true;
-            status="正在等待 Camera Authority 移交控制权";
-            return true;
-        }
-        authSvc_.releaseLease(authSvc_.context,leaseId_,GAKU_CAMERA_RELEASE_RESTORE_NATIVE);
-        leaseId_=0;leaseEpoch_=0;targetCamera_=nullptr;
-        status="自由视角不可用：Camera Authority 返回异常状态";
-        return false;
-    }
-    int PollAuthorityEnable(){
-        if(!pendingAuthority_||leaseId_==0||!authSvc_.getLeaseState)return -1;
-        uint32_t state=GAKU_CAMERA_LEASE_NONE;uint64_t epoch=0;
-        const auto st=authSvc_.getLeaseState(authSvc_.context,leaseId_,&state,&epoch);
-        if(st!=GAKU_OK)return -1;
-        if(state==GAKU_CAMERA_LEASE_PENDING)return 0;
-        if(state==GAKU_CAMERA_LEASE_ACTIVE){
-            leaseEpoch_=epoch;
-            return FinishAuthorityEnable()?1:-1;
-        }
-        return -1;
-    }
-    void TickAuthority(){
-        if(!Active()||!usingAuthority_||leaseId_==0||!authSvc_.getLeaseState)return;
-        uint32_t state=GAKU_CAMERA_LEASE_NONE;uint64_t epoch=0;
-        if(authSvc_.getLeaseState(authSvc_.context,leaseId_,&state,&epoch)!=GAKU_OK||state!=GAKU_CAMERA_LEASE_ACTIVE){
-            DisableInternal(false);
-            status="自由视角租约已被回收";
-            return;
-        }
-        leaseEpoch_=epoch;
-        SubmitAuthorityFrame();
-    }
-    bool Enable(const GakuHostApi& host){
-        if(Active())return true;
-        if(!main_.isMainThread||!main_.isMainThread(main_.context)||!host.queryService){status="自由视角不可用：主线程服务缺失";return false;}
-        if(!QueryControl(host)){status="自由视角不可用：相机组件未加载";return false;}
-        if(service_.setEnabled(1)!=GAKU_OK){status="自由视角不可用：相机组件未准备就绪，请检查日志";return false;}
-        usingAuthority_=false;pendingAuthority_=false;
-        uint64_t keys{},queries{};service_.stats(&keys,&queries,&startPushes_);active_.store(true,std::memory_order_release);
-        status="已启用自由视角：WASD 移动，方向键转向，空格 / Ctrl 升降，Q / E 视野，F 切换模式";return true;
-    }
-    bool Available(const GakuHostApi& host)const{return Provider(host).setEnabled!=nullptr;}
-    bool ProviderActive(const GakuHostApi& host)const{
+        if(HasAuthority())return false;
         const auto service=Provider(host);
         return service.isEnabled&&service.isEnabled();
     }
-    bool DisableFromUser(const GakuHostApi& host){
-        if(Active()||pendingAuthority_||usingAuthority_)return Disable();
+    bool DisableFromUser(const GakuHostApi& host) {
+        if(Active()||leaseId_||service_.setEnabled||HasAuthority())return Disable();
         const auto service=Provider(host);
         const bool ok=!service.isEnabled||!service.isEnabled()||
             (main_.isMainThread&&main_.isMainThread(main_.context)&&service.setEnabled(0)==GAKU_OK);
         status=ok?"自由视角已关闭":"自由视角未能关闭，请检查日志";
         return ok;
     }
-    bool Disable(){
-        DisableInternal(true);
-        return true;
+    bool Disable() {
+        const bool ok=StopAndRelease();
+        status=ok?"自由视角已关闭":"自由视角未能关闭，请检查日志";
+        return ok;
     }
-    void Scene(bool allowed){
-        if(!allowed&&(Active()||pendingAuthority_)){Disable();return;}
-        if(Active()&&service_.isEnabled&&!service_.isEnabled()){
-            DisableInternal(true);
-            status="相机组件已停止自由视角，请检查快捷键屏蔽日志";
+    void Shutdown() {
+        StopAndRelease();
+        if(providerRegistered_) {
+            authSvc_.unregisterProvider(authSvc_.context);
+            providerRegistered_=false;
         }
     }
-    std::string Diagnostics()const{
-        uint64_t keys{},queries{},pushes{};if(service_.stats)service_.stats(&keys,&queries,&pushes);
-        return "Free camera: authority="+std::to_string(usingAuthority_?1:0)+
+    void Scene(bool allowed) {
+        if(!Active()) {
+            StopAndRelease();
+            return;
+        }
+        if(!allowed){Disable();return;}
+        if(leaseId_) {
+            uint32_t state=GAKU_CAMERA_LEASE_NONE;
+            const auto result=authSvc_.getLeaseState(authSvc_.context,leaseId_,&state,&leaseEpoch_);
+            if(result!=GAKU_OK||state!=GAKU_CAMERA_LEASE_ACTIVE) {
+                if(result==GAKU_OK&&state==GAKU_CAMERA_LEASE_REVOKED)leaseId_=0;
+                Disable();
+                status="自由视角相机控制权已释放";
+                Warn("Camera Authority lease lost (status="+std::to_string(result)+", state="+std::to_string(state)+")");
+                return;
+            }
+        }
+        if(!service_.isEnabled()||!service_.protectionReady()) {
+            Disable();status="相机组件已停止自由视角，请检查快捷键屏蔽日志";
+            return;
+        }
+        if(input_.sample) {
+            try {
+                GakuActorsCameraPoseV1 pose{};
+                if(native_.Valid()&&(!input_.sample(&pose)||native_.Update(pose)))return;
+            }catch(const std::exception&){}
+            Disable();status="自由视角已关闭：原生相机已变更";
+        } else if(poseSvc_.sampleDesiredState) {
+            SubmitAuthorityFrame();
+        }
+    }
+    std::string Diagnostics() const {
+        uint64_t keys{},queries{},pushes{};
+        if(service_.stats)service_.stats(&keys,&queries,&pushes);
+        const char* selection=input_.sample?native_.Selection():poseSvc_.sampleDesiredState?"authority-broker":"legacy";
+        return std::string("Free camera: selection=")+selection+
             " lease="+std::to_string(leaseId_)+" epoch="+std::to_string(leaseEpoch_)+
-            " shortcut_block="+std::to_string(FrameReady()?1:0)+
+            " native_frames="+std::to_string(native_.Frames())+" shortcut_block="+std::to_string(FrameReady()?1:0)+
             " forwarded_window_keys="+std::to_string(keys)+" blocked_unity_queries="+std::to_string(queries)+
             " camera_pushes="+std::to_string(pushes>=startPushes_?pushes-startPushes_:0);
     }

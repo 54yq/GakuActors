@@ -42,16 +42,28 @@ void* Manager(int instance=0) {
     }
     return instance?nullptr:found;
 }
-ActorIdentity Identify(void* actor) {
+ActorIdentity IdentifyOwnership(void* actor) {
     ActorIdentity out;out.instance=Int(actor,"GetInstanceID");out.index=Int(actor,"get_index");
-    void* go=GameObject(actor);out.scene=SceneOf(go);out.active=Bool(go,"get_activeInHierarchy");
-    out.build=Bool(actor,"get_IsBuildSuccess");out.rendered=Bool(actor,"IsRendererActive");
+    out.scene=SceneOf(GameObject(actor));
     Pin descriptor(*this,Call(On(actor,"get_descriptor"),actor));out.unique=Text(descriptor.Get(),"get_uniqueId");return out;
+}
+ActorIdentity Identify(void* actor) {
+    auto out=IdentifyOwnership(actor);
+    out.active=Bool(GameObject(actor),"get_activeInHierarchy");
+    out.build=Bool(actor,"get_IsBuildSuccess");out.rendered=Bool(actor,"IsRendererActive");
+    return out;
 }
 std::vector<ActorIdentity> CaptureActors() {
     std::vector<ActorIdentity> result;
     for(void* a:Objects(Class("Campus.Common","CampusActorController")))result.push_back(Identify(a));
     return result;
+}
+std::vector<void*> RegisteredActorControllers() {
+    // DMM 2026-11-08: VLActorController.OnEnable and OnDisable maintain
+    // the roster read by CampusActorRenderPass and ActorShadowPass.
+    const auto roster=Method(Class("VL.Core","VLActorController"),"get_actorControllers",0,true);
+    Pin actors(*this,Call(roster));
+    return Items(actors.Get());
 }
 bool ActorIndexOccupied(void* manager,int index) {
     void* args[]{&index};
@@ -72,6 +84,45 @@ void SetPose(void* actor,const float* position,const float* rotation) {
     const auto p=Method(objectClass_(t),"set_position",1,false,{0x11}),r=Method(objectClass_(t),"set_rotation",1,false,{0x11});
     if(!p||!r||valueSize_(fromType_(param_(p,0)),&align)!=12||valueSize_(fromType_(param_(r,0)),&align)!=16)throw std::runtime_error("角色位置参数不匹配");
     void* pa[]{const_cast<float*>(position)},*ra[]{const_cast<float*>(rotation)};Call(p,t,pa);Call(r,t,ra);
+}
+void* ActorRigMember(void* object,const char* name,const char* ns,const char* type) {
+    if(!object||!fieldValue_)return nullptr;
+    const auto field=FindField(objectClass_(object),name);
+    void* expected=Class(ns,type);
+    if(!field||!expected||fromType_(fieldType_(field))!=expected)return nullptr;
+    return fieldValue_(field,object);
+}
+const void* ActorResetMethod(void* actor) {
+    // DMM 2026-11-08: CampusActorController.ResetModel uses the active
+    // animation extension's rig. This is also the game call used by GakuBurstBridge.
+    Pin animation(*this,ActorRigMember(actor,"_actorAnimation","Campus.Common","CampusActorAnimation"));
+    Pin rig(*this,ActorRigMember(animation.Get(),"_actorAnimationRig","ActorAnimation","CampusActorAnimationRig"));
+    Pin builder(*this,ActorRigMember(animation.Get(),"_builder","ActorAnimation","CampusActorAnimationBuilder"));
+    const auto reset=On(actor,"ResetModel");
+    return rig.Get()&&builder.Get()&&reset&&typeCode_(result_(reset))==1?reset:nullptr;
+}
+bool SetPoseAndReset(void* actor,const float* position,const float* rotation,
+                     const float* oldPosition,const float* oldRotation) {
+    int instance=0;
+    bool writing=false;
+    try {
+        const auto reset=ActorResetMethod(actor);
+        if(!reset){notice="人物原生动画尚未就绪，未修改位置或朝向";return false;}
+        if(trace)instance=Int(actor,"GetInstanceID");
+        writing=true;
+        SetPose(actor,position,rotation);
+        Call(reset,actor);
+    } catch(const std::exception& e) {
+        notice=e.what();
+        if(writing)try {SetPose(actor,oldPosition,oldRotation);}catch(...) {
+            notice+="。恢复原位置或朝向失败";
+            Trace("Actor pose rollback failed");
+        }
+        Trace(("Actor native ResetModel failed: "+notice).c_str());
+        return false;
+    }
+    if(trace)Trace(("Actor native ResetModel: instance="+std::to_string(instance)).c_str());
+    return true;
 }
 void SetActorActive(void* actor,bool active) {
     void* go=GameObject(actor);void* args[]{&active};Call(Method(objectClass_(go),"SetActive",1,false,{2}),go,args);
@@ -99,6 +150,7 @@ void Fault(const std::string& reason) {
 void CancelPending() {
     if(!pending_.active||pending_.cancelled)return;
     pending_.cancelled=true;
+    pending_.cancelledAt=std::chrono::steady_clock::now();
     if(pending_.cancellation) {
         void* source=handleTarget_(pending_.cancellation);if(source)Call(On(source,"Cancel"),source);
     }
@@ -110,28 +162,75 @@ void DropPending(bool dispose=true) {
     for(void* h:{pending_.awaiter,pending_.task,pending_.cancellation})if(h)freeHandle_(h);
     pending_={};
 }
-void* ResolveLease(const ActorLease& lease) {
+void* ResolveLease(const ActorLease& lease,const std::string* initialUnique=nullptr) {
     if(!lease.fresh||!lease.manager||!FreshIdentity(lease.identity,lease.identity.index,lease.identity.scene,lease.preexisting))return nullptr;
     void* manager=Manager(lease.manager);if(!manager)return nullptr;
     void* actor=AtIndex(manager,lease.identity.index);if(!actor)return nullptr;
-    return LeaseMatches(lease,Identify(actor))?actor:nullptr;
+    return LeaseMatches(lease,IdentifyOwnership(actor),initialUnique)?actor:nullptr;
 }
-bool DestroyLease(const ActorLease& lease) {
-    if(!ResolveLease(lease)){Trace("Cleanup SKIPPED: exact actor lease/descriptor not confirmed; no destruction invoked");return false;}
+bool DestroyLease(const ActorLease& lease,const std::string* initialUnique=nullptr) {
+    if(!ResolveLease(lease,initialUnique)){Trace("Cleanup SKIPPED: exact actor lease/descriptor not confirmed; no destruction invoked");return false;}
     void* manager=Manager(lease.manager);if(!manager)return false;
     const auto destroy=Method(objectClass_(manager),"DestroyActor",1,false,{8});
     if(!destroy||typeCode_(result_(destroy))!=1)return false;
     Trace(("Cleanup owned actor: instance="+std::to_string(lease.identity.instance)+" index="+std::to_string(lease.identity.index)).c_str());
-    int index=lease.identity.index;void* args[]{&index};Call(destroy,manager,args);return true;
+    int index=lease.identity.index;void* args[]{&index};Call(destroy,manager,args);
+    void* occupant=AtIndex(manager,index);
+    if(occupant&&Int(occupant,"GetInstanceID")==lease.identity.instance)
+        throw std::runtime_error("独立人物仍占用管理器索引");
+    return true;
 }
-bool ReleaseLease(const ActorLease& lease) {
+bool ReleaseLease(const ActorLease& lease,const std::string* initialUnique=nullptr) {
     if(!lease.fresh||!lease.identity.instance)return false;
-    if(DestroyLease(lease))return true;
+    if(DestroyLease(lease,initialUnique))return true;
     // Scene unload may have already destroyed this exact object. Only a fresh
     // all-object enumeration can retire the record without invoking cleanup.
     for(void* a:Objects(Class("Campus.Common","CampusActorController")))
         if(Int(a,"GetInstanceID")==lease.identity.instance)return false;
     Trace("Cleanup confirmed: owned instance already absent; no destruction invoked");return true;
+}
+void FinishFailedSpawn(const std::string& reason,bool dispose=true) {
+    const auto& lease=pending_.lease;
+    bool released=false;
+    try {
+        if(lease.fresh)released=ReleaseLease(lease,&pending_.initialUnique);
+        else if(void* manager=Manager(lease.manager)) {
+            void* occupant=AtIndex(manager,lease.identity.index);
+            released=!occupant||std::find(lease.preexisting.begin(),lease.preexisting.end(),
+                Int(occupant,"GetInstanceID"))!=lease.preexisting.end();
+            if(released)for(void* actor:Objects(Class("Campus.Common","CampusActorController"))) {
+                if(Int(actor,"get_index")!=lease.identity.index||SceneOf(GameObject(actor))!=lease.identity.scene)continue;
+                const int instance=Int(actor,"GetInstanceID");
+                if(std::find(lease.preexisting.begin(),lease.preexisting.end(),instance)==lease.preexisting.end()){
+                    released=false;break;
+                }
+            }
+        }
+    } catch(const std::exception& e) {
+        // A native cleanup error can occur with the same lease still intact.
+        // Keep it reserved and retry without turning a cleanup error into an ownership fault.
+        bool owned=false;
+        try {owned=ResolveLease(lease,&pending_.initialUnique)!=nullptr;}catch(...) {}
+        if(owned) {
+            pending_.failure=reason;
+            pending_.cleanupDispose=dispose;
+            pending_.cleanupRetryAt=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
+            notice="独立人物释放失败，正在重试："+std::string(e.what());
+            Trace(("Spawn cleanup RETRY: "+std::string(e.what())).c_str());
+            return;
+        }
+    }
+    const int instance=lease.identity.instance;
+    const bool cancelled=pending_.cancelled;
+    if(released&&instance)std::erase_if(owned_,[&](const auto& actor){return actor.identity.instance==instance;});
+    DropPending(dispose);
+    if(!released) {
+        Fault("无法确认失败构建的独立实例归属："+reason);
+        return;
+    }
+    notice=cancelled?"人物加入已取消":"加入人物失败："+reason;
+    Trace(("Spawn isolated "+std::string(cancelled?"CANCELLED":"FAILED")+
+        ": instance="+std::to_string(instance)+" cleanup=confirmed reason="+reason).c_str());
 }
 bool StartSpawn(const Preset& p,int reference) {
     if(!MutationsEnabled())return RejectMutation("spawn");
@@ -139,29 +238,40 @@ bool StartSpawn(const Preset& p,int reference) {
     if(Busy()){notice="正在加载人物，请勿重复提交";return false;}
     std::string error;if(!ValidatePreset(p,error)){notice=error;return false;}
     const int scene=PerformanceScene();if(!scene){notice="请进入拍摄或 Live";return false;}
-    if(owned_.size()>=MaxOwnedActors){notice="实验版最多保留 "+std::to_string(MaxOwnedActors)+" 个独立人物记录";return false;}
+    if(owned_.size()>=NativeActorLayerCount){notice="原生人物渲染层已满，请先移除一位独立人物";return false;}
     if(!fieldValue_||!fields_||!fieldType_){notice="当前版本缺少安全读取构建结果所需的字段接口";return false;}
     void* primary=FindActor(reference,scene);if(!primary||!Bool(GameObject(primary),"get_activeInHierarchy")||!Bool(primary,"get_IsBuildSuccess")){notice="参考主角色尚未就绪";return false;}
     void* manager=Manager();if(!manager){notice="无法唯一确认人物管理器";return false;}
     const auto create=Method(objectClass_(manager),"CreateActor",2,false,{8,0x11});
-    const auto allocate=On(manager,"GetFreeActorIndex");
+    const auto destroy=Method(objectClass_(manager),"DestroyActor",1,false,{8});
     const auto build=Method(objectClass_(primary),"BuildAsync",3,false,{0x12,0x12,0x11});
+    const auto activate=Method(objectClass_(primary),"SetRendererAndCollidersActive",1,false,{2});
+    const auto initializeRenderer=On(primary,"InitializeRenderer");
     uint32_t align{};
-    if(!create||!allocate||typeCode_(result_(allocate))!=8||!build||valueSize_(fromType_(param_(create,1)),&align)!=4){notice="独立创建或完整构建接口不匹配";return false;}
+    if(!create||!destroy||typeCode_(result_(destroy))!=1||!build||!activate||typeCode_(result_(activate))!=1||
+       !initializeRenderer||typeCode_(result_(initializeRenderer))!=1||
+       ClassName(fromType_(param_(create,1)))!="UnityEngine.SceneManagement.Scene") {
+        notice="独立创建、完整构建或渲染接口不匹配";return false;
+    }
+    void* primaryObject=GameObject(primary);
+    Pin ownerScene(*this,Call(On(primaryObject,"get_scene"),primaryObject));
+    if(!ownerScene.Get()||objectClass_(ownerScene.Get())!=fromType_(param_(create,1))) {
+        notice="参考主角色的场景类型不匹配";return false;
+    }
     void* taskClass=fromType_(result_(build));const auto getAwaiter=Method(taskClass,"GetAwaiter",0);
     void* awaiterClass=getAwaiter?fromType_(result_(getAwaiter)):nullptr;
     const auto completed=Method(awaiterClass,"get_IsCompleted",0),getResult=Method(awaiterClass,"GetResult",0);
     void* tupleClass=getResult?fromType_(result_(getResult)):nullptr;
     if(!getAwaiter||!completed||typeCode_(result_(completed))!=2||!IsBuildTuple(tupleClass)){notice="完整构建任务的返回契约不匹配，未创建人物";return false;}
     const auto baseline=CaptureActors();
-    Pin indexBox(*this,Call(allocate,manager));
-    const auto* preferred=indexBox.Get()?static_cast<const int*>(unbox_(indexBox.Get())):nullptr;
-    const int index=SelectActorIndex(preferred?*preferred:-1,[&](int candidate){
+    std::vector<int> registeredIndexes;
+    for(void* registered:RegisteredActorControllers())registeredIndexes.push_back(Int(registered,"get_index"));
+    const int index=SelectActorIndex([&](int candidate){
         return std::any_of(baseline.begin(),baseline.end(),[&](const auto& actor){return actor.index==candidate;})||
+            std::find(registeredIndexes.begin(),registeredIndexes.end(),candidate)!=registeredIndexes.end()||
             ActorIndexOccupied(manager,candidate);
     });
-    if(!BaselinePreserved(baseline,CaptureActors())){Fault("索引分配后既有角色状态变化，未执行创建");return false;}
-    if(index<0){notice="未找到空闲人物索引，请移除一位独立人物后重试";return false;}
+    if(index<0){notice="没有空闲的原生人物渲染层，请移除一位独立人物后重试";return false;}
     Pin settings(*this,Call(On(primary,"get_settings"),primary)),descriptor(*this,Descriptor(p));
     if(!settings.Get()||!descriptor.Get()||!assignable_(fromType_(param_(build,0)),objectClass_(settings.Get()))||!assignable_(fromType_(param_(build,1)),objectClass_(descriptor.Get()))){notice="原生构建设置或描述类型不兼容";return false;}
     const auto setId=Method(objectClass_(descriptor.Get()),"set_uniqueId",1,false,{0x0e});
@@ -170,7 +280,7 @@ bool StartSpawn(const Preset& p,int reference) {
     // Check before assigning uniqueId, not after capturing a modified baseline.
     for(void* a:Objects(Class("Campus.Common","CampusActorController"))) {
         Pin existing(*this,Call(On(a,"get_descriptor"),a));
-        if(existing.Get()&&existing.Get()==descriptor.Get()){Fault("描述工厂返回既有角色共享对象，拒绝修改身份");return false;}
+        if(existing.Get()&&existing.Get()==descriptor.Get()){notice="描述工厂返回既有角色共享对象，拒绝修改身份";return false;}
     }
     Pending next;next.active=true;next.started=std::chrono::steady_clock::now();next.resultClass=tupleClass;next.displayName=p.name;
     next.lease.manager=Int(manager,"GetInstanceID");next.lease.identity.scene=scene;next.lease.identity.index=index;next.lease.preset=p.id;
@@ -179,7 +289,7 @@ bool StartSpawn(const Preset& p,int reference) {
     next.requested={p.character,Text(descriptor.Get(),"get_body"),Text(descriptor.Get(),"get_face"),Text(descriptor.Get(),"get_hair"),p.factory};
     if(next.requested.body.empty()||next.requested.face.empty()||next.requested.hair.empty()){notice="原生描述的身体、脸或头发资源为空";return false;}
     next.baseline=baseline;for(const auto& a:next.baseline)next.lease.preexisting.push_back(a.instance);
-    if(!BaselinePreserved(next.baseline,CaptureActors())){Fault("准备模型描述时既有角色状态变化，未创建人物");return false;}
+    if(!BaselinePreserved(next.baseline,CaptureActors())){notice="准备模型描述时既有角色状态变化，未创建人物";return false;}
     if(ActorIndexOccupied(manager,index)){notice="选定的人物索引已被占用，请重新加入";return false;}
     Pose(primary,next.position,next.rotation);
     void* sourceClass=Class("System.Threading","CancellationTokenSource");Pin source(*this,sourceClass?objectNew_(sourceClass):nullptr);
@@ -189,16 +299,18 @@ bool StartSpawn(const Preset& p,int reference) {
     if(!token.Get()||objectClass_(token.Get())!=tokenClass||ClassName(tokenClass)!="System.Threading.CancellationToken"||tokenSize<1||tokenSize>64)throw std::runtime_error("取消令牌契约不匹配");
     next.cancellation=newHandle_(source.Get(),false);if(!next.cancellation)throw std::runtime_error("取消源保留失败");
     pending_=std::move(next);
+    bool buildInvoked=false;
     try {
         Trace(("Spawn isolated BEGIN: index="+std::to_string(index)+" scene="+std::to_string(scene)+" baseline="+std::to_string(pending_.baseline.size())+" body="+pending_.requested.body+" face="+pending_.requested.face+" hair="+pending_.requested.hair).c_str());
-        void* args[]{&pending_.lease.identity.index,&pending_.lease.identity.scene};Pin actor(*this,Call(create,manager,args));
+        void* args[]{&pending_.lease.identity.index,unbox_(ownerScene.Get())};Pin actor(*this,Call(create,manager,args));
         void* expected=Class("Campus.Common","CampusActorController");
         if(!actor.Get()||!expected||!assignable_(expected,objectClass_(actor.Get())))throw std::runtime_error("创建结果不是原生人物控制器");
-        ActorIdentity identity;identity.instance=Int(actor.Get(),"GetInstanceID");identity.index=Int(actor.Get(),"get_index");identity.scene=SceneOf(GameObject(actor.Get()));
+        const auto identity=IdentifyOwnership(actor.Get());
         if(!FreshIdentity(identity,index,scene,pending_.lease.preexisting))throw std::runtime_error("创建结果复用了既有实例或场景索引不符，未修改该对象");
-        pending_.lease.identity.instance=identity.instance;pending_.lease.fresh=true;
         void* registered=AtIndex(manager,index);
         if(!registered||Int(registered,"GetInstanceID")!=identity.instance)throw std::runtime_error("独立控制器未注册到预期索引");
+        pending_.initialUnique=identity.unique;
+        pending_.lease.identity.instance=identity.instance;pending_.lease.fresh=true;
         owned_.push_back(pending_.lease);
         // Keep the GameObject active during BuildAsync to match native actor
         // initialization (avoiding deferred OnEnable / duplicate PlayableGraph
@@ -211,7 +323,9 @@ bool StartSpawn(const Preset& p,int reference) {
         if(ownBuild!=build)throw std::runtime_error("新人物构建方法与预检不一致");
         // Let native model initialization see the spawn pose from the start.
         SetPose(actor.Get(),pending_.position,pending_.rotation);
-        void* buildArgs[]{settings.Get(),descriptor.Get(),unbox_(token.Get())};Pin task(*this,Call(ownBuild,actor.Get(),buildArgs));
+        void* buildArgs[]{settings.Get(),descriptor.Get(),unbox_(token.Get())};
+        buildInvoked=true;
+        Pin task(*this,Call(ownBuild,actor.Get(),buildArgs));
         if(!task.Get())throw std::runtime_error("完整构建任务为空");
         pending_.task=newHandle_(task.Get(),false);if(!pending_.task)throw std::runtime_error("构建任务保留失败");
         Pin awaiter(*this,Call(getAwaiter,task.Get()));pending_.awaiter=awaiter.Get()?newHandle_(awaiter.Get(),false):nullptr;
@@ -219,12 +333,95 @@ bool StartSpawn(const Preset& p,int reference) {
         Trace(("Spawn isolated task started: instance="+std::to_string(identity.instance)+" index="+std::to_string(index)+" (CreateActor + actor.BuildAsync; no cache update)").c_str());
         notice="正在构建独立人物；加载完成前保持隐藏";return true;
     } catch(const std::exception& e) {
-        try{CancelPending();}catch(...){}
-        Fault(e.what());
-        // An unobservable build might still be using its own new actor. Do
-        // not destroy objects or release its cancellation root speculatively.
+        // A retained build task is observed by PollSpawn, including after a
+        // transient GetAwaiter failure. A synchronous failure has no task to drain.
+        if(buildInvoked)try {CancelPending();}catch(...) {}
+        if(pending_.task) {
+            notice=e.what();
+        } else {
+            FinishFailedSpawn(e.what(),!buildInvoked);
+        }
         return false;
     }
+}
+bool UnityObjectAlive(void* object) {
+    if(!object)return false;
+    const auto method=Method(Class("UnityEngine","Object"),"op_Implicit",1,true,{0x12});
+    if(!method||typeCode_(result_(method))!=2)throw std::runtime_error("Unity 对象状态接口不匹配");
+    void* args[]{object};
+    Pin boxed(*this,Call(method,nullptr,args));
+    return boxed.Get()&&*static_cast<const bool*>(unbox_(boxed.Get()));
+}
+uint32_t RendererLayerMask(void* renderer) {
+    const auto getter=On(renderer,"get_renderingLayerMask");
+    if(!getter||typeCode_(result_(getter))!=9)throw std::runtime_error("原生渲染层类型不匹配");
+    Pin mask(*this,Call(getter,renderer));
+    if(!mask.Get())throw std::runtime_error("原生渲染层为空");
+    return *static_cast<const uint32_t*>(unbox_(mask.Get()));
+}
+void SetupSpawnRenderLayers(void* actor,int index) {
+    const uint32_t slot=NativeActorLayer(index);
+    const auto initialize=On(actor,"InitializeRenderer");
+    if(!slot||!initialize||typeCode_(result_(initialize))!=1)throw std::runtime_error("人物渲染层初始化接口不匹配");
+    // DMM 2026-11-08: InitializeRenderer handles the controller's renderer
+    // lists. Replay it after OnEnable has created the active skinning systems.
+    Call(initialize,actor);
+    void* litClass=Class("Campus.Common","CampusActorLitModel");
+    if(!litClass)throw std::runtime_error("人物光照部件类型不可用");
+    Pin litType(*this,typeObject_(classType_(litClass)));
+    if(!litType.Get())throw std::runtime_error("人物光照部件类型不可用");
+    Pin parts(*this,Call(On(actor,"GetModelPartsList"),actor));
+    int layered=0,generated=0,repaired=0;
+    for(void* part:Items(parts.Get())) {
+        const auto getComponent=Method(objectClass_(part),"GetComponent",1,false,{0x12});
+        void* args[]{litType.Get()};
+        if(UnityObjectAlive(Call(getComponent,part,args)))continue;
+        const auto kind=Text(part,"get_partsId");
+        Pin skin(*this,FieldObject(part,"skinningModel"));
+        const auto skinType=ClassName(skin.Get()?objectClass_(skin.Get()):nullptr);
+        const bool usesGeneratedRenderer=skinType=="VL.FaceSystem.VLActorFaceModel"||skinType=="VL.ActorMesh.VLActorSkinningModel";
+        // VLActorFaceModel.Setup and VLActorSkinningModel.Setup create a
+        // MeshRenderer from a serialized mask or the source renderer's mask.
+        // The generated renderer can sit outside the part's collected list.
+        void* skinRenderer=nullptr;
+        Pin system(*this,usesGeneratedRenderer?ActorRigMember(skin.Get(),"_system","VL.ActorMesh","VLActorSkinningSystem"):nullptr);
+        if(usesGeneratedRenderer) {
+            skinRenderer=ActorRigMember(system.Get(),"_renderer","UnityEngine","MeshRenderer");
+            if(!UnityObjectAlive(skinRenderer))throw std::runtime_error("原生蒙皮渲染器尚未就绪");
+            const auto before=RendererLayerMask(skinRenderer);
+            const auto desired=NativeActorRendererMask(before,slot,kind);
+            ++generated;
+            if(before!=desired) {
+                const auto setter=Method(objectClass_(skinRenderer),"set_renderingLayerMask",1,false,{9});
+                if(!setter||typeCode_(result_(setter))!=1)throw std::runtime_error("原生蒙皮渲染层写入接口不匹配");
+                uint32_t mask=desired;void* maskArgs[]{&mask};Call(setter,skinRenderer,maskArgs);
+                ++repaired;
+                char detail[135]{};
+                snprintf(detail,sizeof(detail),"Spawn native skinning layer: part=%s before=0x%08X after=0x%08X",
+                    kind.c_str(),before,RendererLayerMask(skinRenderer));
+                Trace(detail);
+            }
+        }
+        Pin renderers(*this,FieldObject(part,"renderers"));
+        auto items=Items(renderers.Get());
+        if(skinRenderer&&std::find(items.begin(),items.end(),skinRenderer)==items.end())items.push_back(skinRenderer);
+        for(void* renderer:items) {
+            if(!UnityObjectAlive(renderer))continue;
+            const auto mask=RendererLayerMask(renderer);
+            if(renderer!=skinRenderer&&!(mask&ActorShaderLayer))continue;
+            const auto expected=NativeActorRendererMask(0,slot,kind);
+            if((mask&expected)!=expected) {
+                char detail[128]{};
+                snprintf(detail,sizeof(detail)," (mask=0x%08X expected=0x%08X part=%s)",mask,expected,kind.c_str());
+                throw std::runtime_error(std::string("人物渲染器缺少原生人物渲染层")+detail);
+            }
+            ++layered;
+        }
+    }
+    char detail[150]{};
+    snprintf(detail,sizeof(detail),"Spawn native render layers: index=%d layer=0x%08X actor_shader_renderers=%d skinning_renderers=%d repaired=%d",
+        index,slot,layered,generated,repaired);
+    Trace(detail);
 }
 ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool verbose=true) {
     ModelReadiness m;m.buildSuccess=Bool(actor,"get_IsBuildSuccess");m.rendererActive=Bool(actor,"IsRendererActive");
@@ -246,31 +443,67 @@ ModelReadiness InspectBuiltModel(void* actor,const ModelAssets& expected,bool ve
     return m;
 }
 void PollSpawn() {
-    if(!pending_.active||!pending_.awaiter)return;
+    if(!pending_.active)return;
+    const auto now=std::chrono::steady_clock::now();
+    if(!pending_.failure.empty()) {
+        if(now>=pending_.cleanupRetryAt) {
+            const auto reason=pending_.failure;
+            FinishFailedSpawn(reason,pending_.cleanupDispose);
+        }
+        return;
+    }
     bool complete=false;
     try {
         if(PerformanceScene()!=pending_.lease.identity.scene)CancelPending();
+        if(!pending_.awaiter) {
+            void* task=pending_.task?handleTarget_(pending_.task):nullptr;
+            Pin awaiter(*this,Call(On(task,"GetAwaiter"),task));
+            pending_.awaiter=awaiter.Get()?newHandle_(awaiter.Get(),false):nullptr;
+            if(!pending_.awaiter)throw std::runtime_error("构建完成观察对象不可用");
+        }
         void* awaiter=handleTarget_(pending_.awaiter);if(!awaiter)throw std::runtime_error("构建观察对象已丢失");
         complete=Bool(awaiter,"get_IsCompleted");
         if(!complete) {
-            if(std::chrono::steady_clock::now()-pending_.started>std::chrono::seconds(60)){CancelPending();if(!faulted_)Fault("构建超时；等待取消完成，禁止再次创建");}
+            if(pending_.cancelled&&now-pending_.cancelledAt>std::chrono::seconds(5)){
+                // The cancellation token can still be held by native work.
+                // Retire only the verified controller and leave the source undisposed.
+                FinishFailedSpawn("构建取消后未返回",false);
+            } else if(!pending_.cancelled&&now-pending_.started>std::chrono::seconds(60)){
+                CancelPending();notice="构建超时，等待取消完成";Trace("Spawn isolated TIMEOUT: cancellation requested");
+            }
             return;
         }
         Pin tuple(*this,Call(On(awaiter,"GetResult"),awaiter));const auto result=DecodeBuildResult(tuple.Get(),pending_.resultClass);Pin actor(*this,result.actor);
         Trace(("Spawn isolated result: Item1="+std::to_string(result.success)+" controller="+std::to_string(actor.Get()!=nullptr)).c_str());
         if(pending_.cancelled) {
-            const int instance=pending_.lease.identity.instance;
-            if(!ReleaseLease(pending_.lease))throw std::runtime_error("取消后独立实例身份无法确认，保留记录并锁定操作");
-            owned_.erase(std::remove_if(owned_.begin(),owned_.end(),[&](const auto& o){return o.identity.instance==instance;}),owned_.end());
-            DropPending();notice="人物加入已取消";return;
+            FinishFailedSpawn("构建取消");return;
         }
         if(!result.success||!actor.Get())throw std::runtime_error("完整构建返回失败或空控制器");
         const auto current=Identify(actor.Get());
         if(!LeaseMatches(pending_.lease,current))throw std::runtime_error("构建返回控制器不属于本次独立实例，拒绝移动或销毁返回对象");
         if(!ResolveLease(pending_.lease))throw std::runtime_error("管理器索引的实例归属已变化");
-        if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("既有角色集合或身份发生变化，已锁定后续操作");
+        if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("构建期间既有角色集合或身份发生变化");
         if(!current.build)throw std::runtime_error("原生 IsBuildSuccess=false");
-        bool active=true;void* args[]{&active};Call(Method(objectClass_(actor.Get()),"SetRendererActive",1,false,{2}),actor.Get(),args);
+        SetPose(actor.Get(),pending_.position,pending_.rotation);
+        if(!current.active) {
+            // DMM 2026-11-08: CampusActorAnimation.Setup may initialize the rig
+            // during BuildAsync. VLActorController.OnEnable initializes every
+            // extension again. Release the earlier outputs through Dispose.
+            Pin animation(*this,ActorRigMember(actor.Get(),"_actorAnimation","Campus.Common","CampusActorAnimation"));
+            const auto dispose=On(animation.Get(),"Dispose");
+            if(!dispose||typeCode_(result_(dispose))!=1)throw std::runtime_error("原生人物动画释放接口不匹配");
+            Call(dispose,animation.Get());
+            SetActorActive(actor.Get(),true);
+        }
+        const auto activate=Method(objectClass_(actor.Get()),"SetRendererAndCollidersActive",1,false,{2});
+        if(!activate||typeCode_(result_(activate))!=1)throw std::runtime_error("原生渲染器和碰撞器接口不匹配");
+        bool active=true;void* args[]{&active};Call(activate,actor.Get(),args);
+        SetupSpawnRenderLayers(actor.Get(),current.index);
+        const auto registered=RegisteredActorControllers();
+        if(std::count(registered.begin(),registered.end(),actor.Get())!=1)throw std::runtime_error("人物未注册到原生渲染控制器列表");
+        const auto reset=ActorResetMethod(actor.Get());
+        if(!reset)throw std::runtime_error("原生人物动画与物理未就绪");
+        Call(reset,actor.Get());
         const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested);std::string error;
         if(!ValidateModelReadiness(evidence,error))throw std::runtime_error(error);
         // The motion plugin identifies active actors from the face model or
@@ -279,32 +512,17 @@ void PollSpawn() {
             if(!SetPresetActorName(actor.Get(),pending_.requested.face,current.index,pending_.displayName))
                 Trace("Spawn actor name unavailable: face identity or Unity name setter unavailable");
         }catch(const std::exception& e){Trace((std::string("Spawn actor name unavailable: ")+e.what()).c_str());}
-        float builtPosition[3],builtRotation[4];
-        Pose(actor.Get(),builtPosition,builtRotation);
-        const float dx=builtPosition[0]-pending_.position[0];
-        const float dy=builtPosition[1]-pending_.position[1];
-        const float dz=builtPosition[2]-pending_.position[2];
-        const float displacement=std::sqrt(dx*dx+dy*dy+dz*dz);
-        float rotationDot=0.0f;
-        for(size_t i=0;i<4;++i)rotationDot+=builtRotation[i]*pending_.rotation[i];
-        const bool correctPose=!(displacement<=0.00001f&&std::fabs(rotationDot)>=0.9999999f);
-        if(correctPose)SetPose(actor.Get(),pending_.position,pending_.rotation);
-        Trace(("Spawn initial pose: instance="+std::to_string(current.instance)+
-               " build_displacement="+std::to_string(displacement)+
-               " corrected_before_activation="+std::to_string(correctPose)).c_str());
-        if(!Bool(GameObject(actor.Get()),"get_activeInHierarchy"))SetActorActive(actor.Get(),true);
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("激活独立人物后既有角色状态发生变化");
         for(auto& o:owned_)if(o.identity.instance==current.instance){std::memcpy(o.spawnPosition,pending_.position,sizeof(o.spawnPosition));o.ready=true;}
-        Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" existing_actors_preserved=1").c_str());
+        Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" native_rig=1 render_registered=1 existing_actors_preserved=1").c_str());
         notice="独立人物已完成原生构建并显示在参考主角色位置；动作绑定仍需在动作插件中操作";DropPending();
     }catch(const std::exception& e) {
-        if(complete) {
-            bool released=false;try{released=ReleaseLease(pending_.lease);}catch(...){}
-            const int instance=pending_.lease.identity.instance;
-            if(released)owned_.erase(std::remove_if(owned_.begin(),owned_.end(),[&](const auto& o){return o.identity.instance==instance;}),owned_.end());
-            const bool cancelled=pending_.cancelled;DropPending();
-            if(cancelled&&released&&!faulted_)notice="人物加入已取消";else Fault(e.what());
-        }else {try{CancelPending();}catch(...){}Fault(e.what());}
+        if(complete)FinishFailedSpawn(e.what());
+        else if(!pending_.cancelled) {
+            try {CancelPending();}catch(...) {}
+            notice=e.what();
+            Trace(("Spawn observation failed; cancellation requested: "+notice).c_str());
+        } else if(now-pending_.cancelledAt>std::chrono::seconds(5))FinishFailedSpawn(e.what(),false);
     }
 }
 bool RemoveActor(int instance) {
@@ -322,7 +540,7 @@ bool MoveActor(int instance,const float* position) {
     if(it==owned_.end())return RejectMutation("unowned move");
     for(size_t i=0;i<3;++i)if(!std::isfinite(position[i])||std::fabs(position[i])>10000)return false;
     void* actor=ResolveLease(*it);if(!actor){Fault("定位时无法确认独立人物的当前身份");return false;}
-    float old[3],rotation[4];Pose(actor,old,rotation);SetPose(actor,position,rotation);return true;
+    float old[3],rotation[4];Pose(actor,old,rotation);return SetPoseAndReset(actor,position,rotation,old,rotation);
 }
 
 bool ResetActorPosition(int instance) {
@@ -341,7 +559,8 @@ bool TurnActor(int instance,float degrees,bool absolute=false) {
     if(absolute)degrees-=std::atan2(2.0f*(q[3]*q[1]+q[0]*q[2]),1.0f-2.0f*(q[1]*q[1]+q[2]*q[2]))*57.29577951308232f;
     const float half=degrees*0.008726646259971648f,c=std::cos(half),s=std::sin(half);
     const float turned[4]{c*q[0]+s*q[2],c*q[1]+s*q[3],c*q[2]-s*q[0],c*q[3]-s*q[1]};
-    SetPose(actor,position,turned);notice="人物朝向已调整";return true;
+    if(!SetPoseAndReset(actor,position,turned,position,q))return false;
+    notice="人物朝向已调整";return true;
 }
 
 // Position controls for a roster snapshot. A fresh scene/index/unique-id
@@ -359,45 +578,4 @@ void* ResolveScenePoseActor(const SceneActor& expected) {
 }
 bool ReadScenePose(const SceneActor& actor,float* position,float* rotation) {
     void* object=ResolveScenePoseActor(actor);if(!object)return false;Pose(object,position,rotation);return true;
-}
-bool CaptureScenePoseBaseline(const SceneActor& expected,void* actor) {
-    auto it=std::find_if(poseBaselines_.begin(),poseBaselines_.end(),[&](const auto& b){return b.instance==expected.instance&&b.scene==expected.scene&&b.index==expected.actorIndex&&b.unique==expected.uniqueId;});
-    if(it!=poseBaselines_.end())return true;
-    PoseBaseline baseline;baseline.instance=expected.instance;baseline.scene=expected.scene;baseline.index=expected.actorIndex;baseline.unique=expected.uniqueId;
-    Pose(actor,baseline.position,baseline.rotation);
-    if(expected.owned)for(const auto& lease:owned_)if(lease.ready&&lease.identity.instance==expected.instance&&lease.identity.scene==expected.scene){std::memcpy(baseline.position,lease.spawnPosition,sizeof(baseline.position));break;}
-    poseBaselines_.push_back(std::move(baseline));return true;
-}
-bool MoveSceneActor(const SceneActor& expected,const float* position) {
-    if(Faulted()||Busy()||!position){notice="人物操作繁忙或被锁定";return false;}
-    for(size_t i=0;i<3;++i)if(!std::isfinite(position[i])||std::fabs(position[i])>10000){notice="位置数值无效";return false;}
-    void* actor=ResolveScenePoseActor(expected);if(!actor){notice="人物身份或场景已变化，请重新扫描";return false;}
-    CaptureScenePoseBaseline(expected,actor);float old[3],rotation[4];Pose(actor,old,rotation);SetPose(actor,position,rotation);notice="人物位置已提交";return true;
-}
-bool ResetSceneActor(const SceneActor& expected,float* target=nullptr) {
-    if(Faulted()||Busy()){notice="人物操作繁忙或被锁定";return false;}
-    void* actor=ResolveScenePoseActor(expected);if(!actor){notice="人物身份或场景已变化，请重新扫描";return false;}
-    if(!CaptureScenePoseBaseline(expected,actor))return false;
-    const auto it=std::find_if(poseBaselines_.begin(),poseBaselines_.end(),[&](const auto& b){return b.instance==expected.instance&&b.scene==expected.scene&&b.index==expected.actorIndex&&b.unique==expected.uniqueId;});
-    if(it==poseBaselines_.end())return false;
-    if(target)std::memcpy(target,it->position,sizeof(it->position));
-    float current[3],rotation[4];Pose(actor,current,rotation);SetPose(actor,it->position,rotation);notice="人物位置已重置";return true;
-}
-bool ResetSceneActorRotation(const SceneActor& expected,float* target=nullptr) {
-    if(Faulted()||Busy()){notice="人物操作繁忙或被锁定";return false;}
-    void* actor=ResolveScenePoseActor(expected);if(!actor){notice="人物身份或场景已变化，请重新扫描";return false;}
-    if(!CaptureScenePoseBaseline(expected,actor))return false;
-    const auto it=std::find_if(poseBaselines_.begin(),poseBaselines_.end(),[&](const auto& b){return b.instance==expected.instance&&b.scene==expected.scene&&b.index==expected.actorIndex&&b.unique==expected.uniqueId;});
-    if(it==poseBaselines_.end())return false;
-    if(target)std::memcpy(target,it->rotation,sizeof(it->rotation));
-    float position[3],rotation[4];Pose(actor,position,rotation);SetPose(actor,position,it->rotation);notice="人物朝向已重置";return true;
-}
-bool TurnSceneActor(const SceneActor& expected,float degrees,bool absolute) {
-    if(Faulted()||Busy()||!std::isfinite(degrees)||std::fabs(degrees)>360){notice="人物操作繁忙或朝向数值无效";return false;}
-    void* actor=ResolveScenePoseActor(expected);if(!actor){notice="人物身份或场景已变化，请重新扫描";return false;}
-    CaptureScenePoseBaseline(expected,actor);float position[3],q[4];Pose(actor,position,q);
-    if(absolute)degrees-=std::atan2(2.0f*(q[3]*q[1]+q[0]*q[2]),1.0f-2.0f*(q[1]*q[1]+q[2]*q[2]))*57.29577951308232f;
-    const float half=degrees*0.008726646259971648f,c=std::cos(half),s=std::sin(half);
-    const float turned[4]{c*q[0]+s*q[2],c*q[1]+s*q[3],c*q[2]-s*q[0],c*q[3]-s*q[1]};
-    SetPose(actor,position,turned);notice="人物朝向已提交";return true;
 }

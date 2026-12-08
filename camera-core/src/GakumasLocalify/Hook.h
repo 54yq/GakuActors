@@ -16,9 +16,11 @@ namespace GakumasLocal::HookMain
     void StartInjectFunctions();
     // Camera-only hosted build. Returns false if any required lease failed.
     bool StartCameraInjectFunctions();
-    // GakuLoader Camera Authority hosted mode: initializes UnityResolve and actor
-    // follow tracking without installing competing Camera/Transform hooks.
-    bool StartCameraAuthorityHosted();
+    // Initializes UnityResolve and actor follow tracking for hosted input.
+    bool StartCameraInputHosted();
+#ifdef GKMS_CAMERA_ONLY
+    void SetCameraInputOnly(bool enabled);
+#endif
     // Sample/seed GKCamera state for Camera Authority submission and handoff.
     unsigned int SampleFreeCameraState(float outPos[3], float outRot[4], float* outFov, unsigned int* outMode);
     void SeedFreeCameraFromState(const float pos[3], const float rot[4], float fov);

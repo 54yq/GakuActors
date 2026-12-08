@@ -83,8 +83,7 @@ struct State {
     bool handoffRequested{},resourceEnablePending{};
     std::chrono::steady_clock::time_point resourceEnableDeadline{};
     bool cameraHandoffRequested{},freeCameraPending{};
-    bool cameraPerformanceScene{};
-    int cameraScene{};
+    int cameraScene{},cameraActorScene{};
     std::chrono::steady_clock::time_point nextCameraProbe{};
     std::chrono::steady_clock::time_point freeCameraDeadline{};
     struct PoseCheck {SceneActor actor;float position[3]{},rotation[4]{};std::chrono::steady_clock::time_point due;std::string operation;};
@@ -255,7 +254,7 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     Query(s,GAKU_SERVICE_HOOKS,s.hooks);Query(s,GAKU_SERVICE_MAIN_THREAD,s.mainThread);
     s.stageHook.Configure(&s.native,&s.gate,s.hooks,s.mainThread);
     s.preLiveHook.Configure(&s.native,s.hooks,s.mainThread);
-    s.freeCamera.Configure(&s.native,s.hooks,s.mainThread);
+    s.freeCamera.Configure(&s.native,s.log,s.mainThread);
     s.freeCamera.PrewarmAuthority(s.host);
     s.native.trace=s.diagnostics?+[](const char* text){Log(state,text);}:nullptr;
     const auto root=ConfigRoot(s);if(!root.empty())s.store.SetFile(root/L"actor_presets.json");
@@ -364,6 +363,8 @@ static void TickImpl(void* context,float) {
         if(next.admitted&&!s.gate.MatchesActive(activeScene)){s.gate.Reset();next.admitted=false;}
         if(next.admitted||!s.previewScene)next.activeSceneName=next.admitted?activeScene:std::string{};
         next.inLive=next.admitted&&s.gate.Mode()==PerformanceMode::Live;
+        const auto cameraMode=next.admitted?s.gate.Mode():PerformanceMode::None;
+        const int currentScene=next.admitted?s.gate.Scene():0;
         if(!next.inLive){next.liveModels.clear();next.preLiveModelStatus.clear();}
         const bool cameraRequested=std::any_of(commands.begin(),commands.end(),[](const Command& command){
             return command.action==Action::FreeCamera;
@@ -374,33 +375,21 @@ static void TickImpl(void* context,float) {
             int cameraScene=0;
             try {cameraScene=s.native.ActiveSceneHandle();}catch(const std::exception&){}
             next.freeCameraCanEnable=cameraScene!=0&&s.freeCamera.Available(s.host);
-            if(cameraOwned&&(cameraScene!=s.cameraScene||next.admitted!=s.cameraPerformanceScene)){
+            if(cameraOwned&&(cameraScene!=s.cameraScene||currentScene!=s.cameraActorScene)){
                 s.freeCameraPending=false;
                 s.freeCamera.Disable();
                 s.freeCamera.status="场景发生变化，自由视角已关闭";
             }
             s.cameraScene=cameraScene;
-            s.cameraPerformanceScene=next.admitted;
+            s.cameraActorScene=currentScene;
         }
+        const int cameraOutputScene=currentScene?currentScene:s.cameraScene;
         s.freeCamera.Scene(next.freeCameraCanEnable);
         if(s.freeCameraPending){
-            if(s.freeCamera.IsAuthorityPending()){
-                const int poll=s.freeCamera.PollAuthorityEnable();
-                if(poll>0){
-                    s.freeCameraPending=false;
-                    Log(s,std::string("Free camera authority handoff completed (lease=")+std::to_string(s.freeCamera.LeaseId())+", epoch="+std::to_string(s.freeCamera.LeaseEpoch())+"): "+s.freeCamera.status);
-                }else if(poll<0){
-                    s.freeCameraPending=false;s.freeCamera.Disable();
-                    Log(s,std::string("Free camera authority handoff failed: ")+s.freeCamera.status,GAKU_LOG_WARNING);
-                }else if(now>=s.freeCameraDeadline){
-                    s.freeCameraPending=false;s.freeCamera.Disable();
-                    s.freeCamera.status="等待 Camera Authority 释放相机超时，自由视角未启用";
-                    Log(s,s.freeCamera.status,GAKU_LOG_WARNING);
-                }
-            }else if(s.cameraHandoffRequested){
+            if(s.cameraHandoffRequested){
                 if(s.cameraHandoff.isReleased&&s.cameraHandoff.isReleased()){
                     s.freeCameraPending=false;
-                    if(!s.freeCamera.Enable(s.host)){if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;}
+                    s.freeCamera.Enable(s.host,cameraMode,cameraOutputScene);
                     Log(s,std::string("Free camera handoff completed: ")+s.freeCamera.status);
                 }else if(now>=s.freeCameraDeadline){
                     s.freeCameraPending=false;if(s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
@@ -411,14 +400,12 @@ static void TickImpl(void* context,float) {
                 s.freeCameraPending=false;
             }
         }
-        s.freeCamera.TickAuthority();
         if(s.cameraHandoffRequested&&!s.freeCameraPending&&!s.freeCamera.Active()){
             if(s.cameraHandoff.request)s.cameraHandoff.request(0);
             s.cameraHandoffRequested=false;
             Log(s,"Free camera ended; Motion camera handoff released");
         }
         if(s.diagnostics&&s.freeCamera.Active()&&now-s.lastFreeCameraLog>=std::chrono::seconds(5)){Log(s,s.freeCamera.Diagnostics());s.lastFreeCameraLog=now;}
-        const int currentScene=next.admitted?s.gate.Scene():0;
         if(s.resourceScene!=currentScene||s.resourceActiveScene!=(next.admitted?activeScene:std::string{})){
             ++s.motionAssetRequest;
             s.liveResourceScanned=false;s.previewScene=0;next.resourceStatus.clear();
@@ -427,7 +414,7 @@ static void TickImpl(void* context,float) {
         if(s.previewScene&&s.native.ActiveSceneHandle()!=s.previewScene){
             s.previewScene=0;next.resources.clear();next.activeSceneName.clear();next.resourceStatus.clear();
         }
-        s.native.SetAdmittedScene(currentScene);
+        s.native.SetAdmittedScene(currentScene,next.admitted&&!next.inLive);
         if(!next.inLive||s.livePauseScene!=currentScene){s.ownsLivePause=false;s.livePauseOwner=0;s.livePauseScene=currentScene;next.livePauseAvailable=false;next.livePaused=false;next.livePauseOwned=false;s.nextLivePauseObserve={};}
         const auto desktopSeen=s.desktopUiSeenMs.load(std::memory_order_acquire),desktopNow=MonotonicMs();
         const bool observingDesktop=desktopSeen&&desktopNow>=desktopSeen&&desktopNow-desktopSeen<=3000;
@@ -647,23 +634,13 @@ static void TickImpl(void* context,float) {
             case Action::FreeCamera:
                 if(command.instance) {
                     if(!next.freeCameraCanEnable){s.freeCamera.status="当前场景的相机组件尚未就绪";break;}
-                    if(s.freeCamera.Active()||s.freeCameraPending||s.freeCamera.ProviderActive(s.host))break;
-                    if(s.freeCamera.HasAuthority(s.host)){
-                        bool pending=false;
-                        if(!s.freeCamera.BeginAuthorityEnable(s.host,pending)){
-                            Log(s,std::string("Free camera authority enable failed: ")+s.freeCamera.status,GAKU_LOG_WARNING);
-                        } else if(pending){
-                            s.freeCameraPending=true;s.freeCameraDeadline=now+std::chrono::seconds(15);
-                            Log(s,"Free camera authority handoff requested (pending lease)");
-                        } else {
-                            Log(s,std::string("Free camera authority enabled synchronously (lease=")+std::to_string(s.freeCamera.LeaseId())+", epoch="+std::to_string(s.freeCamera.LeaseEpoch())+")");
-                        }
-                    } else if(next.admitted&&(s.playback.isPlaying||s.cameraHandoff.request)){
+                    if(s.freeCameraPending||s.freeCamera.ProviderActive(s.host))break;
+                    if(!s.freeCamera.HasAuthority()&&next.admitted&&(s.playback.isPlaying||s.cameraHandoff.request)){
                         if(!s.cameraHandoff.request||!s.cameraHandoff.isReleased){s.freeCamera.status="Motion 版本不支持相机交接，请更新配套版本";break;}
                         if(!s.cameraHandoff.request(1)){s.freeCamera.status="Motion 拒绝释放相机";break;}
                         s.cameraHandoffRequested=true;s.freeCameraPending=true;s.freeCameraDeadline=now+std::chrono::seconds(15);
                         s.freeCamera.status="正在等待 Motion 释放相机";
-                    } else s.freeCamera.Enable(s.host);
+                    } else s.freeCamera.Enable(s.host,cameraMode,cameraOutputScene);
                 } else {
                     s.freeCameraPending=false;s.freeCamera.DisableFromUser(s.host);
                     if(s.cameraHandoffRequested&&s.cameraHandoff.request)s.cameraHandoff.request(0);s.cameraHandoffRequested=false;
@@ -691,43 +668,43 @@ static void TickImpl(void* context,float) {
                 const bool logMove=command.action!=Action::Move||now-s.lastMoveLog>=std::chrono::milliseconds(250);
                 if(logMove){Log(s,std::string("Pose requested op=")+operation+" instance="+std::to_string(command.instance));if(command.action==Action::Move)s.lastMoveLog=now;}
                 auto actor=std::find_if(next.actors.begin(),next.actors.end(),[&](const SceneActor& a){return a.instance==command.instance&&a.scene==currentScene;});
-                if(!next.admitted||next.playing||actor==next.actors.end()) {
-                    s.native.notice=next.playing?"请先停止动作播放":"人物未在当前场景名单中，请扫描";
+                if(!next.admitted||actor==next.actors.end()) {
+                    s.native.notice="人物未在当前场景名单中，请扫描";
                     Log(s,std::string("Pose BLOCKED op=")+operation+" instance="+std::to_string(command.instance)+" reason="+s.native.notice,GAKU_LOG_WARNING);break;
                 }
                 float before[3]{},rotationBefore[4]{};
                 if(!s.native.ReadScenePose(*actor,before,rotationBefore)) {s.native.notice="人物身份已变化，请重新扫描";Log(s,std::string("Pose BLOCKED op=")+operation+" instance="+std::to_string(command.instance)+" reason=identity-mismatch",GAKU_LOG_WARNING);break;}
-                bool ok=false;float resetTarget[3]{},resetRotation[4]{};
+                if(!EnsureMotionSafeForActorMutation(s,next,actor->scene,actor->instance,true,operation))break;
+                bool ok=false;float resetTarget[3]{},targetRotation[4]{};
                 if(command.action==Action::Move)ok=s.native.MoveSceneActor(*actor,command.position);
-                else if(command.action==Action::ResetPosition)ok=s.native.ResetSceneActor(*actor,resetTarget);
-                else if(command.action==Action::ResetYaw)ok=s.native.ResetSceneActorRotation(*actor,resetRotation);
-                else ok=s.native.TurnSceneActor(*actor,command.degrees,command.action==Action::SetYaw);
+                else if(command.action==Action::ResetPosition)ok=s.native.ResetSceneActor(*actor,false,resetTarget);
+                else if(command.action==Action::ResetYaw)ok=s.native.ResetSceneActor(*actor,true,targetRotation);
+                else ok=s.native.TurnSceneActor(*actor,command.degrees,command.action==Action::SetYaw,targetRotation);
                 float after[3]{},rotationAfter[4]{};const bool readback=ok&&s.native.ReadScenePose(*actor,after,rotationAfter);
                 bool matches=readback;
                 if(readback&&(command.action==Action::Move||command.action==Action::ResetPosition)) {
                     const float* target=command.action==Action::Move?command.position:resetTarget;
                     for(int i=0;i<3;++i)if(std::fabs(after[i]-target[i])>0.01f)matches=false;
-                } else if(readback&&command.action==Action::ResetYaw) {
-                    double dot=0;for(int i=0;i<4;++i)dot+=resetRotation[i]*rotationAfter[i];matches=std::fabs(std::fabs(dot)-1.0)<0.001;
-                } else if(readback&&(command.action==Action::Turn||command.action==Action::SetYaw)) {
-                    const float* q=rotationBefore;float degrees=command.degrees;
-                    if(command.action==Action::SetYaw)degrees-=std::atan2(2.0f*(q[3]*q[1]+q[0]*q[2]),1.0f-2.0f*(q[1]*q[1]+q[2]*q[2]))*57.2957795f;
-                    const float half=degrees*0.00872664626f,c=std::cos(half),sn=std::sin(half);
-                    const float expected[4]{c*q[0]+sn*q[2],c*q[1]+sn*q[3],c*q[2]-sn*q[0],c*q[3]-sn*q[1]};
-                    double dot=0;for(int i=0;i<4;++i)dot+=expected[i]*rotationAfter[i];matches=std::fabs(std::fabs(dot)-1.0)<0.001;
+                } else if(readback) {
+                    double dot=0;for(int i=0;i<4;++i)dot+=targetRotation[i]*rotationAfter[i];matches=std::fabs(std::fabs(dot)-1.0)<0.001;
                 }
                 const float* requestedPosition=command.action==Action::ResetPosition?resetTarget:command.position;
                 char buffer[700]{};std::snprintf(buffer,sizeof(buffer),"Pose op=%s instance=%d scene=%d owned=%d requested_pos=(%.3f,%.3f,%.3f) degrees=%.2f before=(%.3f,%.3f,%.3f) after=(%.3f,%.3f,%.3f) quat=(%.4f,%.4f,%.4f,%.4f) submitted=%d readback=%d matched=%d",operation,actor->instance,actor->scene,actor->owned?1:0,requestedPosition[0],requestedPosition[1],requestedPosition[2],command.degrees,before[0],before[1],before[2],after[0],after[1],after[2],rotationAfter[0],rotationAfter[1],rotationAfter[2],rotationAfter[3],ok?1:0,readback?1:0,matches?1:0);
                 if(logMove||!ok||!matches)Log(s,buffer,ok&&matches?GAKU_LOG_INFO:GAKU_LOG_WARNING);
                 if(ok&&!matches)s.native.notice="人物变换未通过回读，请查看日志";
+                if(readback) {
+                    // Publish the readback with its reset acknowledgement, even
+                    // when the next periodic roster scan is still pending.
+                    std::copy_n(after,3,actor->position);
+                    std::copy_n(rotationAfter,4,actor->rotation);
+                }
                 if(command.action==Action::ResetPosition&&matches) {
                     next.poseResetActor=actor->instance;
                     std::memcpy(next.poseResetPosition,after,sizeof(after));
                     ++next.poseResetRevision;
                 }
                 if(command.action==Action::ResetYaw&&matches) {
-                    SceneActor resetActor=*actor;std::memcpy(resetActor.rotation,rotationAfter,sizeof(rotationAfter));
-                    const auto yaw=desktop_protocol::ActorYaw(resetActor);
+                    const auto yaw=desktop_protocol::ActorYaw(*actor);
                     if(yaw.is_number()){next.poseResetYawActor=actor->instance;next.poseResetYaw=static_cast<float>(yaw.get<double>());++next.poseResetYawRevision;}
                 }
                 if(readback) {
