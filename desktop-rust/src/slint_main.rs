@@ -11,6 +11,7 @@ mod scene_tree;
 mod scene_workspace;
 mod motion_assets;
 mod people_catalog;
+mod picture_check;
 mod music_window;
 mod resource_library;
 mod version_check;
@@ -495,6 +496,28 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
     let library=Rc::new(RefCell::new(resource_library::Library::new()));
     let weak=ui.as_weak();let lib=library.clone();ui.on_library_action(move|action,arg|{if let Some(ui)=weak.upgrade(){lib.borrow_mut().action(&ui,&action,&arg);}});
     let weak=ui.as_weak();let st=state.clone();ui.on_action(move|a,b|{if let Some(ui)=weak.upgrade(){st.borrow_mut().act(&ui,&a,&b);}});
+    let weak = ui.as_weak();
+    let check_state = state.clone();
+    ui.on_check_pictures(move || {
+        let Some(ui) = weak.upgrade() else { return; };
+        let snapshot = check_state.borrow().snapshot.clone();
+        ui.set_picture_check_result("正在检查人物预览图…".into());
+        ui.set_picture_checking(true);
+        let weak = weak.clone();
+        let worker = std::thread::Builder::new().spawn(move || {
+            let result = legacy::music::game_root()
+                .map(|game| picture_check::check(&game, &snapshot))
+                .unwrap_or_else(|error| format!("无法检查人物预览图：{error}"));
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_picture_check_result(result.into());
+                ui.set_picture_checking(false);
+            });
+        });
+        if let Err(error) = worker {
+            ui.set_picture_check_result(format!("无法启动图片检查：{error}").into());
+            ui.set_picture_checking(false);
+        }
+    });
     let st=state.clone();ui.on_stage_selected(move|choice|st.borrow_mut().send(json!({"action":"select_stage","choice":choice})));
     let weak=ui.as_weak();let st=state.clone();ui.on_changed(move|kind|{if let Some(ui)=weak.upgrade(){let mut st=st.borrow_mut();if kind=="cross"{st.body.clear();st.head.clear();st.pages=[0;3];st.raw_choices(&ui);}st.render(&ui);}});
     state.borrow_mut().render(&ui);

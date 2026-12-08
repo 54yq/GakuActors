@@ -289,6 +289,9 @@ export component Manager inherits Window {
     in property <string> body-placeholder: "暂无图片"; in property <string> head-placeholder: "暂无图片";
     in property <image> selected-body; in property <image> selected-head; in property <bool> selected-body-ready; in property <bool> selected-head-ready;
     in property <string> confirmation;
+    in property <bool> picture-checking;
+    in-out property <string> picture-check-result;
+    callback check-pictures();
     in-out property <bool> zoom-open; in property <image> zoom-image; in property <string> zoom-title;
     in-out property <bool> library-mode: false;
     in-out property <bool> library-show-tasks: false;
@@ -383,8 +386,9 @@ export component Manager inherits Window {
                     title:root.page==4 ? "人物预设编辑" : root.page==0 ? "人物与预设" : root.page==1 ? "场景人物" : root.page==5 ? "舞台导入" : "场景与道具";
                     subtitle:root.page==1 || root.page==2 ? root.scene-summary : root.page==5 ? "为本次摄影选择舞台。" : root.page==4 ? "选择部件，预览并保存造型。" :
                         root.admitted ? "选择人物与造型预设，可将造型加入当前场景。" : root.characters.length==0 ? "读取人物目录后即可浏览人物并管理造型预设。" : "可浏览本地人物目录。加入场景需进入拍摄或 Live。";
+                    if root.page==0: Button { cross-axis-self-alignment:center; text:"检查图片"; enabled:!root.picture-checking; clicked=>{root.check-pictures();} }
                     if root.page==0: Button { cross-axis-self-alignment:center; text:"读取人物目录"; enabled:root.can-scan-catalog; clicked=>{root.action("scan","");} }
-                    if (root.page==0 || root.page==1) && root.admitted: Button { text:root.creation ? "关闭人物加载" : "启用人物加载"; enabled:root.ready; clicked=>{root.action("creation","");} }
+                    if (root.page==0 || root.page==1) && root.admitted: Button { cross-axis-self-alignment:center; text:root.creation ? "关闭人物加载" : "启用人物加载"; enabled:root.ready; clicked=>{root.action("creation","");} }
                     if root.page==1: Button { text:"⟳  刷新人物"; primary:true; enabled:root.ready; clicked=>{root.action("scan-scene","");} }
                     if root.page==2: Button { text:"⟳  扫描当前场景"; primary:true; enabled:root.can-scan-resources; clicked=>{root.action("scan-resources","");} }
                     if root.page==4: Button { text:"返回预设列表"; clicked=>{root.action("nav","0");} }
@@ -780,6 +784,31 @@ export component Manager inherits Window {
             color:ActorsTheme.text; vertical-alignment:center; font-size:13px; }
     }
     if !root.library-mode && root.zoom-open: Rectangle {background:#17253dcc;TouchArea {} VerticalLayout {padding:36px;spacing:12px;HorizontalLayout {Caption {text:root.zoom-title;color:white;} Button {text:"关闭预览";clicked=>{root.zoom-open=false;}}} Image {source:root.zoom-image;image-fit:contain;} } }
+    if !root.library-mode && root.picture-check-result!="": Rectangle {
+        background:#17253d88;
+        TouchArea {}
+        Panel {
+            width:Math.min(720px, root.width - 32px);
+            height:Math.min(520px, root.height - 32px);
+            x:(parent.width - self.width)/2;
+            y:(parent.height - self.height)/2;
+            VerticalLayout {
+                padding:20px;
+                spacing:12px;
+                Caption { text:"人物预览图检查"; }
+                ScrollView {
+                    vertical-stretch:1;
+                    horizontal-scrollbar-policy:always-off;
+                    content-width:Math.max(1px,self.visible-width - 12px);
+                    VerticalLayout { padding:4px; Note { text:root.picture-check-result; } }
+                }
+                HorizontalLayout {
+                    alignment:end;
+                    Button { text:"关闭"; enabled:!root.picture-checking; clicked=>{root.picture-check-result="";} }
+                }
+            }
+        }
+    }
     if !root.library-mode && root.confirmation!="": Rectangle {background:#17253d88;TouchArea {} Rectangle {width:460px;height:220px;x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;background:ActorsTheme.panel;border-radius:12px;VerticalLayout {padding:24px;spacing:18px;Caption {text:"确认操作";} Text {text:root.confirmation;wrap:word-wrap;color:ActorsTheme.text;} HorizontalLayout {Button {text:"取消";clicked=>{root.action("cancel","");}} Button {text:"确认";clicked=>{root.action("confirm","");}}}} } }
 }
 }

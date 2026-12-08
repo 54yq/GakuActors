@@ -399,7 +399,13 @@ public:
         Pin scene(*this,Call(On(go,"get_scene"),go));
         ActorScene out;out.handle=SceneOf(go);out.owner=Text(scene.Get(),"get_name");out.active=ActiveSceneName();return out;
     }
-    void SetAdmittedScene(int scene){if(scene!=admittedScene_){poseBaselines_.clear();if(modelEdit_.original&&!modelEdit_.active)DropModelEdit();}admittedScene_=scene;}
+    void SetAdmittedScene(int scene) {
+        if(scene==admittedScene_)return;
+        poseBaselines_.clear();
+        if(modelEdit_.original&&!modelEdit_.active)DropModelEdit();
+        admittedScene_=scene;
+        EnableCreation(scene!=0);
+    }
     int PerformanceScene()const{return admittedScene_;}
     void Pose(void* actor,float* position,float* rotation) {
         void* transform=Call(On(actor,"get_transform"),actor);

@@ -36,6 +36,11 @@ try {
         $isolatedTemp=Join-Path $OutputRoot 'test-temp'
         New-Item -ItemType Directory -Path $isolatedTemp -Force | Out-Null
         $env:TEMP=$isolatedTemp;$env:TMP=$isolatedTemp
+        $manifest=Get-Content -LiteralPath (Join-Path $repo 'desktop-rust/Cargo.toml') -Raw
+        if($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"'){throw 'GakuActors package version is missing.'}
+        $version=$Matches[1]
+        $versionHeader=Join-Path $OutputRoot 'obj/GakuActorsVersion.h'
+        Set-Content -LiteralPath $versionHeader -Encoding Ascii -Value '#pragma once', ('#define GAKUACTORS_VERSION "{0}"' -f $version)
         & $compiler @common (Join-Path $repo 'tests/core_tests.cpp') "/Fo$OutputRoot/obj/tests.obj" "/Fe$OutputRoot/core_tests.exe" ole32.lib windowscodecs.lib crypt32.lib
         if($LASTEXITCODE -ne 0){throw 'Core tests did not compile.'}
         & (Join-Path $OutputRoot 'core_tests.exe')
@@ -46,7 +51,7 @@ try {
         if($LASTEXITCODE -ne 0){throw 'Desktop listener test failed.'}
         $uiSources=@('vendor/imgui/imgui.cpp','vendor/imgui/imgui_draw.cpp','vendor/imgui/imgui_widgets.cpp','vendor/imgui/imgui_tables.cpp') | ForEach-Object {Join-Path $repo $_}
         New-Item -ItemType Directory -Path (Join-Path $OutputRoot 'startup-obj') -Force | Out-Null
-        & $compiler @common (Join-Path $repo 'tests/startup_policy_tests.cpp') @uiSources "/Fo$OutputRoot/startup-obj/" "/Fe$OutputRoot/startup_policy_tests.exe" user32.lib comdlg32.lib ole32.lib windowscodecs.lib crypt32.lib advapi32.lib
+        & $compiler @common "/I$OutputRoot/obj" (Join-Path $repo 'tests/startup_policy_tests.cpp') @uiSources "/Fo$OutputRoot/startup-obj/" "/Fe$OutputRoot/startup_policy_tests.exe" user32.lib comdlg32.lib ole32.lib windowscodecs.lib crypt32.lib advapi32.lib
         if($LASTEXITCODE -ne 0){throw 'Startup policy tests did not compile.'}
         & (Join-Path $OutputRoot 'startup_policy_tests.exe')
         if($LASTEXITCODE -ne 0){throw 'Startup policy tests failed.'}

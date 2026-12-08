@@ -247,18 +247,22 @@ struct NativeApiTestAccess {
         api.Call(method);check(received==nullptr);
         bool rejected=false;try{api.Call(nullptr,object);}catch(const std::exception&){rejected=true;}check(rejected);
         exception=true;rejected=false;try{api.Call(method,object);}catch(const std::exception&){rejected=true;}check(rejected);
-        // Default-off policy must hold below the UI, with a valid preset, an
-        // admitted scene and repeated commands. All game API pointers are null:
-        // reaching any native operation would fail the test immediately.
+        // Startup and explicit opt-out prevent mutations. Admitted scenes enable
+        // creation by default, but a fault survives further scene transitions.
         received=nullptr;check(!api.RemoveActor(123));check(received==nullptr);
         check(!api.StartSpawn(Preset{},123));check(received==nullptr);
         NativeApi recovery;recovery.SetAdmittedScene(7);
         Preset valid{"id","test","hume","hume-cstm-0000","costume_head_hume-cstm-0000"};
+        check(recovery.MutationsEnabled());
+        check(recovery.EnableCreation(false));
+        recovery.SetAdmittedScene(7);
         check(!recovery.MutationsEnabled());
         for(int i=0;i<128;++i)check(!recovery.StartSpawn(valid,123));
         check(recovery.notice==NativeApi::MutationBlockReason());
         check(!recovery.RemoveActor(123));
         float position[]{1,2,3};check(!recovery.MoveActor(123,position));
+        recovery.SetAdmittedScene(8);check(recovery.MutationsEnabled());
+        recovery.SetAdmittedScene(0);check(!recovery.MutationsEnabled());
         recovery.SuspendScene();check(recovery.PerformanceScene()==0);
         recovery.pending_.active=true;recovery.pending_.lease.preset="id";
         recovery.SyncPresetActorNames(valid);check(recovery.pending_.displayName=="test");
@@ -269,13 +273,15 @@ struct NativeApiTestAccess {
         check(!recovery.StartSpawn(valid,123)); // No runtime exports: cannot mutate.
         recovery.Fault("synthetic ambiguous ownership");check(!recovery.MutationsEnabled());
         check(!recovery.EnableCreation(true));
-        recovery.SuspendScene();check(!recovery.EnableCreation(true)); // scene changes do not reset a fault
+        recovery.SuspendScene();check(!recovery.EnableCreation(true));
+        recovery.SetAdmittedScene(9);check(!recovery.MutationsEnabled());
         check(!recovery.DestroyLease(ActorLease{})); // unproven lease enters no game API
         // Both apply and restore must be blocked before accessing the game
         // after the observed actor identity change.
         NativeApi model;model.SetAdmittedScene(7);model.module_=reinterpret_cast<HMODULE>(1);
         model.invoke_=Invoke;model.freeHandle_=[](void*){};model.domainGet_=[]()->void*{return nullptr;};
         model.assemblies_=[](void*,size_t* n)->const void**{*n=0;return nullptr;};
+        check(model.EnableCreation(false));
         check(!model.MutationsEnabled());
         check(!model.StartActorModel(123,7,"test",{"body","face","hair"},false));
         check(model.notice.find("暂时停用")!=std::string::npos&&!model.Busy());

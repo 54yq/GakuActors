@@ -191,7 +191,7 @@ def decode_icon(data, name):
     return result
 
 
-def read_icon(index, name, cached_only=False):
+def read_icon(index, name, cached_only=False, write_cache=True):
     record = record_for(index, name)
     result = cached_png(record)
     if result is None:
@@ -200,11 +200,12 @@ def read_icon(index, name, cached_only=False):
         result = decode_icon(bundle_bytes(record), name)
         meta = {'version': 1, 'name': name, 'source_md5': record['md5'],
                 'png_sha256': hashlib.sha256(result).hexdigest()}
-        try:
-            atomic_write(record['png'], result)
-            atomic_write(record['meta'], json.dumps(meta, ensure_ascii=False).encode('utf-8'))
-        except OSError:
-            pass
+        if write_cache:
+            try:
+                atomic_write(record['png'], result)
+                atomic_write(record['meta'], json.dumps(meta, ensure_ascii=False).encode('utf-8'))
+            except OSError:
+                pass
     return base64.b64encode(result).decode('ascii')
 
 
@@ -311,7 +312,11 @@ def prefetch(index, records, download, workers=4, manifest=None):
 
 def serve(game):
     try:
-        index, problem = fast_index(game) or icon_index(game), None
+        index = fast_index(game)
+        full_index = not index
+        if full_index:
+            index = icon_index(game)
+        problem = None
     except Exception as error:
         index, problem = {}, str(error)
     for line in sys.stdin:
@@ -321,9 +326,14 @@ def serve(game):
             request = json.loads(line)
             if problem:
                 raise ValueError(problem)
-            if request['name'] not in index:
+            if request['name'] not in index and (not full_index or not request.get('inspect', False)):
                 index = icon_index(game)
-            reply = {'data': read_icon(index, request['name'], bool(request.get('cached_only'))),
+                full_index = True
+            if request.get('inspect') and request['name'] not in index:
+                print(json.dumps({'data': '', 'state': 'missing_manifest_record'}, ensure_ascii=False), flush=True)
+                continue
+            reply = {'data': read_icon(index, request['name'], bool(request.get('cached_only')),
+                                       write_cache=not request.get('inspect', False)),
                      'status': '系统模型预览图 · 本地预缓存'}
         except Exception as error:
             reply = {'data': '', 'status': str(error)}

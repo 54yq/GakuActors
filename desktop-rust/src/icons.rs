@@ -34,9 +34,23 @@ impl Reader {
         Ok(Self{child,input,output})
     }
     pub fn read(&mut self,name:&str)->Result<super::thumbnail::Bitmap,String>{
-        let request=json!({"name":name}).to_string()+"\n";self.input.write_all(request.as_bytes()).and_then(|_|self.input.flush()).map_err(|e|e.to_string())?;
+        let reply = self.request(name, false)?;
+        Self::decode_reply(&reply)
+    }
+    // A missing manifest record is distinct from a known image that cannot be read.
+    pub fn inspect(&mut self, name: &str) -> Result<bool, String> {
+        let reply = self.request(name, true)?;
+        if reply["state"] == "missing_manifest_record" {
+            return Ok(false);
+        }
+        Self::decode_reply(&reply).map(|_| true)
+    }
+    fn request(&mut self, name: &str, inspect: bool) -> Result<Value, String> {
+        let request=json!({"name":name,"inspect":inspect}).to_string()+"\n";self.input.write_all(request.as_bytes()).and_then(|_|self.input.flush()).map_err(|e|e.to_string())?;
         let mut line=String::new();self.output.by_ref().take(750_000).read_line(&mut line).map_err(|e|e.to_string())?;
-        let reply:Value=serde_json::from_str(&line).map_err(|_|"本地图标读取器未返回有效数据")?;
+        serde_json::from_str(&line).map_err(|_| "本地图标读取器未返回有效数据".into())
+    }
+    fn decode_reply(reply: &Value) -> Result<super::thumbnail::Bitmap, String> {
         let data=reply["data"].as_str().unwrap_or("");if data.is_empty(){return Err(reply["status"].as_str().unwrap_or("官方图标不可用").into());}super::thumbnail::decode(data)
     }
 }
