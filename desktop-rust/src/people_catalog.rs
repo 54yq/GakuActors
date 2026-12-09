@@ -19,6 +19,124 @@ pub fn counts(snapshot: &Value) -> BTreeMap<String, Counts> {
     parts.into_iter().map(|(id, p)| (id,Counts{bodies:p[0].len(),heads:p[1].len(),faces:p[2].len(),hairs:p[3].len()})).collect()
 }
 
+#[derive(PartialEq, Eq)]
+pub struct RawChoice {
+    pub asset: String,
+    pub label: String,
+}
+
+#[derive(Default)]
+struct RawMetadata<'a> {
+    owners: BTreeSet<&'a str>,
+    names: BTreeSet<&'a str>,
+    visible: bool,
+}
+
+const RAW_PARTS: [&str; 3] = ["body", "face", "hair"];
+
+fn raw_stem<'a>(asset: &'a str, kind: &str) -> Option<&'a str> {
+    let (stem, suffix) = asset.strip_prefix("mdl_chr_")?.rsplit_once('_')?;
+    (suffix == kind && stem.bytes().all(|b| b.is_ascii_lowercase()
+        || b.is_ascii_digit() || b == b'_' || b == b'-')).then_some(stem)
+}
+
+pub fn raw_choices<'a>(snapshot: &'a Value, character: &str, cross: bool) -> [Vec<RawChoice>; 3] {
+    let people: BTreeMap<_, _> = list(snapshot, "characters")
+        .map(|row| (text(row, "id"), text(row, "name"))).collect();
+    let bodies: BTreeMap<_, _> = list(snapshot, "bodies")
+        .map(|row| (text(row, "id"), text(row, "name"))).collect();
+    let heads: BTreeMap<_, _> = list(snapshot, "heads")
+        .map(|row| (text(row, "id"), text(row, "name"))).collect();
+
+    std::array::from_fn(|i| {
+        let kind = RAW_PARTS[i];
+        let mut choices = BTreeMap::<&str, RawMetadata>::new();
+        let mut add = |asset: &'a str, owner: &'a str, name: &'a str, from_preset: bool| {
+            let Some(stem) = raw_stem(asset, kind) else { return; };
+            let file_owner = stem.split_once('-').map_or(stem, |(owner, _)| owner);
+            let entry = choices.entry(asset).or_default();
+            entry.visible |= cross || owner == character || (owner.is_empty() && file_owner == character);
+            if !from_preset && !owner.is_empty() { entry.owners.insert(owner); }
+            if !name.is_empty() { entry.names.insert(name); }
+        };
+        for row in list(snapshot, "resources").filter(|row| text(row, "kind") == kind) {
+            add(text(row, "resource"), text(row, "character"), "", text(row, "source") == "saved_preset");
+        }
+        if i == 0 {
+            for row in list(snapshot, "bodies") {
+                add(text(row, "resource"), text(row, "character"), display_name(row), false);
+            }
+        } else {
+            let field = if i == 1 { "face_resource" } else { "resource" };
+            for row in list(snapshot, "heads") {
+                let name = if i == 2 { display_name(row) } else { "" };
+                add(text(row, field), text(row, "character"), name, false);
+            }
+        }
+        for row in list(snapshot, "models") {
+            let name = if i == 0 {
+                bodies.get(text(row, "costume_id")).copied().unwrap_or("")
+            } else if i == 2 {
+                heads.get(text(row, "head_id")).copied().unwrap_or("")
+            } else { "" };
+            add(text(row, kind), text(row, "character"), name, false);
+        }
+
+        choices.into_iter().filter(|(_, meta)| meta.visible).map(|(asset, meta)| {
+            let stem = raw_stem(asset, kind).unwrap_or_default();
+            let (code, rest) = stem.split_once('-').unwrap_or((stem, ""));
+            let family = rest.split('-').next().unwrap_or_default();
+            let owner = if meta.owners.len() == 1 {
+                meta.owners.first().copied().unwrap_or(code)
+            } else {
+                code
+            };
+            let person = people.get(owner).copied().filter(|name| !name.is_empty())
+                .unwrap_or(if owner.is_empty() { "人物未知" } else { owner });
+            let stem_body = bodies.get(stem).copied().filter(|name| !name.is_empty() && *name != stem);
+            let stem_head_id = format!("costume_head_{stem}");
+            let stem_head = heads.get(stem_head_id.as_str()).copied()
+                .filter(|name| !name.is_empty() && *name != stem_head_id);
+            let linked = meta.names.first().copied().filter(|_| meta.names.len() == 1);
+            let name = match kind {
+                "body" => linked.or(stem_body),
+                "hair" => stem_head.or(linked).or(stem_body),
+                "face" if family == "cstm" => stem_body,
+                _ => None,
+            };
+            let category = raw_category(kind, family, name);
+            let description = match name {
+                Some(name) => format!("{category} · {name}"),
+                None if meta.names.len() > 1 => format!("{category} · 多个组合共用"),
+                None => category.to_owned(),
+            };
+            RawChoice { asset: asset.to_owned(), label: format!("{asset}（{person} · {description}）") }
+        }).collect()
+    })
+}
+
+fn display_name(row: &Value) -> &str {
+    let name = text(row, "name");
+    if name == text(row, "id") { "" } else { name }
+}
+
+fn raw_category(kind: &str, family: &str, name: Option<&str>) -> &'static str {
+    match (kind, family) {
+        ("body", "casl") => "便服",
+        ("body", "schl") => "校服",
+        ("body", "trng") => "训练服",
+        ("body", _) => "服装",
+        ("face", "base") => "基础脸部",
+        ("face", "cstm") => "服装配套脸部",
+        ("face", _) => "脸部变体",
+        ("hair", _) if name.is_some_and(|name| name.contains("眼镜")) => "眼镜款头部",
+        ("hair", _) if name.is_some_and(|name| ["耳", "发饰", "发夹", "帽", "蝴蝶结", "发箍", "头饰"].iter().any(|word| name.contains(word))) => "头饰款发型",
+        ("hair", "base") => "基础发型",
+        ("hair", "cstm") => "服装配套发型",
+        _ => "发型／头部配件",
+    }
+}
+
 // Only use direct catalog references or descriptor-to-costume links from the
 // game's resolver. Several records with different icons are ambiguous.
 pub fn raw_part(snapshot: &Value, kind: &str, body: &str, face: &str, hair: &str) -> Option<String> {

@@ -36,8 +36,8 @@ def latest_manifest(game):
     return max(manifests, key=lambda p: int(p.parent.name))
 
 
-def manifest_stamp(game):
-    path = latest_manifest(game)
+def manifest_stamp(game, path=None):
+    path = path if path is not None else latest_manifest(game)
     stat = path.stat()
     return '{}:{}:{}'.format(path.parent.name, stat.st_size, stat.st_mtime_ns)
 
@@ -55,9 +55,9 @@ def make_record(game, cache, name, rid, digest, size, object_name):
             'meta': cache / 'png' / (png_key + '.json'), 'cache': cache}
 
 
-def icon_index(game, cache=None):
+def icon_index(game, cache=None, manifest=None):
     cache = Path(cache) if cache is not None else cache_directory(game)
-    manifest = latest_manifest(game)
+    manifest = manifest if manifest is not None else latest_manifest(game)
     if manifest.stat().st_size > 64 * 1024 * 1024:
         raise ValueError('游戏资源清单过大')
     raw = manifest.read_bytes()
@@ -81,11 +81,11 @@ def icon_index(game, cache=None):
     return index
 
 
-def write_index(game, index):
+def write_index(game, index, stamp):
     records = [{key: values[0][key] for key in ('name', 'id', 'md5', 'size', 'object_name')}
                for name, values in index.items() if MODEL_ICON.fullmatch(name) and len(values) == 1]
     atomic_write(cache_directory(game) / 'index.json', json.dumps(
-        {'version': 1, 'manifest': manifest_stamp(game), 'records': records}, ensure_ascii=False).encode('utf-8'))
+        {'version': 1, 'manifest': stamp, 'records': records}, ensure_ascii=False).encode('utf-8'))
 
 
 def fast_index(game):
@@ -354,9 +354,13 @@ def main():
     if not args.inventory and not args.prefetch and not args.index_only:
         serve(args.game)
         return
-    index = icon_index(args.game)
+    manifest = latest_manifest(args.game)
+    stamp = manifest_stamp(args.game, manifest)
+    index = icon_index(args.game, manifest=manifest)
+    if manifest_stamp(args.game) != stamp:
+        raise ValueError('游戏资源清单正在变更，请更新完成后重新读取')
     if args.index_only:
-        write_index(args.game, index)
+        write_index(args.game, index, stamp)
         return
     records, report = inventory(index)
     print(json.dumps(report, ensure_ascii=False), flush=True)
@@ -365,8 +369,10 @@ def main():
             records = [r for r in records if not r['game_path'].is_file() and not r['bundle'].is_file() and cached_png(r) is None]
         if args.limit is not None:
             records = records[:max(0, args.limit)]
-        result = prefetch(index, records, args.download, args.workers, manifest_stamp(args.game))
-        write_index(args.game, index)
+        result = prefetch(index, records, args.download, args.workers, stamp)
+        if manifest_stamp(args.game) != stamp:
+            raise ValueError('游戏资源清单正在变更，请更新完成后重新读取')
+        write_index(args.game, index, stamp)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if result['failed']:
             sys.exit(2)

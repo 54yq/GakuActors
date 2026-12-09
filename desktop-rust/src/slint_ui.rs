@@ -278,6 +278,9 @@ export component Manager inherits Window {
     in property <brush> color-preview: #00ff00; in-out property <string> resource-note; in property <bool> note-writable;
     in-out property <string> x-value; in-out property <string> y-value; in-out property <string> z-value; in-out property <string> yaw-value: "0";
     in-out property <bool> cross; in-out property <bool> raw-mode;
+    in property <[string]> part-people;
+    in-out property <int> body-person-index: 0;
+    in-out property <int> head-person-index: 0;
     in property <[Entry]> characters; in property <[Entry]> presets; in property <[Entry]> bodies; in property <[Entry]> heads; in property <[Entry]> actors; in property <[StageMarker]> stage-markers; in property <[SceneAsset]> fixed-assets; in property <[SceneAsset]> moving-assets;
     in property <[string]> references; in property <[string]> raw-bodies; in property <[string]> raw-faces; in property <[string]> raw-hairs;
     in-out property <int> reference-index: -1; in-out property <int> body-index: -1; in-out property <int> face-index: -1; in-out property <int> hair-index: -1;
@@ -372,6 +375,7 @@ export component Manager inherits Window {
                         if root.version-status!="": Text { text:root.version-status; color:root.version-has-update ? ActorsTheme.warning : ActorsTheme.muted; font-size:11px; wrap:word-wrap; min-width:0px; }
                         if root.version-has-update: Button { text:"前往下载 " + root.version-latest-tag; primary:true; height:30px; clicked=>{root.action("open-release","");} }
                         Button { text:root.version-checking ? "检查中…" : "检查更新"; enabled:!root.version-checking; height:30px; clicked=>{root.action("check-update","");} }
+                        Button { text:"前往仓库"; height:30px; clicked=>{root.action("open-repository","");} }
                     }
                     Rectangle { vertical-stretch:1; }
                     if root.libraries-unlocked: NavButton { text:root.compact ? "资源库" : "资源库与导出"; icon:"library"; clicked=>{root.library-mode=true; root.library-action("refresh","");} }
@@ -487,13 +491,31 @@ export component Manager inherits Window {
                 Panel { background:ActorsTheme.inset; height:44px; HorizontalLayout { padding-left:12px; padding-right:12px; spacing:18px; NightCheck {cross-axis-self-alignment:center;text:"跨人物部件";checked <=> root.cross;toggled=>{root.changed("cross");}} NightCheck {cross-axis-self-alignment:center;text:"原始身体 / 脸 / 头发";checked <=> root.raw-mode;toggled=>{root.changed("raw");}} Rectangle {horizontal-stretch:1;} } }
                 HorizontalLayout { spacing: 14px;
                     if !root.raw-mode: Panel { min-width:0px; horizontal-stretch:1; VerticalLayout {padding:12px;spacing:10px;
-                        Caption {text:"身体服装";}
+                        HorizontalLayout { spacing:8px;
+                            Caption { text:"身体服装"; cross-axis-self-alignment:center; }
+                            Rectangle { horizontal-stretch:1; }
+                            if root.cross: ThemeComboBox {
+                                width:root.width < 1100px ? 104px : 128px;
+                                model:root.part-people;
+                                current-index <=> root.body-person-index;
+                                selected => { root.action("body-person",""); }
+                            }
+                        }
                         if root.bodies.length==0: Note {text:"没有可用记录，可开启跨人物部件或切换原始部件组合。";}
                         Gallery {entries:root.bodies;picked(key)=>{root.action("body",key);}}
                         HorizontalLayout {Button {text:"上一页";clicked=>{root.action("body-page","-1");}} Text {text:root.body-pager;vertical-alignment:center;horizontal-alignment:center;} Button {text:"下一页";clicked=>{root.action("body-page","1");}}}
                     } }
                     if !root.raw-mode: Panel { min-width:0px; horizontal-stretch:1; VerticalLayout {padding:12px;spacing:10px;
-                        Caption {text:"头部组合";}
+                        HorizontalLayout { spacing:8px;
+                            Caption { text:"头部组合"; cross-axis-self-alignment:center; }
+                            Rectangle { horizontal-stretch:1; }
+                            if root.cross: ThemeComboBox {
+                                width:root.width < 1100px ? 104px : 128px;
+                                model:root.part-people;
+                                current-index <=> root.head-person-index;
+                                selected => { root.action("head-person",""); }
+                            }
+                        }
                         if root.heads.length==0: Note {text:"没有可用记录，可开启跨人物部件或切换原始部件组合。";}
                         Gallery {entries:root.heads;picked(key)=>{root.action("head",key);}}
                         HorizontalLayout {Button {text:"上一页";clicked=>{root.action("head-page","-1");}} Text {text:root.head-pager;vertical-alignment:center;horizontal-alignment:center;} Button {text:"下一页";clicked=>{root.action("head-page","1");}}}

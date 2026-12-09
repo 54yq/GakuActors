@@ -37,8 +37,12 @@ impl RepoConfig {
         format!("/repos/{}/{}/releases?per_page=1", self.owner, self.repo)
     }
 
+    pub fn repository_url(&self) -> String {
+        format!("https://github.com/{}/{}", self.owner, self.repo)
+    }
+
     pub fn releases_page_url(&self) -> String {
-        format!("https://github.com/{}/{}/releases", self.owner, self.repo)
+        format!("{}/releases", self.repository_url())
     }
 }
 
@@ -353,7 +357,7 @@ pub fn check_github_release(config: &RepoConfig, force_refresh: bool) -> Version
     compare_release(&config.current_version, &release, false)
 }
 
-pub fn open_release_url(url: &str) -> Result<(), String> {
+pub fn open_github_url(url: &str) -> Result<(), String> {
     if !is_safe_github_url(url) {
         return Err("无效的 GitHub 链接。".into());
     }

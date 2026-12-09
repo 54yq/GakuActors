@@ -18,10 +18,12 @@ mod version_check;
 use slint_ui::*;
 use slint::{ComponentHandle,ModelRc,VecModel,SharedString,Image,SharedPixelBuffer,Rgba8Pixel};
 use serde_json::{json,Value};
-use std::{rc::Rc,cell::RefCell,collections::{BTreeMap,HashMap,HashSet,VecDeque},sync::mpsc,time::{Duration,Instant}};
+use std::{rc::Rc,cell::RefCell,collections::{BTreeMap,HashMap,HashSet,VecDeque},sync::{mpsc,Arc,Mutex},time::{Duration,Instant}};
 
 const PAGE:usize=24;
 const CACHE:usize=128;
+const PICTURE_RETRY:Duration=Duration::from_secs(5);
+type PictureQueue = Arc<Mutex<VecDeque<(String, Value)>>>;
 fn s<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or("")}
 fn rows(v:&Value,k:&str)->Vec<Value>{v[k].as_array().cloned().unwrap_or_default()}
 fn flag(v:&Value,k:&str)->bool{v[k].as_bool().unwrap_or(false)}
@@ -104,13 +106,13 @@ fn apply_initial_window_size(window:&slint::Window)->bool {
     #[test] fn high_dpi_startup_preserves_logical_size_when_space_allows(){assert_eq!(super::initial_window_size(2560,1600,1.5),(1980,1440));assert_eq!(super::initial_window_size(3840,2160,2.0),(2640,1920));}
 }
 fn image(b:Option<legacy::thumbnail::Bitmap>)->Image {
-    let Some(b)=b else{return Image::default()};let b=b.fit(192,192);let mut rgba=b.bgra;
+    let Some(b)=b else{return Image::default()};let mut rgba=b.bgra;
     for p in rgba.chunks_exact_mut(4){p.swap(0,2);}
     Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba,b.width,b.height))
 }
 #[derive(Clone,Default)] struct Pictures{body:Image,head:Image}
-enum Work {Reconnect,ReadCatalog,Command(Value),Picture(String,Value),SaveNotes(std::path::PathBuf,BTreeMap<String,String>)}
-enum Event {IconsUpdated,Snapshot(Value),Picture(String,Option<legacy::thumbnail::Bitmap>,Option<legacy::thumbnail::Bitmap>),CatalogRead(Result<String,String>),PresetWriteFailed(String),NotesSaved(Result<(),String>),Probe(String),RetryFailed(String),Connected,Disconnected}
+enum Work {Reconnect,ReadCatalog,Command(Value),SaveNotes(std::path::PathBuf,BTreeMap<String,String>)}
+enum Event {IconsUpdated(legacy::icons::Cache),Snapshot(Value),Picture(String,Option<legacy::thumbnail::Bitmap>,Option<legacy::thumbnail::Bitmap>),CatalogRead(Result<String,String>),PresetWriteFailed(String),NotesSaved(Result<(),String>),Probe(String),RetryFailed(String),Connected,Disconnected}
 
 fn offline_snapshot(game: Option<&std::path::Path>) -> Value {
     let mut snapshot = json!({"status":"等待游戏和 GakuActors 插件","runtime":false});
@@ -128,14 +130,23 @@ fn offline_snapshot(game: Option<&std::path::Path>) -> Value {
 
 // One pipe owner. Commands are drained before thumbnail work; memory and queues
 // are bounded. No UI callback performs I/O or decodes images.
-fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mpsc::SyncSender<Event>){
-    let mut commands=VecDeque::new();let mut pictures=VecDeque::new();let mut pending:Option<(String,String,Instant,(String,String))>=None;
+fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mpsc::SyncSender<Event>,pictures:PictureQueue){
+    let mut commands=VecDeque::new();let mut pending:Option<(String,String,Instant,(String,String))>=None;
     let mut previous=Value::Null;let mut reconnect_requested=false;let mut manual_retry=false;let mut retry_at=Instant::now();let mut probe_notice=String::new();let mut reader=None;let mut reader_failed=false;
     let game=legacy::music::game_root().ok();
     let mut icon_cache = game.as_deref().map(legacy::icons::Cache::load).unwrap_or_default();
     let mut snapshot=offline_snapshot(game.as_deref());let mut catalog=game.as_deref().map(offline_catalog::load).unwrap_or(Value::Null);let mut saved_revision=0;let mut saved_shape=(0usize,0usize);let mut saved_at=Instant::now()-Duration::from_secs(3);
     if client.is_some(){let _=tx.send(Event::Connected);}
-    let (index_tx,index_rx)=mpsc::channel();if let Some(game)=game.clone(){let missing=catalog.is_null();if missing || offline_catalog::needs_prefetch(&game){std::thread::spawn(move||{if missing{let _=legacy::icons::build_index(&game);let _=index_tx.send(());}let _=legacy::icons::background_prefetch(&game);let _=index_tx.send(());});}}
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    let (catalog_tx, catalog_rx) = mpsc::channel();
+    if let Some(game) = game.clone() {
+        std::thread::spawn(move || {
+            for manual in std::iter::once(false).chain(refresh_rx) {
+                let result = offline_catalog::refresh(&game);
+                if catalog_tx.send((manual, result)).is_err() { break; }
+            }
+        });
+    }
     loop {
         if client.is_none()&&Instant::now()>=retry_at {
             let result=game.as_deref().ok_or_else(||std::io::Error::new(std::io::ErrorKind::NotFound,"未配置游戏目录；资源库与导出仍可使用")).and_then(legacy::pipe::Client::connect_game);
@@ -144,38 +155,44 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
                 Err(error)=>{let notice=error.to_string();if notice!=probe_notice&&tx.try_send(Event::Probe(notice.clone())).is_ok(){probe_notice=notice.clone();}if manual_retry{manual_retry=false;let _=tx.send(Event::RetryFailed(notice));}}
             }
         }
-        if index_rx.try_recv().is_ok(){if let Some(game)=game.as_deref(){catalog=offline_catalog::load(game);icon_cache=legacy::icons::Cache::load(game);saved_revision=0;let _=tx.send(Event::IconsUpdated);}}
-        let first=if commands.len()>16 {Err(mpsc::RecvTimeoutError::Timeout)}else{rx.recv_timeout(if pending.is_some(){Duration::from_millis(80)}else if !commands.is_empty()||!pictures.is_empty(){Duration::from_millis(5)}else{Duration::from_millis(50)})};
+        for (manual, result) in catalog_rx.try_iter() {
+            match result {
+                Ok((updated, cache, status)) => {
+                    catalog = updated;
+                    icon_cache = cache;
+                    reader = None;
+                    reader_failed = false;
+                    let visible = offline_catalog::merge(&snapshot, &catalog);
+                    let _ = tx.send(Event::IconsUpdated(icon_cache.clone()));
+                    let _ = tx.send(Event::Snapshot(visible.clone()));
+                    previous = visible;
+                    if manual { let _ = tx.send(Event::CatalogRead(Ok(status))); }
+                }
+                Err(error) => {
+                    if manual { let _ = tx.send(Event::CatalogRead(Err(error))); }
+                }
+            }
+        }
+        let first=if commands.len()>16 {Err(mpsc::RecvTimeoutError::Timeout)}else{rx.recv_timeout(if pending.is_some(){Duration::from_millis(80)}else if !commands.is_empty()||!pictures.lock().unwrap().is_empty(){Duration::from_millis(5)}else{Duration::from_millis(50)})};
         let mut incoming=Vec::new();match first {Ok(w)=>incoming.push(w),Err(mpsc::RecvTimeoutError::Disconnected)=>break,Err(_)=>{}}
         if commands.len()<=16 {incoming.extend(rx.try_iter().take(64));}
         for w in incoming {match w {
             Work::Reconnect=>{reconnect_requested=true;},
             Work::ReadCatalog=>{
-                let result = game.as_deref().ok_or_else(|| "未配置游戏安装目录。".to_owned()).and_then(|game| {
-                    catalog = offline_catalog::load(game);
-                    if catalog.is_null() {
-                        legacy::icons::build_index(game)?;
-                        catalog = offline_catalog::load(game);
-                    }
-                    let count = |key| catalog[key].as_array().map_or(0, Vec::len);
-                    if count("bodies") == 0 || count("heads") == 0 {
-                        return Err("游戏安装目录中没有可用的身体和头部目录。".into());
-                    }
-                    icon_cache = legacy::icons::Cache::load(game);
-                    reader = None;
-                    reader_failed = false;
-                    Ok(format!("已读取本地目录 · 身体 {} · 头部 {}", count("bodies"), count("heads")))
-                });
-                let _=tx.send(Event::IconsUpdated);
-                let _=tx.send(Event::CatalogRead(result));
+                if refresh_tx.send(true).is_err() {
+                    let _ = tx.send(Event::CatalogRead(Err("未配置游戏安装目录。".into())));
+                }
             },
             Work::SaveNotes(path,notes)=>{let result=scene_tree::save_notes(&path,&notes).map_err(|e|e.to_string());let _=tx.send(Event::NotesSaved(result));},
             Work::Command(v)=>{if (v["action"]=="move"||v["action"]=="set_yaw")&&commands.back().is_some_and(|p:&Value|p["action"]==v["action"]&&p["instance"]==v["instance"]){commands.pop_back();}commands.push_back(v);},
-            Work::Picture(k,v)=>{if pictures.len()<64{pictures.push_back((k,v));}else{let _=tx.send(Event::Picture(k,None,None));}}
         }}
         if reconnect_requested&&commands.is_empty()&&pending.is_none(){reconnect_requested=false;manual_retry=true;client=None;probe_notice.clear();retry_at=Instant::now();snapshot=offline_snapshot(game.as_deref());previous=Value::Null;let _=tx.send(Event::Disconnected);continue;}
         if pending.as_ref().is_some_and(|p|p.2.elapsed()>Duration::from_secs(5)){if let Some(p)=pending.take(){let _=tx.send(Event::Picture(p.0,None,None));}}
-        let request=if let Some(v)=commands.pop_front(){v}else if pending.is_some(){json!({"version":1,"action":"thumbnail_status"})}else if let Some((k,v))=pictures.pop_front(){
+        // Copy one job while holding the lock. File and pipe I/O happen after releasing it.
+        let next_picture=if commands.is_empty() && pending.is_none(){
+            pictures.lock().unwrap().pop_front()
+        }else{None};
+        let request=if let Some(v)=commands.pop_front(){v}else if pending.is_some(){json!({"version":1,"action":"thumbnail_status"})}else if let Some((k,v))=next_picture{
             let visible=offline_catalog::merge(&snapshot,&catalog);let names=legacy::icons::names(&visible,&v);
             let mut body=icon_cache.read(&names.0).ok();
             let mut head=icon_cache.read(&names.1).ok();
@@ -199,14 +216,14 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
                     Ok(presets) => {
                         snapshot["presets"] = presets.into();
                         snapshot["writable"] = true.into();
-                        snapshot["store_notice"] = if request["action"] == "delete_preset" {"预设已删除。"} else {"预设已保存。"}.into();
+                        snapshot["store_notice"] = if request["action"] == "delete_preset" {"预设已删除。"} else {"预设已保存"}.into();
                     }
                     Err(error) => { let _ = tx.send(Event::PresetWriteFailed(error)); }
                 }
             }
             let visible=offline_catalog::merge(&snapshot,&catalog);if visible!=previous&&tx.try_send(Event::Snapshot(visible.clone())).is_ok(){previous=visible;}continue;
         };
-        let mut reply=match pipe.request(&request){Ok(v)=>v,Err(_)=>{client=None;pending=None;commands.clear();pictures.clear();snapshot=offline_snapshot(game.as_deref());previous=Value::Null;let _=tx.send(Event::Disconnected);continue;}};
+        let mut reply=match pipe.request(&request){Ok(v)=>v,Err(_)=>{client=None;pending=None;commands.clear();snapshot=offline_snapshot(game.as_deref());previous=Value::Null;let _=tx.send(Event::Disconnected);continue;}};
         if let Some(v)=reply.get("snapshot"){snapshot=v.clone();let rev=snapshot["catalog_revision"].as_u64().unwrap_or(0);let shape=(snapshot["resources"].as_array().map_or(0,|v|v.len()),snapshot["models"].as_array().map_or(0,|v|v.len()));if rev>0&&(rev!=saved_revision||(shape!=saved_shape&&saved_at.elapsed()>=Duration::from_secs(3))){if let Some(game)=game.as_deref(){offline_catalog::save(game,&snapshot);catalog=offline_catalog::load(game);}saved_revision=rev;saved_shape=shape;saved_at=Instant::now();}}
         if matches!(request["action"].as_str(),Some("load_thumbnail"|"load_part_thumbnail"))&&reply["accepted"]!=true {
             if let Some(p)=pending.take(){let _=tx.send(Event::Picture(p.0,None,None));}
@@ -246,29 +263,139 @@ fn visibility_request(r:&Value,hidden:bool)->Option<Value>{
 #[derive(Default)]
 struct State {
     snapshot:Value,tx:Option<mpsc::SyncSender<Work>>,connected:bool,connection_detail:String,character:String,preset:String,actor:String,resource:String,
-    body:String,head:String,edit_id:String,raw:[Vec<String>;3],cache:HashMap<String,Pictures>,lru:VecDeque<String>,requested:HashSet<String>,
+    body:String,head:String,edit_id:String,raw:[Vec<people_catalog::RawChoice>;3],cache:HashMap<String,Pictures>,lru:VecDeque<String>,requested:HashSet<String>,
+    list_icons:legacy::icons::Cache,picture_queue:PictureQueue,
+    visible_pictures:VecDeque<(String,Value)>,picture_retry:HashMap<String,Instant>,
     tree_rows:Vec<scene_tree::TreeRow>,collapsed:HashSet<String>,notes:BTreeMap<String,String>,notes_path:Option<std::path::PathBuf>,notes_error:bool,yaw_dirty:bool,
+    part_people:Vec<(String,String)>,part_filter:[String;2],
     pages:[usize;3],catalog_scan:bool,game_configured:bool,reference:i64,confirm:Option<Value>,undo:Option<Value>,save:Option<(Value,Instant)>,message:String,pose_dirty:bool,reset:Option<(i64,u64)>,reset_yaw:Option<(i64,u64)>,
     version_tx:Option<mpsc::Sender<(bool,version_check::VersionOutcome)>>,version_checking:bool,release_url:String,
 }
 impl State {
     fn send(&mut self,mut v:Value){if !self.connected&&!matches!(v["action"].as_str(),Some("save_preset"|"delete_preset")){return;}v["version"]=1.into();if let Some(tx)=&self.tx {if tx.try_send(Work::Command(v)).is_err(){self.message="操作队列忙，请稍后重试。".into();}}else{self.message="游戏插件未连接。".into();}}
-    fn request(&mut self,k:String,v:Value){if self.cache.contains_key(&k){self.lru.retain(|x|x!=&k);self.lru.push_back(k);return;}if self.requested.contains(&k){return;}if let Some(tx)=&self.tx{if tx.try_send(Work::Picture(k.clone(),v)).is_ok(){self.requested.insert(k);}}}
-    fn picture(&mut self,k:String,a:Option<legacy::thumbnail::Bitmap>,b:Option<legacy::thumbnail::Bitmap>){
-        self.requested.remove(&k);if !self.cache.contains_key(&k)&&self.cache.len()>=CACHE {if let Some(old)=self.lru.pop_front(){self.cache.remove(&old);}}
-        self.lru.retain(|x|x!=&k);self.lru.push_back(k.clone());self.cache.insert(k,Pictures{body:image(a),head:image(b)});
+    fn image_key(&self, base: &str, request: &Value) -> String {
+        let names = legacy::icons::names(&self.snapshot, request);
+        format!("{}|{}|{}", image_key(&self.snapshot, base, request),
+            self.list_icons.source_digest(&names.0), self.list_icons.source_digest(&names.1))
+    }
+
+    fn request(&mut self, key:String, request:Value) {
+        if self.cache.contains_key(&key) {
+            self.lru.retain(|item| item != &key);
+            self.lru.push_back(key);
+            return;
+        }
+        let (body, head) = legacy::icons::names(&self.snapshot, &request);
+        if body.is_empty() && head.is_empty() && !flag(&self.snapshot, "admitted") { return; }
+        let load = |name: &str| self.list_icons.list_pixels(name).map(|(width, height, rgba)| {
+            Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, width, height))
+        });
+        let (body_image, head_image) = (load(&body), load(&head));
+        let complete = (body.is_empty() || body_image.is_some())
+            && (head.is_empty() || head_image.is_some());
+        if complete && (body_image.is_some() || head_image.is_some()) {
+            self.store_picture(key, Pictures {
+                body: body_image.unwrap_or_default(),
+                head: head_image.unwrap_or_default(),
+            });
+        } else if !self.picture_retry.contains_key(&key) && self.requested.insert(key.clone()) {
+            self.visible_pictures.push_back((key, request));
+        }
+    }
+
+    fn store_picture(&mut self, key: String, picture: Pictures) {
+        if !self.cache.contains_key(&key) && self.cache.len() >= CACHE {
+            if let Some(old) = self.lru.pop_front() {
+                self.cache.remove(&old);
+            }
+        }
+        self.lru.retain(|item| item != &key);
+        self.lru.push_back(key.clone());
+        self.cache.insert(key, picture);
+    }
+
+    fn picture(&mut self, key:String, body:Option<legacy::thumbnail::Bitmap>, head:Option<legacy::thumbnail::Bitmap>){
+        if body.is_none() && head.is_none() {
+            self.picture_retry.insert(key, Instant::now() + PICTURE_RETRY);
+        } else {
+            self.store_picture(key, Pictures { body: image(body), head: image(head) });
+        }
     }
     fn entry(&mut self,v:&Value,kind:&str,selected:&str)->Entry{
         let id=s(v,"id");let k=if kind=="preset"{format!("preset:{id}")}else{format!("part:{kind}:{id}")};
-        let request=if kind=="preset"{json!({"version":1,"action":"load_thumbnail","preset_id":id})}else{json!({"version":1,"action":"load_part_thumbnail","kind":kind,"part_id":id})};let k=image_key(&self.snapshot,&k,&request);self.request(k.clone(),request);
+        let request=if kind=="preset"{json!({"version":1,"action":"load_thumbnail","preset_id":id})}else{json!({"version":1,"action":"load_part_thumbnail","kind":kind,"part_id":id})};let k=self.image_key(&k,&request);self.request(k.clone(),request);
         let p=self.cache.get(&k).cloned().unwrap_or_default();let body=if kind=="head"{p.head.clone()}else{p.body.clone()};
         Entry{key:id.into(),label:s(v,"name").into(),detail:if kind=="preset"{if flag(v,"builtin"){"系统预设".into()}else{"自定义预设".into()}}else{s(v,"id").into()},selected:id==selected,body_ready:body.size().width>0,head_ready:p.head.size().width>0,body,head:p.head,..Default::default()}
     }
     fn part_rows(&self,ui:&Manager,kind:&str)->Vec<Value>{rows(&self.snapshot,kind).into_iter().filter(|v|ui.get_cross()||s(v,"character")==self.character).collect()}
+    fn update_part_people(&mut self, ui: &Manager, characters: &[Value]) {
+        let mut people = vec![(String::new(), "全部人物".to_owned())];
+        people.extend(characters.iter().filter_map(|row| {
+            let id = s(row, "id");
+            if id.is_empty() { return None; }
+            let name = s(row, "name");
+            Some((id.to_owned(), if name.is_empty() { id } else { name }.to_owned()))
+        }));
+        if people != self.part_people {
+            ui.set_part_people(strings(people.iter().map(|(_, name)| name.clone()).collect()));
+            self.part_people = people;
+        }
+        let mut indices = [0; 2];
+        for (index, filter) in indices.iter_mut().zip(&mut self.part_filter) {
+            if let Some(position) = self.part_people.iter().position(|(id, _)| id == filter) {
+                *index = position as i32;
+            } else {
+                filter.clear();
+            }
+        }
+        ui.set_body_person_index(indices[0]);
+        ui.set_head_person_index(indices[1]);
+    }
+
+    fn render_part_galleries(&mut self, ui: &Manager, bodies: &[Value], heads: &[Value]) {
+        for (index, kind, rows) in [(0, "body", bodies), (1, "head", heads)] {
+            let rows: Vec<_> = rows.iter().filter(|row| {
+                !ui.get_cross() || self.part_filter[index].is_empty()
+                    || s(row, "character") == self.part_filter[index]
+            }).cloned().collect();
+            let page = index + 1;
+            let visible = self.paged(&rows, page);
+            let selected = if index == 0 { self.body.clone() } else { self.head.clone() };
+            let entries = model(visible.iter().map(|row| self.entry(row, kind, &selected)).collect());
+            let pager = self.pager(rows.len(), page).into();
+            if index == 0 {
+                ui.set_bodies(entries);
+                ui.set_body_pager(pager);
+            } else {
+                ui.set_heads(entries);
+                ui.set_head_pager(pager);
+            }
+        }
+    }
     fn actor_value(&self)->Option<Value>{rows(&self.snapshot,"actors").into_iter().find(|v|key(v)==self.actor)}
     fn resource_value(&self)->Option<Value>{scene_tree::separated_resources(&rows(&self.snapshot,"scene_resources")).into_iter().find(|v|key(v)==self.resource)}
     fn position(&self,ui:&Manager,a:&Value){let p=&a["position"];let x=p[0].as_f64().unwrap_or(0.0);let y=p[1].as_f64().unwrap_or(0.0);let z=p[2].as_f64().unwrap_or(0.0);ui.set_x_value(format!("{x:.2}").into());ui.set_y_value(format!("{y:.2}").into());ui.set_z_value(format!("{z:.2}").into());ui.set_x_pos(x as f32);ui.set_y_pos(y as f32);ui.set_z_pos(z as f32);}
+    fn resolve_preset_save(&mut self, ui: &Manager) {
+        let Some((wanted, since)) = &self.save else { return; };
+        let saved = self.snapshot["presets"].as_array().into_iter().flatten().any(|row| {
+            ["id", "name", "character", "body", "head", "bodyAsset", "faceAsset", "hairAsset", "factory"]
+                .iter().all(|key| s(row, key) == s(wanted, key))
+        });
+        if saved {
+            self.preset = s(wanted, "id").to_owned();
+            ui.set_page(0);
+            self.save = None;
+            self.message = "预设已保存".into();
+        } else if since.elapsed() > Duration::from_secs(8) {
+            self.save = None;
+            self.message = "未确认保存成功，请检查存储状态后重试。".into();
+        }
+    }
+
     fn render(&mut self,ui:&Manager){
+        self.resolve_preset_save(ui);
+        self.requested.clear();
+        self.visible_pictures.clear();
         let admitted=self.connected&&flag(&self.snapshot,"admitted");let ready=admitted&&!flag(&self.snapshot,"busy")&&!flag(&self.snapshot,"playing")&&!flag(&self.snapshot,"faulted");
         ui.set_live_pause_available(flag(&self.snapshot,"live_pause_available"));ui.set_live_paused(flag(&self.snapshot,"live_paused"));ui.set_live_pause_owned(flag(&self.snapshot,"live_pause_owned"));ui.set_in_live(flag(&self.snapshot,"in_live"));ui.set_live_pause_status(s(&self.snapshot,"live_pause_status").into());
         ui.set_admitted(admitted);ui.set_ready(ready);ui.set_writable(flag(&self.snapshot,"writable"));ui.set_creation(self.connected&&flag(&self.snapshot,"creation_enabled"));ui.set_resource_enabled(flag(&self.snapshot,"resource_enabled"));ui.set_motion_present(flag(&self.snapshot,"motion_conflict")||flag(&self.snapshot,"motion_handoff_available")||flag(&self.snapshot,"motion_handoff_requested"));ui.set_resource_pending(flag(&self.snapshot,"resource_enable_pending"));ui.set_camera_active(flag(&self.snapshot,"free_camera_active"));
@@ -277,11 +404,10 @@ impl State {
         let catalog_failed=s(&self.snapshot,"prelive_catalog_status").contains("失败");ui.set_catalog_failed(self.connected&&catalog_failed);
         ui.set_connection_label(if !self.connected{self.connection_detail.clone().into()}else if catalog_failed{"已连接 · 目录异常".into()}else if issue{"已连接 · 等待就绪".into()}else{"游戏已连接".into()});
         let can_read_game=self.connected&&flag(&self.snapshot,"runtime")&&!flag(&self.snapshot,"busy");
-        ui.set_can_scan_catalog(if self.connected {can_read_game} else {self.tx.is_some()&&self.game_configured&&!self.catalog_scan});
+        ui.set_can_scan_catalog(!self.catalog_scan && if self.connected {can_read_game} else {self.tx.is_some()&&self.game_configured});
         ui.set_can_scan_resources(can_read_game);
         ui.set_scene_scan_status(s(&self.snapshot,"resource_status").into());
         ui.set_status(if !self.connected{self.connection_detail.clone().into()}else if flag(&self.snapshot,"offline_catalog"){if flag(&self.snapshot,"offline_provisional"){"正在浏览游戏安装目录中的人物图标".into()}else{"正在浏览本地人物目录；场景操作需进入拍摄或 Live".into()}}else{s(&self.snapshot,"status").into()});ui.set_notice(if self.message.is_empty(){["prelive_catalog_status","resource_catalog_notice","notice","resource_status","store_notice"].iter().map(|k|if *k=="prelive_catalog_status"{catalog_notice(s(&self.snapshot,k))}else{s(&self.snapshot,k).to_owned()}).filter(|x|!x.is_empty()).collect::<Vec<_>>().join(" · ").into()}else{self.message.clone().into()});
-        if let Some((wanted,since))=&self.save {if rows(&self.snapshot,"presets").iter().any(|v|["id","name","character","body","head","bodyAsset","faceAsset","hairAsset"].iter().all(|k|s(v,k)==s(wanted,k))){self.preset=s(wanted,"id").into();ui.set_page(0);self.message="预设已保存。".into();self.save=None;}else if since.elapsed()>Duration::from_secs(8){self.save=None;self.message="未确认保存成功，请检查存储状态后重试。".into();}}
         let chars=rows(&self.snapshot,"characters");if !chars.iter().any(|v|s(v,"id")==self.character){self.character=chars.first().map(|v|s(v,"id").to_owned()).unwrap_or_default();}
         ui.set_character_count(chars.len().min(i32::MAX as usize) as i32);
         ui.set_character_name(chars.iter().find(|v| s(v,"id")==self.character).map(|v| s(v,"name")).unwrap_or_default().into());
@@ -295,26 +421,37 @@ impl State {
         if page==0 {
             let xs=self.paged(&presets,0);let selected=self.preset.clone();ui.set_presets(model(xs.iter().map(|v|self.entry(v,"preset",&selected)).collect()));
             ui.set_preset_pager(self.pager(presets.len(),0).into());
-            if let Some(p)=current {let req=json!({"version":1,"action":"load_thumbnail","preset_id":self.preset});let k=image_key(&self.snapshot,&format!("preset:{}",self.preset),&req);self.request(k.clone(),req);pictures=self.cache.get(&k).cloned().unwrap_or_default();ui.set_selection(s(&p,"name").into());let detail=if !s(&p,"bodyAsset").is_empty(){format!("身体：{}\n脸部：{}\n头发：{}",s(&p,"bodyAsset"),s(&p,"faceAsset"),s(&p,"hairAsset"))}else if !s(&p,"factory").is_empty(){format!("人物模型：{}",s(&p,"name"))}else{format!("身体：{}\n头部：{}",s(&p,"body"),s(&p,"head"))};ui.set_detail(detail.into());ui.set_can_delete(!flag(&p,"builtin")&&flag(&self.snapshot,"writable"));}
+            if let Some(p)=current {let req=json!({"version":1,"action":"load_thumbnail","preset_id":self.preset});let k=self.image_key(&format!("preset:{}",self.preset),&req);self.request(k.clone(),req);pictures=self.cache.get(&k).cloned().unwrap_or_default();ui.set_selection(s(&p,"name").into());let detail=if !s(&p,"bodyAsset").is_empty(){format!("身体：{}\n脸部：{}\n头发：{}",s(&p,"bodyAsset"),s(&p,"faceAsset"),s(&p,"hairAsset"))}else if !s(&p,"factory").is_empty(){format!("人物模型：{}",s(&p,"name"))}else{format!("身体：{}\n头部：{}",s(&p,"body"),s(&p,"head"))};ui.set_detail(detail.into());ui.set_can_delete(!flag(&p,"builtin")&&flag(&self.snapshot,"writable"));}
         }
         let actors=rows(&self.snapshot,"actors");ui.set_references(strings(actors.iter().map(|v|format!("与 {} 同位置",s(v,"name"))).collect()));let ri=actors.iter().position(|a|a["instance"].as_i64()==Some(self.reference)).or(if actors.is_empty(){None}else{Some(0)});self.reference=ri.and_then(|i|actors[i]["instance"].as_i64()).unwrap_or(0);ui.set_reference_index(ri.map(|i|i as i32).unwrap_or(-1));ui.set_stage_available(self.connected&&flag(&self.snapshot,"stage_available"));ui.set_stage_index(self.snapshot["stage_choice"].as_i64().unwrap_or(0) as i32);ui.set_stage_status(s(&self.snapshot,"stage_status").into());
         if page==4 {
             if ui.get_raw_mode(){self.raw_choices(ui);}
             let bodies=self.part_rows(ui,"bodies");let heads=self.part_rows(ui,"heads");
-            if !ui.get_raw_mode(){let bs=self.paged(&bodies,1);let hs=self.paged(&heads,2);let b=self.body.clone();let h=self.head.clone();ui.set_bodies(model(bs.iter().map(|v|self.entry(v,"body",&b)).collect()));ui.set_heads(model(hs.iter().map(|v|self.entry(v,"head",&h)).collect()));}
-            ui.set_body_pager(self.pager(bodies.len(),1).into());ui.set_head_pager(self.pager(heads.len(),2).into());
-            let valid=if ui.get_raw_mode(){let indices=[ui.get_body_index(),ui.get_face_index(),ui.get_hair_index()];let mut values=Vec::new();for i in 0..3 {values.push(usize::try_from(indices[i]).ok().and_then(|x|self.raw[i].get(x)).cloned().unwrap_or_default());}ui.set_detail(format!("身体：{}\n\n脸部：{}\n\n头发：{}",values[0],values[1],values[2]).into());
+            if !ui.get_raw_mode() {
+                if ui.get_cross() {
+                    self.update_part_people(ui, &chars);
+                }
+                self.render_part_galleries(ui, &bodies, &heads);
+            }
+            let valid=if ui.get_raw_mode(){
+                let indices=[ui.get_body_index(),ui.get_face_index(),ui.get_hair_index()];
+                let selected = std::array::from_fn::<_, 3, _>(|i| {
+                    usize::try_from(indices[i]).ok().and_then(|index| self.raw[i].get(index))
+                });
+                let labels = selected.map(|choice| choice.map_or("尚未选择", |choice| choice.label.as_str()));
+                let values = selected.map(|choice| choice.map_or_else(String::new, |choice| choice.asset.clone()));
+                ui.set_detail(format!("身体 {}\n\n脸部 {}\n\n头发 {}",labels[0],labels[1],labels[2]).into());
                 for kind in ["body","head"] {
                     let id=people_catalog::raw_part(&self.snapshot,kind,&values[0],&values[1],&values[2]);
                     let placeholder=if (kind=="body"&&values[0].is_empty())||(kind=="head"&&(values[1].is_empty()||values[2].is_empty())) {"请选择部件"} else if let Some(id)=id {
-                        let req=json!({"version":1,"action":"load_part_thumbnail","kind":kind,"part_id":id});let k=image_key(&self.snapshot,&format!("part:{kind}:{id}"),&req);self.request(k.clone(),req);
+                        let req=json!({"version":1,"action":"load_part_thumbnail","kind":kind,"part_id":id});let k=self.image_key(&format!("part:{kind}:{id}"),&req);self.request(k.clone(),req);
                         if let Some(p)=self.cache.get(&k){if kind=="body"{pictures.body=p.body.clone();}else{pictures.head=p.head.clone();}}
                         if self.requested.contains(&k){"加载中…"}else{"暂无对应图片"}
                     }else{"暂无对应图片"};
                     if kind=="body"{ui.set_body_placeholder(placeholder.into());}else{ui.set_head_placeholder(placeholder.into());}
                 }
                 values.iter().all(|x|!x.is_empty())}else{
-                let b=bodies.iter().find(|v|s(v,"id")==self.body);let h=heads.iter().find(|v|s(v,"id")==self.head);let bk=image_key(&self.snapshot,&format!("part:body:{}",self.body),&json!({"action":"load_part_thumbnail","kind":"body","part_id":self.body}));let hk=image_key(&self.snapshot,&format!("part:head:{}",self.head),&json!({"action":"load_part_thumbnail","kind":"head","part_id":self.head}));pictures.body=self.cache.get(&bk).map(|p|p.body.clone()).unwrap_or_default();pictures.head=self.cache.get(&hk).map(|p|p.head.clone()).unwrap_or_default();ui.set_detail(format!("身体：{}\n\n头部：{}",b.map(|v|s(v,"name")).unwrap_or("尚未选择"),h.map(|v|s(v,"name")).unwrap_or("尚未选择")).into());b.is_some()&&h.is_some()};ui.set_save_ready(self.tx.is_some()&&flag(&self.snapshot,"writable")&&valid&&self.save.is_none());
+                let b=bodies.iter().find(|v|s(v,"id")==self.body);let h=heads.iter().find(|v|s(v,"id")==self.head);let bk=self.image_key(&format!("part:body:{}",self.body),&json!({"action":"load_part_thumbnail","kind":"body","part_id":self.body}));let hk=self.image_key(&format!("part:head:{}",self.head),&json!({"action":"load_part_thumbnail","kind":"head","part_id":self.head}));pictures.body=self.cache.get(&bk).map(|p|p.body.clone()).unwrap_or_default();pictures.head=self.cache.get(&hk).map(|p|p.head.clone()).unwrap_or_default();ui.set_detail(format!("身体：{}\n\n头部：{}",b.map(|v|s(v,"name")).unwrap_or("尚未选择"),h.map(|v|s(v,"name")).unwrap_or("尚未选择")).into());b.is_some()&&h.is_some()};ui.set_save_ready(self.tx.is_some()&&flag(&self.snapshot,"writable")&&valid&&self.save.is_none());
         }
         if (1..=2).contains(&page){let query=ui.get_resource_search().to_lowercase();
             let resources=rows(&self.snapshot,"scene_resources");
@@ -363,26 +500,25 @@ impl State {
 
         }
         ui.set_selected_body_ready(pictures.body.size().width>0);ui.set_selected_head_ready(pictures.head.size().width>0);ui.set_selected_body(pictures.body);ui.set_selected_head(pictures.head);
+        // Replace queued work in one step so previous pages cannot delay this page.
+        *self.picture_queue.lock().unwrap() = std::mem::take(&mut self.visible_pictures);
     }
     fn paged(&mut self,xs:&[Value],i:usize)->Vec<Value>{self.pages[i]=self.pages[i].min(xs.len().saturating_sub(1)/PAGE);xs.iter().skip(self.pages[i]*PAGE).take(PAGE).cloned().collect()}
     fn pager(&self,n:usize,i:usize)->String{format!("{} / {}",self.pages[i]+1,n.saturating_sub(1)/PAGE+1)}
-    fn raw_choices(&mut self,ui:&Manager){
-        // Keep selection by resource identity when asynchronous scans append
-        // new entries; a changed sort order must not select a different model.
-        let indices=[ui.get_body_index(),ui.get_face_index(),ui.get_hair_index()];
-        let previous:Vec<Option<String>>=(0..3).map(|i|usize::try_from(indices[i]).ok().and_then(|n|self.raw[i].get(n)).cloned()).collect();
-        let resources=rows(&self.snapshot,"resources");let bodies=rows(&self.snapshot,"bodies");let heads=rows(&self.snapshot,"heads");let models=rows(&self.snapshot,"models");
-        for (i,kind) in ["body","face","hair"].into_iter().enumerate(){
-            let mut values=Vec::<String>::new();
-            let mut add=|row:&Value,field:&str|{let asset=s(row,field);if (ui.get_cross()||s(row,"character")==self.character)&&asset.starts_with("mdl_chr_")&&asset.ends_with(&format!("_{kind}"))&&asset.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_'||b==b'-'){values.push(asset.to_owned());}};
-            for row in &resources{if s(row,"kind")==kind{add(row,"resource");}}
-            match kind {"body"=>for row in &bodies{add(row,"resource");},"face"=>for row in &heads{add(row,"face_resource");},"hair"=>for row in &heads{add(row,"resource");},_=>{}}
-            for row in &models{add(row,kind);}
-            values.sort();values.dedup();
-            if values!=self.raw[i]{
-                let selected=previous[i].as_ref().and_then(|v|values.iter().position(|x|x==v)).map(|n|n as i32).unwrap_or(-1);
-                self.raw[i]=values;
-                match i{0=>{ui.set_raw_bodies(strings(self.raw[i].clone()));ui.set_body_index(selected);},1=>{ui.set_raw_faces(strings(self.raw[i].clone()));ui.set_face_index(selected);},_=>{ui.set_raw_hairs(strings(self.raw[i].clone()));ui.set_hair_index(selected);}}
+    fn raw_choices(&mut self, ui: &Manager) {
+        let indices = [ui.get_body_index(), ui.get_face_index(), ui.get_hair_index()];
+        let choices = people_catalog::raw_choices(&self.snapshot, &self.character, ui.get_cross());
+        for (i, values) in choices.into_iter().enumerate() {
+            if values == self.raw[i] { continue; }
+            let selected = usize::try_from(indices[i]).ok().and_then(|index| self.raw[i].get(index))
+                .and_then(|previous| values.iter().position(|choice| choice.asset == previous.asset))
+                .map_or(-1, |index| index as i32);
+            let labels = strings(values.iter().map(|choice| choice.label.clone()).collect());
+            self.raw[i] = values;
+            match i {
+                0 => { ui.set_raw_bodies(labels); ui.set_body_index(selected); }
+                1 => { ui.set_raw_faces(labels); ui.set_face_index(selected); }
+                _ => { ui.set_raw_hairs(labels); ui.set_hair_index(selected); }
             }
         }
     }
@@ -390,21 +526,35 @@ impl State {
         self.message.clear();match action {
             "nav"=>{let page=arg.parse().unwrap_or(0);let page=if page==3{2}else{page};ui.set_page(page);self.pose_dirty=false;},
             "character"=>{self.character=arg.into();self.preset.clear();self.pages=[0;3];},"preset"=>self.preset=arg.into(),
+            "body-person" | "head-person" => {
+                let (index, selected) = if action == "body-person" {
+                    (0, ui.get_body_person_index())
+                } else {
+                    (1, ui.get_head_person_index())
+                };
+                if let Some((id, _)) = usize::try_from(selected).ok().and_then(|i| self.part_people.get(i)) {
+                    self.part_filter[index].clone_from(id);
+                    self.pages[index + 1] = 0;
+                }
+            },
             "preset-page"|"body-page"|"head-page"=>{let i=if action=="preset-page"{0}else if action=="body-page"{1}else{2};self.pages[i]=if arg=="-1"{self.pages[i].saturating_sub(1)}else{self.pages[i]+1};},
             "body"=>self.body=arg.into(),"head"=>self.head=arg.into(),"actor"=>{self.actor=arg.into();self.pose_dirty=false;self.yaw_dirty=false;ui.set_yaw_value("未读取".into());ui.set_yaw_pos(0.0);},"resource"=>{self.resource=arg.into();let note=self.tree_rows.iter().find(|r|r.key==self.resource).map(|r|r.note.clone()).unwrap_or_default();ui.set_resource_note(note.into());},
             "tree-toggle"=>{let group=matches!(arg,"fixed-structure"|"fixed-background"|"fixed-lighting");let collapse=if group{Some(arg.to_owned())}else{self.tree_rows.iter().find(|r|r.key==arg).map(|r|r.collapse_key.clone())};if let Some(k)=collapse{if !self.collapsed.remove(&k){self.collapsed.insert(k);}}},
             "save-note"=>{if !self.notes_error {if let (Some(path),Some(note_key),Some(tx))=(self.notes_path.clone(),self.tree_rows.iter().find(|r|r.key==self.resource).and_then(|r|r.note_key.clone()),self.tx.as_ref()){let note=ui.get_resource_note().trim().to_owned();if !scene_tree::valid_note(&note){self.message="备注过长或包含控制字符。".into();}else{let mut updated=self.notes.clone();if note.is_empty(){updated.remove(&note_key);}else{updated.insert(note_key,note);}if tx.try_send(Work::SaveNotes(path,updated.clone())).is_ok(){self.notes=updated;self.message="正在保存备注…".into();}else{self.message="操作队列忙，请稍后重试。".into();}}}}},
-            "new"|"edit"=>{self.pages=[0;3];self.edit_id.clear();self.body.clear();self.head.clear();ui.set_preset_name("".into());ui.set_raw_mode(false);ui.set_cross(false);ui.set_body_index(-1);ui.set_face_index(-1);ui.set_hair_index(-1);self.raw_choices(ui);
-                if action=="edit" {if let Some(p)=rows(&self.snapshot,"presets").into_iter().find(|v|s(v,"id")==self.preset){if !flag(&p,"builtin"){self.edit_id=s(&p,"id").into();}ui.set_preset_name(s(&p,"name").into());self.body=s(&p,"body").into();self.head=s(&p,"head").into();if !s(&p,"bodyAsset").is_empty(){ui.set_raw_mode(true);for (i,k) in ["bodyAsset","faceAsset","hairAsset"].iter().enumerate(){let selected=self.raw[i].iter().position(|v|v==s(&p,k)).map(|v|v as i32).unwrap_or(-1);match i{0=>ui.set_body_index(selected),1=>ui.set_face_index(selected),_=>ui.set_hair_index(selected)}}}}}ui.set_page(4);},
+            "new"|"edit"=>{self.pages=[0;3];self.part_filter=Default::default();self.edit_id.clear();self.body.clear();self.head.clear();ui.set_preset_name("".into());ui.set_raw_mode(false);ui.set_cross(false);ui.set_body_index(-1);ui.set_face_index(-1);ui.set_hair_index(-1);self.raw_choices(ui);
+                if action=="edit" {if let Some(p)=rows(&self.snapshot,"presets").into_iter().find(|v|s(v,"id")==self.preset){if !flag(&p,"builtin"){self.edit_id=s(&p,"id").into();}ui.set_preset_name(s(&p,"name").into());self.body=s(&p,"body").into();self.head=s(&p,"head").into();if !s(&p,"bodyAsset").is_empty(){ui.set_raw_mode(true);for (i,k) in ["bodyAsset","faceAsset","hairAsset"].iter().enumerate(){let selected=self.raw[i].iter().position(|choice|choice.asset==s(&p,k)).map(|v|v as i32).unwrap_or(-1);match i{0=>ui.set_body_index(selected),1=>ui.set_face_index(selected),_=>ui.set_hair_index(selected)}}}}}ui.set_page(4);},
             "reconnect"=>{if let Some(tx)=&self.tx{if tx.try_send(Work::Reconnect).is_ok(){self.message="正在重新连接游戏插件…".into();}else{self.message="操作队列忙，请稍后重试。".into();}}},
             "scan"=>{
                 if self.connected {
                     self.send(json!({"action":"read_pre_live_catalog"}));
-                } else if !self.catalog_scan {
+                }
+                if !self.catalog_scan {
                     if self.tx.as_ref().is_some_and(|tx|tx.try_send(Work::ReadCatalog).is_ok()) {
                         self.catalog_scan=true;
                         self.message="正在读取本地人物和服装目录…".into();
-                    } else { self.message="操作队列忙，请稍后重试。".into(); }
+                    } else {
+                        self.message="操作队列忙，请稍后重试。".into();
+                    }
                 }
             },"scan-scene"=>self.send(json!({"action":"scan_scene"})),"scan-resources"=>self.send(json!({"action":"scan_resources"})),
             "creation"=>self.send(json!({"action":"enable_creation","enabled":!flag(&self.snapshot,"creation_enabled")})),
@@ -430,9 +580,9 @@ impl State {
             "delete"=>{if let Some(p)=rows(&self.snapshot,"presets").into_iter().find(|v|s(v,"id")==self.preset&&!flag(v,"builtin")){self.undo=Some(p.clone());self.confirm=Some(json!({"action":"delete_preset","preset_id":self.preset}));ui.set_confirmation(format!("删除预设“{}”？场景中已加入的人物不会被移除。",s(&p,"name")).into());}},
             "remove"=>{if let Some(a)=self.actor_value().filter(|a|flag(a,"owned")){self.confirm=Some(json!({"action":"remove","instance":a["instance"]}));ui.set_confirmation(format!("从场景移除“{}”？",s(&a,"name")).into());}},
             "cancel"=>{self.confirm=None;ui.set_confirmation("".into());},"confirm"=>{if let Some(v)=self.confirm.take(){self.send(v);}ui.set_confirmation("".into());},
-            "retry"=>{self.cache.clear();self.lru.clear();self.requested.clear();},
+            "retry"=>{self.cache.clear();self.lru.clear();self.picture_retry.clear();},
             "save"=>self.save_preset(ui),
-            "undo"=>{if let Some(mut p)=self.undo.clone(){p["builtin"]=false.into();self.send(json!({"action":"save_preset","preset":p}));self.save=Some((p,Instant::now()));}},
+            "undo"=>{if let Some(mut p)=self.undo.clone(){p["builtin"]=false.into();self.submit_preset(p);}},
             "music"=>{if let Ok(exe)=std::env::current_exe(){use std::os::windows::process::CommandExt;if std::process::Command::new(exe).arg("--music-only").creation_flags(0x08000000).spawn().is_err(){self.message="乐库窗口无法启动。".into();}}},
             "check-update"=>{
                 if !self.version_checking {
@@ -448,19 +598,38 @@ impl State {
                     }
                 }
             },
+            "open-repository"=>{
+                let url=version_check::RepoConfig::gaku_actors().repository_url();
+                if let Err(error)=version_check::open_github_url(&url){self.message=error;}
+            },
             "open-release"=>{
                 let url=if self.release_url.is_empty(){version_check::RepoConfig::gaku_actors().releases_page_url()}else{self.release_url.clone()};
-                if let Err(e)=version_check::open_release_url(&url){self.message=e;}
+                if let Err(e)=version_check::open_github_url(&url){self.message=e;}
             },_=>{}
         }self.render(ui);
     }
     fn hide(&mut self,r:Value){let hidden=!flag(&r,"hidden");self.set_hidden(r,hidden);}
     fn set_hidden(&mut self,r:Value,hidden:bool){if let Some(request)=visibility_request(&r,hidden){self.send(request);}}
+    fn submit_preset(&mut self, preset: Value) {
+        if self.save.is_some() { return; }
+        let Some(tx) = &self.tx else {
+            self.message = "预设保存服务不可用。".into();
+            return;
+        };
+        let request = json!({"version":1,"action":"save_preset","preset":preset});
+        if tx.try_send(Work::Command(request)).is_err() {
+            self.message = "操作队列忙，请稍后重试。".into();
+            return;
+        }
+        self.save = Some((preset, Instant::now()));
+        self.message = "正在保存预设…".into();
+    }
+
     fn save_preset(&mut self,ui:&Manager){if self.save.is_some()||!ui.get_save_ready(){return;}let id=if self.edit_id.is_empty(){format!("user-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos())}else{self.edit_id.clone()};let mut name=ui.get_preset_name().trim().to_owned();if name.is_empty(){let label=rows(&self.snapshot,"characters").into_iter().find(|v|s(v,"id")==self.character).map(|v|s(&v,"name").to_owned()).unwrap_or_else(||self.character.clone());name=format!("{} · 自定义组合",label);}if name.chars().any(char::is_control)||name.len()>160{self.message="预设名称过长或含控制字符。".into();return;}
         let mut p=json!({"id":id,"name":name,"character":self.character,"body":"","head":"","factory":"","bodyAsset":"","faceAsset":"","hairAsset":""});
-        if ui.get_raw_mode(){for (i,k) in ["bodyAsset","faceAsset","hairAsset"].iter().enumerate(){let index=[ui.get_body_index(),ui.get_face_index(),ui.get_hair_index()][i];let Some(value)=usize::try_from(index).ok().and_then(|x|self.raw[i].get(x))else{return;};p[*k]=value.clone().into();}}
+        if ui.get_raw_mode(){for (i,k) in ["bodyAsset","faceAsset","hairAsset"].iter().enumerate(){let index=[ui.get_body_index(),ui.get_face_index(),ui.get_hair_index()][i];let Some(value)=usize::try_from(index).ok().and_then(|x|self.raw[i].get(x))else{return;};p[*k]=value.asset.clone().into();}}
         else{p["body"]=self.body.clone().into();p["head"]=self.head.clone().into();}
-        self.send(json!({"action":"save_preset","preset":p}));self.save=Some((p,Instant::now()));self.message="正在保存预设…".into();
+        self.submit_preset(p);
     }
 }
 
@@ -489,10 +658,13 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
             let _=startup_vtx.send((false,outcome));
         });
     }
-    let client=legacy::pipe::Client::from_args().ok();std::thread::spawn(move||worker(client,rx,events_tx));
+    let client=legacy::pipe::Client::from_args().ok();
+    let picture_queue=PictureQueue::default();
+    let worker_pictures=picture_queue.clone();
+    std::thread::spawn(move||worker(client,rx,events_tx,worker_pictures));
     let notes_path=legacy::music::game_root().ok().map(|p|p.join("GakuLoader/Configs/gakuactors/scene-notes.json"));
     let (notes,notes_error)=match notes_path.as_ref().map(|p|scene_tree::load_notes(p)){Some(Ok(v))=>(v,false),Some(Err(_))=>(BTreeMap::new(),true),None=>(BTreeMap::new(),true)};
-    let state=Rc::new(RefCell::new(State{snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
+    let state=Rc::new(RefCell::new(State{snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),list_icons:legacy::music::game_root().ok().as_deref().map(legacy::icons::Cache::load).unwrap_or_default(),picture_queue,visible_pictures:VecDeque::new(),picture_retry:HashMap::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,part_people:Vec::new(),part_filter:Default::default(),pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
     let library=Rc::new(RefCell::new(resource_library::Library::new()));
     let weak=ui.as_weak();let lib=library.clone();ui.on_library_action(move|action,arg|{if let Some(ui)=weak.upgrade(){lib.borrow_mut().action(&ui,&action,&arg);}});
     let weak=ui.as_weak();let st=state.clone();ui.on_action(move|a,b|{if let Some(ui)=weak.upgrade(){st.borrow_mut().act(&ui,&a,&b);}});
@@ -524,11 +696,42 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
     ui.show()?;
     let mut startup_size_ready=apply_initial_window_size(ui.window());
     {let weak=ui.as_weak();let state=state.clone();ui.on_drag_position(move |axis,delta|{let Some(ui)=weak.upgrade()else{return;};if !delta.is_finite()||delta==0.0{return;}let mut st=state.borrow_mut();if axis.as_str()=="朝向" {let value=signed_yaw(ui.get_yaw_pos() as f64+delta as f64*0.1);ui.set_yaw_pos(value as f32);ui.set_yaw_value(format!("{value:.1}").into());st.yaw_dirty=true;if let Some(a)=st.actor_value(){st.send(json!({"action":"set_yaw","instance":a["instance"],"degrees":value.rem_euclid(360.0)}));}return;}let mut values=[ui.get_x_value().parse::<f64>().unwrap_or(0.0),ui.get_y_value().parse::<f64>().unwrap_or(0.0),ui.get_z_value().parse::<f64>().unwrap_or(0.0)];let i=match axis.as_str(){"X"=>0,"Y"=>1,"Z"=>2,_=>return};let current=match i{0=>ui.get_x_pos(),1=>ui.get_y_pos(),_=>ui.get_z_pos()};values[i]=(current as f64+delta as f64*0.01).clamp(-10000.0,10000.0);match i{0=>{ui.set_x_pos(values[i] as f32);ui.set_x_value(format!("{:.2}",values[i]).into());},1=>{ui.set_y_pos(values[i] as f32);ui.set_y_value(format!("{:.2}",values[i]).into());},_=>{ui.set_z_pos(values[i] as f32);ui.set_z_value(format!("{:.2}",values[i]).into());}};st.pose_dirty=true;if let Some(a)=st.actor_value(){st.send(json!({"action":"move","instance":a["instance"],"position":values}));}});}
-    let timer=slint::Timer::default();let weak=ui.as_weak();let lib=library.clone();let mut title_bar_ready=false;timer.start(slint::TimerMode::Repeated,Duration::from_millis(160),move||{let Some(ui)=weak.upgrade()else{return;};lib.borrow_mut().poll(&ui);if !startup_size_ready{startup_size_ready=apply_initial_window_size(ui.window());}if !title_bar_ready{title_bar_ready=music_window::platform::sync_title_bar(ui.window(),2);}let mut st=state.borrow_mut();for (manual,outcome) in ver_rx.try_iter(){st.version_checking=false;ui.set_version_checking(false);match outcome{version_check::VersionOutcome::UpdateAvailable{latest_tag,html_url,prerelease,..}=>{st.release_url=html_url;ui.set_version_has_update(true);ui.set_version_latest_tag(latest_tag.clone().into());ui.set_version_status(if prerelease{format!("发现预发布版 {latest_tag}")}else{format!("发现新版本 {latest_tag}")}.into());},version_check::VersionOutcome::UpToDate{html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status("已是最新版本".into());},version_check::VersionOutcome::AheadOfRelease{latest_tag,html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(format!("本地开发版（线上 {latest_tag}）").into());},version_check::VersionOutcome::Failed{reason}=>{ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(if manual{reason}else{String::new()}.into());}}}let mut dirty=false;for e in events_rx.try_iter().take(16){dirty=true;match e {Event::IconsUpdated=>{let empty:Vec<_>=st.cache.iter().filter(|(k,p)|if k.starts_with("part:body:"){p.body.size().width==0}else if k.starts_with("part:head:"){p.head.size().width==0}else{p.body.size().width==0||p.head.size().width==0}).map(|(k,_)|k.clone()).collect();for k in empty{st.cache.remove(&k);st.lru.retain(|x|x!=&k);}},Event::Snapshot(v)=>{if flag(&v,"runtime")&&st.message=="游戏连接已断开，正在等待重新连接。"{st.message.clear();}st.snapshot=v;},Event::Picture(k,a,b)=>st.picture(k,a,b),Event::NotesSaved(result)=>{st.message=match result{Ok(())=>"备注已保存。".into(),Err(e)=>format!("备注保存失败：{e}")};},Event::CatalogRead(result)=>{st.catalog_scan=false;st.message=result.unwrap_or_else(|e|format!("读取本地人物目录失败：{e}"));},Event::PresetWriteFailed(error)=>{st.save=None;st.message=error;},Event::Probe(notice)=>{if st.message=="游戏连接已断开，正在等待重新连接。"||st.message.ends_with("；窗口会继续自动检测。") {st.message=format!("{notice}；窗口会继续自动检测。");}st.connection_detail=notice;},Event::RetryFailed(notice)=>{st.connection_detail=notice.clone();st.message=format!("{notice}；窗口会继续自动检测。");},Event::Connected=>{st.connected=true;st.connection_detail.clear();st.message.clear();},Event::Disconnected=>{st.connected=false;st.connection_detail="正在检测游戏".into();st.requested.clear();st.snapshot=json!({"status":"游戏连接已断开，等待重新连接","runtime":false});st.message="游戏连接已断开，正在等待重新连接。".into();}}}if dirty||st.save.is_some()||st.catalog_scan{st.render(&ui);}});
+    let timer=slint::Timer::default();let weak=ui.as_weak();let lib=library.clone();let mut title_bar_ready=false;timer.start(slint::TimerMode::Repeated,Duration::from_millis(160),move||{let Some(ui)=weak.upgrade()else{return;};lib.borrow_mut().poll(&ui);if !startup_size_ready{startup_size_ready=apply_initial_window_size(ui.window());}if !title_bar_ready{title_bar_ready=music_window::platform::sync_title_bar(ui.window(),2);}let mut st=state.borrow_mut();for (manual,outcome) in ver_rx.try_iter(){st.version_checking=false;ui.set_version_checking(false);match outcome{version_check::VersionOutcome::UpdateAvailable{latest_tag,html_url,prerelease,..}=>{st.release_url=html_url;ui.set_version_has_update(true);ui.set_version_latest_tag(latest_tag.clone().into());ui.set_version_status(if prerelease{format!("发现预发布版 {latest_tag}")}else{format!("发现新版本 {latest_tag}")}.into());},version_check::VersionOutcome::UpToDate{html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status("已是最新版本".into());},version_check::VersionOutcome::AheadOfRelease{latest_tag,html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(format!("本地开发版（线上 {latest_tag}）").into());},version_check::VersionOutcome::Failed{reason}=>{ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(if manual{reason}else{String::new()}.into());}}}let now=Instant::now();let retry_count=st.picture_retry.len();st.picture_retry.retain(|_, deadline| *deadline>now);let mut dirty=retry_count!=st.picture_retry.len();for e in events_rx.try_iter().take(16){dirty=true;match e {Event::IconsUpdated(cache)=>{st.list_icons=cache;st.picture_retry.clear();let empty:Vec<_>=st.cache.iter().filter(|(k,p)|if k.starts_with("part:body:"){p.body.size().width==0}else if k.starts_with("part:head:"){p.head.size().width==0}else{p.body.size().width==0||p.head.size().width==0}).map(|(k,_)|k.clone()).collect();for k in empty{st.cache.remove(&k);st.lru.retain(|x|x!=&k);}},Event::Snapshot(v)=>{if flag(&v,"runtime")&&st.message=="游戏连接已断开，正在等待重新连接。"{st.message.clear();}st.snapshot=v;},Event::Picture(k,a,b)=>st.picture(k,a,b),Event::NotesSaved(result)=>{st.message=match result{Ok(())=>"备注已保存。".into(),Err(e)=>format!("备注保存失败：{e}")};},Event::CatalogRead(result)=>{st.catalog_scan=false;st.message=result.unwrap_or_else(|e|format!("读取本地人物目录失败：{e}"));},Event::PresetWriteFailed(error)=>{st.save=None;st.message=error;},Event::Probe(notice)=>{if st.message=="游戏连接已断开，正在等待重新连接。"||st.message.ends_with("；窗口会继续自动检测。") {st.message=format!("{notice}；窗口会继续自动检测。");}st.connection_detail=notice;},Event::RetryFailed(notice)=>{st.connection_detail=notice.clone();st.message=format!("{notice}；窗口会继续自动检测。");},Event::Connected=>{st.connected=true;st.connection_detail.clear();st.message.clear();},Event::Disconnected=>{st.connected=false;st.connection_detail="正在检测游戏".into();st.requested.clear();st.snapshot=json!({"status":"游戏连接已断开，等待重新连接","runtime":false});st.message="游戏连接已断开，正在等待重新连接。".into();}}}if dirty||st.save.is_some()||st.catalog_scan{st.render(&ui);}});
     music_window::platform::sync_title_bar(ui.window(),2);
     ui.run()?;Ok(())
 }
 fn main(){
+    if std::env::args().any(|arg|arg=="--prepare-list-icons"){
+        let result=legacy::music::game_root().and_then(|game|{
+            let (catalog, icons, status)=offline_catalog::refresh(&game)?;
+            println!("{status}");
+            let (ready,total)=icons.prepare_list_pixels()?;
+            let count=|kind:&str|catalog[kind].as_array().map_or(0,Vec::len);
+            let mut checked=0;
+            let mut with_icon=0;
+            let mut max_page=Duration::ZERO;
+            for kind in ["bodies","heads"]{
+                if let Some(rows)=catalog[kind].as_array(){
+                    for page in rows.chunks(PAGE){
+                        let start=Instant::now();
+                        for row in page{
+                            let name=s(row,"thumbnail");
+                            if !name.is_empty(){with_icon+=1;}
+                            if icons.list_pixels(name).is_some(){checked+=1;}
+                        }
+                        max_page=max_page.max(start.elapsed());
+                    }
+                }
+            }
+            println!("list-icons={ready}/{total} characters={} bodies={} heads={} catalog-icons={checked}/{with_icon} max-page-ms={:.2}",count("characters"),count("bodies"),count("heads"),max_page.as_secs_f64()*1000.0);
+            if ready==0 || ready!=total || count("bodies")==0 || count("heads")==0{
+                return Err("离线人物目录或缩略图缓存不完整".into());
+            }
+            Ok(())
+        });
+        if let Err(error)=result{eprintln!("{error}");std::process::exit(1);}
+        return;
+    }
     if std::env::args().any(|a|a=="--music-only"){if let Err(e)=music_window::run(){eprintln!("{e}");}return;}
     let legacy_mode=std::env::args().skip(1).any(|a|a.starts_with("--model-icon")||a.starts_with("--music-")||a=="--self-test"||a=="--ipc-self-test");
     if legacy_mode{legacy::main();return;}

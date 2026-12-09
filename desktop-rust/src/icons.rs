@@ -89,7 +89,7 @@ fn sha256(data: &[u8]) -> Result<String, String> {
     Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Cache {
     root: PathBuf,
     records: HashMap<String, String>,
@@ -111,6 +111,65 @@ impl Cache {
             }
         }
         Self { root, records }
+    }
+
+    pub fn source_digest(&self, name: &str) -> &str {
+        self.records.get(name).map(String::as_str).unwrap_or_default()
+    }
+
+    fn list_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        let md5 = self.records.get(name)?;
+        let hash = sha256(name.as_bytes()).ok()?;
+        Some(self.root.join("list-rgba-v1").join(format!("{md5}-{}.rgba", &hash[..16])))
+    }
+
+    pub fn list_pixels(&self, name: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let mut file = fs::File::open(self.list_path(name)?).ok()?;
+        let mut header = [0; 2];
+        file.read_exact(&mut header).ok()?;
+        let [width, height] = header.map(u32::from);
+        if !(1..=192).contains(&width) || !(1..=192).contains(&height) {
+            return None;
+        }
+        let size = (width * height * 4) as usize;
+        if file.metadata().ok()?.len() != (size + header.len()) as u64 {
+            return None;
+        }
+        let mut pixels = vec![0; size];
+        file.read_exact(&mut pixels).ok()?;
+        Some((width, height, pixels))
+    }
+
+    pub fn prepare_list_pixels(&self) -> Result<(usize, usize), String> {
+        let root = self.root.join("list-rgba-v1");
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let mut ready = 0;
+        for name in self.records.keys() {
+            if self.list_pixels(name).is_some() {
+                ready += 1;
+                continue;
+            }
+            let Some(path) = self.list_path(name) else { continue };
+            let Ok(bitmap) = self.read(name) else { continue };
+            let mut bitmap = bitmap.fit(192, 192);
+            for pixel in bitmap.bgra.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+            let result = (|| -> std::io::Result<()> {
+                let mut file = fs::File::create(&temporary)?;
+                file.write_all(&[bitmap.width as u8, bitmap.height as u8])?;
+                file.write_all(&bitmap.bgra)?;
+                drop(file);
+                fs::rename(&temporary, &path)
+            })();
+            if let Err(error) = result {
+                let _ = fs::remove_file(&temporary);
+                return Err(error.to_string());
+            }
+            ready += 1;
+        }
+        Ok((ready, self.records.len()))
     }
 
     pub fn read(&self, name: &str) -> Result<super::thumbnail::Bitmap, String> {
