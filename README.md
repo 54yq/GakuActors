@@ -2,12 +2,12 @@
 
 GakuActors 适用于《学园偶像大师》Windows x64 版。用桌面端浏览服装、发型和配件，搭配并保存人物预设。连接 GakuLoader 插件后，可在支持的摄影或 Live 场景中加载人物、调整站位、管理道具和控制镜头。
 
-[下载 v0.6.3 Windows x64 更新包](https://github.com/54yq/GakuActors/releases/tag/v0.6.3) · [所有版本](https://github.com/54yq/GakuActors/releases)
+[下载 v0.7.0 Windows x64 更新包](https://github.com/54yq/GakuActors/releases/tag/v0.7.0) · [所有版本](https://github.com/54yq/GakuActors/releases)
 
 ## 安装与升级
 
 1. 安装兼容的 [GakuLoader](https://github.com/Gaku-Mod-Tools/GakuLoader)，退出游戏和 GakuActors。
-2. 下载同一版本的桌面端和插件 ZIP，备份旧版 EXE 与 DLL，再将新版文件放到下表的位置。
+2. 下载同一版本的桌面端和插件 ZIP，备份旧版 EXE 与 DLL。将桌面包完整解压到游戏根目录下的 GakuActors 文件夹，再将插件 DLL 放到下表的位置。
 3. 启动桌面端，或在游戏的 GakuLoader 面板中打开 GakuActors。已有的预设、配置、缓存和辅助组件可以继续使用。
 
 | 下载包 | 游戏根目录下的安装位置 |
@@ -17,7 +17,7 @@ GakuActors 适用于《学园偶像大师》Windows x64 版。用桌面端浏览
 
 游戏根目录是包含 `gakumas.exe` 的目录。标准布局下，桌面 EXE 同目录的 `game-root.txt` 可填 `..`，也可以填写游戏根目录的完整路径。需要回退时，退出游戏和桌面端，再恢复备份的 EXE 与 DLL。
 
-资源库和乐库依赖相应的本地后端、Python 组件或音频工具。首次配置可查阅配置说明。 [资源库配置](RESOURCE-LIBRARY.md) · [桌面端依赖](docs/SLINT_DESKTOP.md)
+乐库随包提供 Python 运行时和 AWB 解码器。资源库后端单独配置，可查阅配置说明。 [资源库配置](RESOURCE-LIBRARY.md) · [桌面端依赖](docs/SLINT_DESKTOP.md)
 
 ## 人物与预设
 
@@ -34,13 +34,20 @@ GakuActors 适用于《学园偶像大师》Windows x64 版。用桌面端浏览
 - **舞台导入与自由视角**支持在摄影模式中选择舞台、调整视角，并与兼容的 GakuStage、GakuMotion 协作。界面会提示需要交接的控制权。
 - **资源库与乐库**可在游戏关闭时使用。资源库可查询清单及导出受支持的资产，乐库可从本地资源试听、导出歌曲。
 
+## 乐库
+
+- 在乐库中选择 MP3 或 WAV 播放。WAV 可由 AWB 或 Live 原始音频编译。
+- 歌曲列表分别显示 AWB 缓存、WAV 编译和 MP3 缓存，三个筛选条件可以组合使用。
+- 游戏关闭时，乐库可以按本地清单下载并校验音频。游戏开启时，下载由游戏原生缓存接口处理。删除 MP3 需要游戏进入主页。
+- 新编译的 WAV 用演唱者、曲名和版本命名，可在乐库中打开编译目录、导出或批量清理。
+
 ## 源码构建
 
 在 Windows x64 上准备 MSVC、Windows SDK、CMake、Conan 和 Rust。用 `camera-core/hosted/conanfile.py` 生成 Conan 工具链后运行：
 
 ```powershell
 ./build.ps1 -Target All -ConanToolchain <conan_toolchain.cmake>
-./build-desktop.ps1
+./build-desktop.ps1 -PythonRuntime <随包Python目录> -VgmstreamDirectory <vgmstream目录>
 ```
 
 插件输出到 `build/GakuActors.dll`，桌面端输出到 `build/slint-desktop/`。两个组件共用 `desktop-rust/Cargo.toml` 的版本号。 [构建和打包说明](release/构建说明.md)

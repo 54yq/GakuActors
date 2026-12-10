@@ -3,7 +3,8 @@ slint::slint! {
 import { ComboBox, LineEdit, ListView, ScrollView, Slider, Palette } from "std-widgets.slint";
 import { ActorsTheme, Panel, Divider, PageTitle, SelectionMark, NightCheck } from "night_theme.slint";
 export struct GroupRow { key:string, label:string, count:int, selected:bool, folder:bool, expanded:bool, nested:bool }
-export struct SongRow { name:string, title:string, subtitle:string, variant:string, cached:string, compiled:string, selected:bool, checked:bool }
+export struct SongRow { name:string, title:string, subtitle:string, variant:string, cached:string, compiled:string, mp3_cache:string, selected:bool, checked:bool }
+export struct CompiledTrackRow { number:string, label:string, checked:bool }
 component Title inherits Text { color:ActorsTheme.text; font-size:13px; font-weight:600; min-width:0px; overflow:elide; }
 component Note inherits Text { color:ActorsTheme.muted; font-size:11px; min-width:0px; overflow:elide; }
 component Action inherits Rectangle {
@@ -36,7 +37,9 @@ export component MusicWindow inherits Window {
     title:"GakuActors · 乐库"; preferred-width:1280px; preferred-height:800px; min-width:1040px; min-height:660px;
     default-font-family:"Microsoft YaHei UI"; default-font-size:13px;background:ActorsTheme.paper;
     in property <[SongRow]> songs; in property <[GroupRow]> groups; in property <[string]> artist-options; in property <[string]> title-options;
-    in-out property <string> search; in-out property <int> artist-index:0; in-out property <int> title-index:0; in-out property <int> kind-index:0; in-out property <int> status-index:0;
+    in-out property <string> search; in-out property <int> artist-index:0; in-out property <int> title-index:0; in-out property <int> kind-index:0; in-out property <int> awb-filter:0;
+    in-out property <int> wav-filter:0;
+    in-out property <int> mp3-filter:0;
     init=>{Palette.color-scheme=ColorScheme.dark;}
     in property <int> group-mode:3; in property <string> result-label; in property <string> scope-title:"全部歌曲";
     in-out property <bool> groups-expanded:false;
@@ -45,7 +48,10 @@ export component MusicWindow inherits Window {
     in property <string> cache-label;in property <string> compile-label;in property <string> notice;
     in property <[string]> track-options;
     in-out property <int> track-index:0;
-    in property <bool> busy;in property <bool> has-song;in property <bool> cached;in property <bool> own-cached;in property <bool> compiled;
+    in property <bool> busy;in property <bool> has-song;in property <bool> cached;in property <bool> player-mp3-cached;in property <bool> has-player-mp3;
+    in property <string> source-song;
+    in property <string> source-kind:"AWB";
+    in-out property <int> source-index:0;in property <bool> native-cached;in property <bool> own-cached;in property <bool> compiled;
     in property <bool> playing;in property <bool> paused;in property <bool> selected-current;
     in property <string> now-title:"尚未播放";in property <string> now-artist:"选择版本后点击播放";
     in-out property <float> volume:100;in-out property <float> seek-value:0;in-out property <bool> seeking;
@@ -53,11 +59,20 @@ export component MusicWindow inherits Window {
     in-out property <bool> filter-open:false;
     in property <bool> multi-mode;in property <int> checked-count;in property <int> visible-count;in property <int> visible-checked;
     in property <string> bulk-summary;in property <bool> can-bulk-download;in property <bool> can-bulk-compile;in property <bool> can-bulk-raw;in property <bool> can-bulk-wave;
-    out property <bool> filter-active:root.title-index > 0 || root.kind-index > 0 || root.status-index > 0;
+    in property <[CompiledTrackRow]> compiled-tracks;
+    in property <bool> tracks-expanded;
+    in property <bool> can-edit-tracks;
+    in-out property <int> compiled-sort:0;
+    in property <string> batch-dialog-title;
+    in property <string> batch-dialog-summary;
+    in property <[string]> batch-dialog-rows;
+    in property <string> batch-dialog-confirm-label;
+    out property <bool> filter-active:root.title-index > 0 || root.kind-index > 0 || root.awb-filter > 0 || root.wav-filter > 0 || root.mp3-filter > 0;
     out property <length> layout-search-center:search-box.x + search-box.width / 2;
     out property <length> layout-progress-center:progress-slider.y + progress-slider.height / 2;
     out property <length> layout-play-center:play-action.y + play-action.height / 2;
     out property <length> layout-left-height:left-card.height;out property <length> layout-list-height:list-card.height;
+    out property <length> layout-detail-height:right-card.height;
     out property <length> layout-footer-bottom:player-card.y + player-card.height;
     out property <length> layout-progress-width:progress-slider.width;
     out property <bool> search-focused:search-box.has-focus;
@@ -110,22 +125,31 @@ export component MusicWindow inherits Window {
                 HorizontalLayout {height:34px;spacing:7px;
                     Action {width:84px;text:root.multi-mode ? "退出多选" : "多选";enabled:!root.busy;chosen:root.multi-mode;clicked=>{root.action("multi-toggle","");}}
                     Action {width:84px;text:"筛选";chosen:root.filter-active || root.filter-open;clicked=>{root.filter-open = !root.filter-open;}}
+                    Action {width:74px;text:"已编译";chosen:root.wav-filter == 1;clicked=>{root.action("compiled-filter","");}}
                     if root.filter-active: Action {width:84px;text:"取消筛选";clicked=>{root.action("clear-filter","");}}
+                    if root.wav-filter == 1: ComboBox {width:124px;model:["原排序","占用从大到小","最近编译优先"];current-index <=> root.compiled-sort;selected=>{root.action("compiled-sort","");}}
                     Rectangle {horizontal-stretch:1;background:transparent;}
                 }
-                if root.filter-open: Rectangle {height:66px;background:ActorsTheme.aside;border-radius:6px;border-width:1px;border-color:ActorsTheme.line;
-                    HorizontalLayout {padding:8px;spacing:8px;
-                        VerticalLayout {spacing:3px;Note {text:"歌曲名";}ComboBox {min-width:0px;model:root.title-options;current-index <=> root.title-index;selected=>{root.action("filter","");}}}
-                        VerticalLayout {spacing:3px;Note {text:"歌曲来源";}ComboBox {model:["全部来源","游戏版","Live","BGM"];current-index <=> root.kind-index;selected=>{root.action("filter","");}}}
-                        VerticalLayout {spacing:3px;Note {text:"状态";}ComboBox {model:["全部状态","已缓存","未缓存","已编译","未编译"];current-index <=> root.status-index;selected=>{root.action("filter","");}}}
+                if root.filter-open: Rectangle {height:132px;background:ActorsTheme.aside;border-radius:6px;border-width:1px;border-color:ActorsTheme.line;
+                    VerticalLayout {padding:8px;spacing:8px;
+                        HorizontalLayout {spacing:8px;
+                            VerticalLayout {spacing:3px;Note {text:"歌曲名";}ComboBox {min-width:0px;model:root.title-options;current-index <=> root.title-index;selected=>{root.action("filter","");}}}
+                            VerticalLayout {spacing:3px;Note {text:"歌曲来源";}ComboBox {min-width:0px;model:["全部来源","游戏版","Live","BGM"];current-index <=> root.kind-index;selected=>{root.action("filter","");}}}
+                        }
+                        HorizontalLayout {spacing:8px;
+                            VerticalLayout {spacing:3px;Note {text:"AWB 缓存";}ComboBox {min-width:0px;model:["全部","已缓存","未缓存","无 AWB 音源"];current-index <=> root.awb-filter;selected=>{root.action("filter","");}}}
+                            VerticalLayout {spacing:3px;Note {text:"WAV 编译";}ComboBox {min-width:0px;model:["全部","已编译","未编译"];current-index <=> root.wav-filter;selected=>{root.action("filter","");}}}
+                            VerticalLayout {spacing:3px;Note {text:"MP3 缓存";}ComboBox {min-width:0px;model:["全部","已缓存","未缓存","无 MP3 音源"];current-index <=> root.mp3-filter;selected=>{root.action("filter","");}}}
+                        }
                     }
                 }
                 HorizontalLayout {height:24px;padding-right:18px;spacing:7px;
                     if root.multi-mode: NightCheck {cross-axis-self-alignment:center;width:24px;checked:root.visible-count > 0 && root.visible-checked == root.visible-count;enabled:!root.busy && root.visible-count > 0;toggled=>{root.action("check-visible",self.checked ? "1" : "0");}}
                     Note {text:"歌曲 / 演唱者";horizontal-stretch:1;}
                     Note {text:"版本";width:80px;}
-                    Note {text:"缓存";width:52px;horizontal-alignment:center;}
-                    Note {text:"编译";width:52px;horizontal-alignment:center;}
+                    Note {text:"AWB 缓存";width:78px;horizontal-alignment:center;}
+                    Note {text:"WAV 编译";width:78px;horizontal-alignment:center;}
+                    Note {text:"MP3 缓存";width:78px;horizontal-alignment:center;}
                 }
                 versions := ListView {vertical-stretch:1;min-height:0px;horizontal-scrollbar-policy:always-off;
                     for row in root.songs: Rectangle {height:54px;width:versions.visible-width;
@@ -142,8 +166,9 @@ export component MusicWindow inherits Window {
                                     TouchArea {clicked=>{root.action("select",row.name);}}
                                 }
                                 Note {text:row.variant;width:80px;vertical-alignment:center;}
-                                Note {text:row.cached;width:52px;horizontal-alignment:center;vertical-alignment:center;color:row.cached == "已缓存" ? ActorsTheme.success : ActorsTheme.muted;}
-                                Note {text:row.compiled;width:52px;horizontal-alignment:center;vertical-alignment:center;color:row.compiled == "已编译" ? ActorsTheme.success : ActorsTheme.muted;}
+                                Note {text:row.cached;width:78px;horizontal-alignment:center;vertical-alignment:center;color:(row.cached == "已缓存" || row.cached == "Live 已缓存") ? ActorsTheme.success : ActorsTheme.muted;}
+                                Note {text:row.compiled;width:78px;horizontal-alignment:center;vertical-alignment:center;color:row.compiled != "未编译" ? ActorsTheme.success : ActorsTheme.muted;}
+                                Note {text:row.mp3_cache;width:78px;horizontal-alignment:center;vertical-alignment:center;color:row.mp3_cache == "已缓存" ? ActorsTheme.success : ActorsTheme.muted;}
                             }
                             if !row.selected: Rectangle {x:0px;y:parent.height - 1px;width:parent.width;height:1px;background:ActorsTheme.line;}
                         }
@@ -152,7 +177,7 @@ export component MusicWindow inherits Window {
             }
         }
         right-column := Rectangle {width:244px;background:transparent;
-            right-card := Panel {x:0px;y:0px;width:parent.width;height:Math.min(parent.height,root.multi-mode ? 390px : root.has-song ? 490px : 94px);
+            right-card := Panel {x:0px;y:0px;width:parent.width;height:Math.min(parent.height,root.multi-mode ? 570px : root.has-song ? (root.has-player-mp3 ? parent.height : 535px) : 94px);
                 ScrollView {x:11px;y:14px;width:parent.width - 22px;height:parent.height - 28px;horizontal-scrollbar-policy:always-off;
                     VerticalLayout {padding-right:16px;spacing:11px;alignment:start;
                         Note {text:root.multi-mode ? "多选资源 · 批量操作" : "所选版本 · 资源操作";}
@@ -161,9 +186,20 @@ export component MusicWindow inherits Window {
                             Note {text:"当前列表 " + root.visible-count + " 项，其中已勾选 " + root.visible-checked + " 项。";wrap:word-wrap;}
                             Action {text:"取消多选";enabled:!root.busy;clicked=>{root.action("clear-checks","");}}
                             Note {text:root.bulk-summary;wrap:word-wrap;}
+                            if root.can-edit-tracks: Action {text:root.tracks-expanded ? "收起当前版本音轨" : "展开当前版本音轨";enabled:!root.busy;clicked=>{root.action("compiled-expand","");}}
+                            if root.can-edit-tracks && root.tracks-expanded: VerticalLayout {
+                                spacing:4px;
+                                Note {text:root.detail-title;wrap:word-wrap;}
+                                for track in root.compiled-tracks: HorizontalLayout {
+                                    height:28px;spacing:6px;
+                                    NightCheck {width:24px;checked:track.checked;enabled:!root.busy;toggled=>{root.action("compiled-track",track.number);}}
+                                    Note {text:track.label;vertical-alignment:center;horizontal-stretch:1;}
+                                }
+                            }
+                            Action {text:"导出所选编译音频";primary:true;enabled:root.can-bulk-wave && !root.busy;clicked=>{root.action("bulk-export","");}}
+                            Action {text:"删除所选编译";enabled:root.can-bulk-wave && !root.busy;clicked=>{root.action("bulk-wave","");}}
                             Action {text:"下载所选缓存";enabled:root.can-bulk-download && !root.busy;clicked=>{root.action("bulk-download","");}}
                             Action {text:"编译所选歌曲";enabled:root.can-bulk-compile && !root.busy;clicked=>{root.action("bulk-compile","");}}
-                            Action {text:"删除所选编译";enabled:root.can-bulk-wave && !root.busy;clicked=>{root.action("bulk-wave","");}}
                             Action {text:"删除所选缓存";enabled:root.can-bulk-raw && !root.busy;clicked=>{root.action("bulk-raw","");}}
                             Note {text:"编译只处理已缓存版本。删除缓存和删除编译互不影响。";wrap:word-wrap;}
                         }
@@ -172,13 +208,33 @@ export component MusicWindow inherits Window {
                             Text {text:root.detail-title;color:ActorsTheme.text;font-size:20px;font-weight:600;wrap:word-wrap;}
                             Note {text:root.detail-subtitle;wrap:word-wrap;}
                             Divider {}
-                            Title {text:"原始资源";}
+                            if root.has-player-mp3: VerticalLayout {
+                                spacing:4px;
+                                Title {text:"播放音源";}
+                                ComboBox {
+                                    model:["MP3 · 游戏播放器","WAV · 编译音频"];
+                                    current-index <=> root.source-index;
+                                    enabled:!root.busy;
+                                    selected=>{root.action("source","");}
+                                }
+                            }
+                            if root.has-player-mp3: VerticalLayout {
+                                spacing:8px;
+                                Title {text:"MP3 缓存";}
+                                Note {text:root.player-mp3-cached ? "已缓存 · 游戏管理" : "未缓存";color:root.player-mp3-cached ? ActorsTheme.success : ActorsTheme.muted;}
+                                HorizontalLayout {height:34px;spacing:7px;
+                                    Action {text:"下载 MP3";enabled:!root.player-mp3-cached && !root.busy;clicked=>{root.action("download-mp3","");}}
+                                    Action {text:"删除 MP3";enabled:root.player-mp3-cached && !root.busy;clicked=>{root.action("delete-mp3","");}}
+                                }
+                                Divider {}
+                            }
+                            Title {text:root.source-kind + " 原始资源";}
                             Note {text:root.cache-label;wrap:word-wrap;color:root.cached ? ActorsTheme.success : ActorsTheme.muted;}
                             HorizontalLayout {height:34px;spacing:7px;
-                                Action {text:"下载缓存";enabled:!root.cached && !root.busy;clicked=>{root.action("download","");}}
+                                Action {text:"下载缓存";enabled:!root.native-cached && !root.busy;clicked=>{root.action("download","");}}
                                 Action {text:"删除缓存";enabled:root.own-cached && !root.busy;clicked=>{root.action("delete-cache","");}}
                             }
-                            if root.track-options.length > 1: VerticalLayout {
+                            if root.track-options.length > 1 && (!root.has-player-mp3 || root.source-index == 1): VerticalLayout {
                                 spacing:4px;
                                 Title {text:"音轨";}
                                 ComboBox {
@@ -191,12 +247,13 @@ export component MusicWindow inherits Window {
                             Divider {}
                             Title {text:"编译音频";}
                             Note {text:root.compile-label;wrap:word-wrap;color:root.compiled ? ActorsTheme.success : ActorsTheme.muted;}
-                            Note {text:root.compiled ? "WAV · 可直接播放和导出" : root.cached ? "原始缓存就绪，可提前编译" : "请先下载原始资源";wrap:word-wrap;}
+                            Note {text:root.compiled ? "WAV · 可直接播放和导出" : root.cached ? "原始缓存就绪，可提前编译" : root.player-mp3-cached ? "编译 WAV 需要下载 AWB" : "请先下载原始资源";wrap:word-wrap;}
                             HorizontalLayout {height:34px;spacing:7px;
                                 Action {text:"提前编译";enabled:root.cached && !root.compiled && !root.busy;clicked=>{root.action("compile","");}}
                                 Action {text:"删除编译";enabled:root.compiled && !root.busy;clicked=>{root.action("delete-compiled","");}}
                             }
                             export-button := Action {text:"导出所选歌曲";primary:true;enabled:!root.busy;clicked=>{root.action("export","");}}
+                            Action {text:"打开已编译文件夹";primary:true;clicked=>{root.action("open-compiled-folder","");}}
                             Divider {}
                             Note {text:"资源文件名";}
                             Text {text:root.resource;color:ActorsTheme.text;font-size:11px;wrap:word-wrap;min-width:0px;}
@@ -220,5 +277,25 @@ export component MusicWindow inherits Window {
         Range {x:parent.width - 144px;y:29px;width:130px;value <=> root.volume;changed(value)=>{root.volume-changed(value);}released=>{root.volume-save();}}
     }
     Note {x:16px;y:root.height - 23px;width:root.width - 32px;height:18px;text:root.notice;}
+    if root.batch-dialog-title != "": Rectangle {
+        width:root.width;height:root.height;background:#0009;
+        TouchArea {}
+        Panel {x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;width:Math.min(700px,parent.width - 64px);height:Math.min(root.batch-dialog-rows.length > 0 ? 530px : 210px,parent.height - 64px);
+            VerticalLayout {padding:20px;spacing:12px;
+                PageTitle {text:root.batch-dialog-title;}
+                Note {text:root.batch-dialog-summary;wrap:word-wrap;}
+                Divider {}
+                if root.batch-dialog-rows.length > 0: ListView {vertical-stretch:1;horizontal-scrollbar-policy:always-off;
+                    for line in root.batch-dialog-rows: Rectangle {height:42px;
+                        Note {x:4px;width:parent.width - 12px;height:parent.height;text:line;wrap:word-wrap;vertical-alignment:center;}
+                    }
+                }
+                HorizontalLayout {height:34px;alignment:end;spacing:8px;
+                    Action {text:root.batch-dialog-confirm-label != "" ? "取消" : "关闭";clicked=>{root.action("batch-dialog-close","");}}
+                    if root.batch-dialog-confirm-label != "": Action {text:root.batch-dialog-confirm-label;primary:true;clicked=>{root.action("batch-delete-confirm","");}}
+                }
+            }
+        }
+    }
 }
 }

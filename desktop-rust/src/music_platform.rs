@@ -1,6 +1,76 @@
 //! Windows integration for the music window. Keep native window behavior and raw song titles.
 use std::path::PathBuf;
 
+pub(super) fn open_folder(path: &std::path::Path) -> Result<(), String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr};
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(owner: *mut c_void, operation: *const u16, file: *const u16,
+            params: *const u16, directory: *const u16, show: i32) -> isize;
+    }
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let folder: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let result = unsafe { ShellExecuteW(ptr::null_mut(), verb.as_ptr(), folder.as_ptr(),
+        ptr::null(), ptr::null(), 1) };
+    if result > 32 { Ok(()) } else { Err(format!("无法打开编译音频文件夹（Windows 错误 {result}）。")) }
+}
+
+pub(super) fn choose_export_folder(window: &slint::Window) -> Result<Option<PathBuf>, String> {
+    use slint::winit_030::{WinitWindowAccessor, winit::raw_window_handle::{HasWindowHandle, RawWindowHandle}};
+    use std::{ffi::{c_void, OsString}, os::windows::ffi::OsStringExt, ptr};
+
+    #[repr(C)]
+    struct BrowseInfo {
+        owner: *mut c_void,
+        root: *const c_void,
+        display_name: *mut u16,
+        title: *const u16,
+        flags: u32,
+        callback: *const c_void,
+        data: isize,
+        image: i32,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
+        fn SHGetPathFromIDListEx(id: *const c_void, path: *mut u16, len: u32, flags: u32) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, mode: u32) -> i32;
+        fn CoUninitialize();
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+    let owner = window.with_winit_window(|native| {
+        let handle = native.window_handle().ok()?;
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
+        Some(handle.hwnd.get() as *mut c_void)
+    }).flatten().unwrap_or(ptr::null_mut());
+    let initialized = unsafe { CoInitializeEx(ptr::null(), 2) } >= 0;
+    let title: Vec<u16> = "选择批量导出 WAV 的文件夹\0".encode_utf16().collect();
+    let mut display_name = [0u16; 260];
+    let mut info = BrowseInfo {
+        owner, root: ptr::null(), display_name: display_name.as_mut_ptr(), title: title.as_ptr(),
+        flags: if initialized { 0x41 } else { 1 }, callback: ptr::null(), data: 0, image: 0,
+    };
+    let id = unsafe { SHBrowseForFolderW(&mut info) };
+    let result = if id.is_null() {
+        Ok(None)
+    } else {
+        let mut dest = vec![0u16; 32768];
+        let valid = unsafe { SHGetPathFromIDListEx(id, dest.as_mut_ptr(), dest.len() as u32, 0) } != 0;
+        unsafe { CoTaskMemFree(id) };
+        if valid {
+            let len = dest.iter().position(|&ch| ch == 0).unwrap_or(dest.len());
+            Ok(Some(PathBuf::from(OsString::from_wide(&dest[..len]))))
+        } else {
+            Err("无法读取所选导出文件夹。".into())
+        }
+    };
+    if initialized { unsafe { CoUninitialize() }; }
+    result
+}
+
 /// Must run before Slint creates its font collection. Slint includes SLINT_FONT_PATH
 /// in its generic fallback chain; registering a font alone does not put it in that chain.
 /// Use the user's Windows fonts in place, rather than bundling copies of system fonts.

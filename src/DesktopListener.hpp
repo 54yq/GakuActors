@@ -22,12 +22,14 @@ class DesktopListener {
     }
 public:
     ~DesktopListener(){Stop();}
-    bool Start(std::function<std::string(const std::string&)> handler,std::function<void()> disconnected={}) {
+    bool Start(std::function<std::string(const std::string&)> handler,std::function<void()> disconnected={},
+               std::wstring channel=L"GakuActors-v1-") {
         if(worker_.joinable())return true;
         auto descriptor=UserDescriptor();if(!descriptor)return false;
         stopping_=false;
-        try {worker_=std::thread([this,handler=std::move(handler),disconnected=std::move(disconnected),descriptor]{
-            const std::wstring name=L"\\\\.\\pipe\\GakuActors-v1-"+std::to_wstring(GetCurrentProcessId());
+        try {worker_=std::thread([this,handler=std::move(handler),disconnected=std::move(disconnected),
+                                 channel=std::move(channel),descriptor]{
+            const std::wstring name=L"\\\\.\\pipe\\"+channel+std::to_wstring(GetCurrentProcessId());
             SECURITY_ATTRIBUTES sa{sizeof(sa),descriptor,FALSE};
             while(!stopping_) {
                 HANDLE pipe=CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,65536,65536,0,&sa);

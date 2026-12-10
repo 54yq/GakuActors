@@ -91,6 +91,7 @@ class NativeApi {
         std::chrono::steady_clock::time_point started;
     } modelEdit_;
     std::vector<void*> frameRoots_;
+    struct MusicDownload {void* handle{};std::vector<std::string> names;} musicDownload_;
     struct PreLivePending {void* list{},*original{},*replacement{},*fixed{},*task{};bool active{};} preLivePending_;
     int admittedScene_{};
     struct ResourceLease {
@@ -629,6 +630,7 @@ public:
     #include "NativeCamera.inl"
     #include "NativeThumbnail.inl"
     #include "NativeResourceIndex.inl"
+    #include "NativeMusicDownload.inl"
     bool DiagnoseActorManagerRelations() {
         const int scene=PerformanceScene();if(!scene)return false;
         Trace("Diagnostic manager relationships BEGIN (read only; no update or bind)");
@@ -764,7 +766,7 @@ public:
     void Shutdown() {
         // The host may shut down off the Unity thread. Do not invoke Unity or
         // destroy actors here; the process/owning scene handles destruction.
-        creationEnabled_=false;admittedScene_=0;StopResourceScan(false);DropPending(false);DropModelEdit();ClearPreLivePending();owned_.clear();EndFrame();
+        creationEnabled_=false;admittedScene_=0;StopMusicDownload();StopResourceScan(false);DropPending(false);DropModelEdit();ClearPreLivePending();owned_.clear();EndFrame();
     }
 };
 }

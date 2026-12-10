@@ -3,20 +3,23 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path,PathBuf};
 use std::iter::once;
 
-#[link(name="winmm")]
-extern "system" {
-    fn mciSendStringW(command:*const u16,output:*mut u16,capacity:u32,callback:*mut std::ffi::c_void)->u32;
-    fn mciGetErrorStringW(error:u32,text:*mut u16,capacity:u32)->i32;
-}
+use std::sync::mpsc;
+use std::time::Duration;
+use windows::core::{implement, HRESULT, PCWSTR};
+use windows::Win32::Media::MediaFoundation::{
+    IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl, MFPCreateMediaPlayer,
+    MFP_EVENT_HEADER, MFP_EVENT_TYPE, MFP_EVENT_TYPE_MEDIAITEM_SET, MFP_EVENT_TYPE_PLAY,
+    MFP_EVENT_TYPE_PLAYBACK_ENDED, MFP_OPTION_FREE_THREADED_CALLBACK, MFP_POSITIONTYPE_100NS,
+};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToInt64},
+};
+use windows::Win32::System::Variant::VT_I8;
+
 #[link(name="kernel32")]
 extern "system" {fn MoveFileExW(from:*const u16,to:*const u16,flags:u32)->i32;}
 fn wide(s:&std::ffi::OsStr)->Vec<u16>{s.encode_wide().chain(once(0)).collect()}
-fn send(command:&str)->Result<String,String> {
-    let c:Vec<u16>=command.encode_utf16().chain(once(0)).collect();let mut out=[0u16;256];
-    let rc=unsafe{mciSendStringW(c.as_ptr(),out.as_mut_ptr(),out.len() as u32,std::ptr::null_mut())};
-    if rc!=0 {let mut msg=[0u16;256];unsafe{mciGetErrorStringW(rc,msg.as_mut_ptr(),msg.len() as u32)};let len=msg.iter().position(|c|*c==0).unwrap_or(msg.len());return Err(format!("音频播放失败（{rc}）：{}",String::from_utf16_lossy(&msg[..len])));}
-    let len=out.iter().position(|c|*c==0).unwrap_or(out.len());Ok(String::from_utf16_lossy(&out[..len]))
-}
 fn config_path()->Result<PathBuf,String>{Ok(super::music::game_root()?.join("GakuLoader/Configs/gakuactors/music-player.json"))}
 pub fn load_volume()->u32 {
     let Ok(path)=config_path() else{return 100};
@@ -41,30 +44,189 @@ fn save_setting(key:&str,value:serde_json::Value)->Result<(),String>{
     }
     Ok(())
 }
-pub struct Player {pub open:bool,pub paused:bool,pub volume:u32,pub length:u32,pub path:Option<PathBuf>}
-impl Player {
-    pub fn new()->Self{Self{open:false,paused:false,volume:load_volume(),length:0,path:None}}
-    pub fn set_volume(&mut self,value:u32)->Result<(),String>{
-        let value=value.min(100);if self.open{send(&format!("setaudio gaku_library_preview volume to {}",value*10))?;}
-        self.volume=value;Ok(())
+#[implement(IMFPMediaPlayerCallback)]
+struct PreviewEvents(mpsc::Sender<(MFP_EVENT_TYPE, HRESULT)>);
+
+impl IMFPMediaPlayerCallback_Impl for PreviewEvents_Impl {
+    fn OnMediaPlayerEvent(&self, header: *const MFP_EVENT_HEADER) {
+        // Media Foundation owns the event and keeps it valid during this callback.
+        if let Some(event) = unsafe { header.as_ref() } {
+            let _ = self.0.send((event.eEventType, event.hrEvent));
+        }
     }
-    pub fn open_and_play(&mut self,path:&Path)->Result<(),String>{
-        self.stop()?;let path_string=path.to_string_lossy();if path_string.contains('"'){return Err("音频路径无效".into());}
-        send(&format!("open \"{}\" type mpegvideo alias gaku_library_preview",path_string))?;
-        self.open=true;self.path=Some(path.to_path_buf());
-        let result=(|| {send("set gaku_library_preview time format milliseconds")?;
-            // Do not play if independent volume cannot be applied.
-            send(&format!("setaudio gaku_library_preview volume to {}",self.volume*10))?;
-            self.length=send("status gaku_library_preview length")?.trim().parse().map_err(|_|"无法读取试听时长".to_string())?;
-            send("play gaku_library_preview from 0")?;self.paused=false;Ok(())})();
-        if result.is_err(){let _=self.stop();}result
-    }
-    pub fn toggle_pause(&mut self)->Result<(),String>{if !self.open{return Ok(())};if self.paused {let at=self.position().unwrap_or(0);send(&format!("play gaku_library_preview from {at}"))?;}else{send("pause gaku_library_preview")?;}self.paused=!self.paused;Ok(())}
-    pub fn seek(&mut self,ms:u32)->Result<(),String>{if !self.open{return Ok(())};let at=ms.min(self.length.saturating_sub(1));
-        if self.paused{send(&format!("seek gaku_library_preview to {at}"))?;}else{send(&format!("play gaku_library_preview from {at}"))?;}Ok(())}
-    pub fn position(&self)->Option<u32>{if !self.open{return None;}send("status gaku_library_preview position").ok()?.trim().parse().ok()}
-    pub fn finished(&self)->bool {self.open && !self.paused && send("status gaku_library_preview mode").is_ok_and(|m|m.trim()=="stopped") && self.position().is_some_and(|p|p>=self.length.saturating_sub(500))}
-    pub fn stop(&mut self)->Result<(),String>{if self.open{send("close gaku_library_preview")?;self.open=false;self.paused=false;self.length=0;}
-        if let Some(path)=self.path.take(){let _=std::fs::remove_file(path);}Ok(())}
 }
-impl Drop for Player {fn drop(&mut self){let _=self.stop();}}
+
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn enter() -> Result<Self, String> {
+        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // The thread may already have a COM apartment with a different model.
+        if result.0 as u32 == 0x80010106 { return Ok(Self(false)); }
+        result.ok().map_err(playback_error)?;
+        Ok(Self(true))
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 { unsafe { CoUninitialize(); } }
+    }
+}
+
+fn playback_error(error: windows::core::Error) -> String {
+    format!("Windows 音频播放失败：{error}")
+}
+
+struct MediaPlayback {
+    player: IMFPMediaPlayer,
+    events: mpsc::Receiver<(MFP_EVENT_TYPE, HRESULT)>,
+    _apartment: ComApartment,
+}
+
+impl MediaPlayback {
+    fn open(path: &Path, volume: u32) -> Result<(Self, u32), String> {
+        let apartment = ComApartment::enter()?;
+        let (sender, events) = mpsc::channel();
+        let callback: IMFPMediaPlayerCallback = PreviewEvents(sender).into();
+        let url = wide(path.as_os_str());
+        let mut player = None;
+        unsafe {
+            MFPCreateMediaPlayer(PCWSTR(url.as_ptr()), false, MFP_OPTION_FREE_THREADED_CALLBACK,
+                &callback, None, Some(&mut player)).map_err(playback_error)?;
+        }
+        let media = Self {
+            player: player.ok_or("Windows 没有创建音频播放器。")?,
+            events,
+            _apartment: apartment,
+        };
+        media.wait_for(MFP_EVENT_TYPE_MEDIAITEM_SET)?;
+        let length = unsafe { media.player.GetDuration(&MFP_POSITIONTYPE_100NS) };
+        let length = media_time(length.map_err(playback_error)?)?;
+        media.set_volume(volume)?;
+        unsafe { media.player.Play().map_err(playback_error)?; }
+        media.wait_for(MFP_EVENT_TYPE_PLAY)?;
+        Ok((media, length))
+    }
+
+    fn wait_for(&self, expected: MFP_EVENT_TYPE) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while let Ok((event, status)) = self.events.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            status.ok().map_err(playback_error)?;
+            if event == expected { return Ok(()); }
+        }
+        Err("等待 Windows 音频播放器超时。".into())
+    }
+
+    fn set_volume(&self, value: u32) -> Result<(), String> {
+        unsafe { self.player.SetVolume(value as f32 / 100.0).map_err(playback_error) }
+    }
+}
+
+impl Drop for MediaPlayback {
+    fn drop(&mut self) {
+        let _ = unsafe { self.player.Shutdown() };
+    }
+}
+
+fn media_time(mut value: PROPVARIANT) -> Result<u32, String> {
+    let ticks = unsafe { PropVariantToInt64(&value) };
+    let _ = unsafe { PropVariantClear(&mut value) };
+    Ok((ticks.map_err(playback_error)?.max(0) / 10_000).min(u32::MAX as i64) as u32)
+}
+
+pub struct Player {
+    pub open: bool,
+    pub paused: bool,
+    pub volume: u32,
+    pub length: u32,
+    path: Option<PathBuf>,
+    media: Option<MediaPlayback>,
+}
+
+impl Player {
+    pub fn new() -> Self {
+        Self { open: false, paused: false, volume: load_volume(), length: 0, path: None, media: None }
+    }
+
+    pub fn set_volume(&mut self, value: u32) -> Result<(), String> {
+        let value = value.min(100);
+        if let Some(media) = &self.media { media.set_volume(value)?; }
+        self.volume = value;
+        Ok(())
+    }
+
+    pub fn open_and_play(&mut self, path: &Path) -> Result<(), String> {
+        self.stop()?;
+        let (media, length) = MediaPlayback::open(path, self.volume)?;
+        self.media = Some(media);
+        self.path = Some(path.to_path_buf());
+        self.open = true;
+        self.length = length;
+        Ok(())
+    }
+
+    pub fn toggle_pause(&mut self) -> Result<(), String> {
+        let Some(media) = &self.media else { return Ok(()); };
+        unsafe {
+            if self.paused { media.player.Play() } else { media.player.Pause() }
+        }.map_err(playback_error)?;
+        self.paused = !self.paused;
+        Ok(())
+    }
+
+    pub fn seek(&mut self, ms: u32) -> Result<(), String> {
+        let Some(media) = &self.media else { return Ok(()); };
+        let ticks = i64::from(ms.min(self.length.saturating_sub(1))) * 10_000;
+        let mut target = PROPVARIANT::default();
+        let value = unsafe { &mut *target.Anonymous.Anonymous };
+        value.vt = VT_I8;
+        value.Anonymous.hVal = ticks;
+        unsafe { media.player.SetPosition(&MFP_POSITIONTYPE_100NS, &target) }.map_err(playback_error)
+    }
+
+    pub fn position(&self) -> Option<u32> {
+        let media = self.media.as_ref()?;
+        media_time(unsafe { media.player.GetPosition(&MFP_POSITIONTYPE_100NS) }.ok()?).ok()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.media.as_ref().is_some_and(|media| media.events.try_iter()
+            .any(|(event, _)| event == MFP_EVENT_TYPE_PLAYBACK_ENDED))
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        drop(self.media.take());
+        self.open = false;
+        self.paused = false;
+        self.length = 0;
+        if let Some(path) = self.path.take() { let _ = std::fs::remove_file(path); }
+        Ok(())
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) { let _ = self.stop(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_plays_verified_mp3_when_fixture_is_provided() {
+        let Some(path) = std::env::var_os("GAKUACTORS_TEST_MP3") else { return; };
+        let path = Path::new(&path);
+        let (media, length) = MediaPlayback::open(path, 0).unwrap();
+        assert!(length > 1_000);
+        std::thread::sleep(Duration::from_millis(300));
+        let position = unsafe { media.player.GetPosition(&MFP_POSITIONTYPE_100NS) }.unwrap();
+        assert!(media_time(position).unwrap() > 0);
+        unsafe { media.player.Pause().unwrap(); }
+        let mut player = Player { open: true, paused: true, volume: 0, length, path: None, media: Some(media) };
+        player.seek(1_000).unwrap();
+        player.toggle_pause().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(player.position().unwrap() >= 1_000);
+    }
+}

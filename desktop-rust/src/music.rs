@@ -1,26 +1,26 @@
-//! Local Octo music index and WAV export. Never writes to the game cache.
+//! Local Octo music index, verified downloads and WAV export.
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use serde_json::Value;
 
 pub(crate) const SCRIPT: &str = include_str!("music_catalog.py");
 const NO_WINDOW: u32 = 0x08000000;
 
-pub(crate) fn python() -> Result<PathBuf,String> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() { candidates.push(dir.join("runtime/python.exe")); }
+fn desktop_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位桌面程序：{e}"))?;
+    exe.parent().map(Path::to_path_buf).ok_or_else(|| "无法定位桌面程序目录。".into())
+}
+
+pub(crate) fn python_command() -> Result<Command, String> {
+    let python = desktop_dir()?.join("runtime/python.exe");
+    if !python.is_file() {
+        return Err("缺少随包的 runtime/python.exe，请完整解压 GakuActors 桌面包。".into());
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        candidates.push(PathBuf::from(home).join("anaconda3/python.exe"));
-    }
-    candidates.push(PathBuf::from("python"));
-    for p in candidates {
-        if Command::new(&p).args(["-c", "import Crypto.Cipher.AES"]).creation_flags(NO_WINDOW)
-            .output().is_ok_and(|o| o.status.success()) { return Ok(p); }
-    }
-    Err("找不到带 PyCryptodome 的 Python，无法解析乐库。".into())
+    let mut command = Command::new(python);
+    command.args(["-I", "-B", "-X", "utf8"]).creation_flags(NO_WINDOW);
+    Ok(command)
 }
 
 fn resolve_game_path(exe_dir: &Path, path: &Path) -> Result<PathBuf,String> {
@@ -48,13 +48,9 @@ pub fn game_root() -> Result<PathBuf,String> {
 }
 
 fn run_at(root: &Path, args: &[&std::ffi::OsStr]) -> Result<String,String> {
-    let python = python()?;
-    let mut cmd=Command::new(python);
-    cmd.arg("-c").arg(SCRIPT);
-    cmd.arg("--game").arg(root).args(args).env("PYTHONIOENCODING", "utf-8").creation_flags(NO_WINDOW);
-    if let Some(deps)=std::env::current_exe().ok().and_then(|p|p.parent().map(|v|v.join("GakuActors.Desktop.deps"))).filter(|p|p.is_dir()) {
-        cmd.env("PYTHONPATH",deps);
-    }
+    let mut cmd = python_command()?;
+    let decoder = desktop_dir()?.join("GakuActors.Vgmstream/vgmstream-cli.exe");
+    cmd.arg("-c").arg(SCRIPT).arg("--game").arg(root).arg("--decoder").arg(decoder).args(args);
     let output=cmd.output().map_err(|e| format!("无法启动音频工具：{e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -64,44 +60,117 @@ fn run_at(root: &Path, args: &[&std::ffi::OsStr]) -> Result<String,String> {
 }
 
 pub fn scan() -> Result<Vec<Value>,String> {
-    scan_at(&game_root()?)
+    let root = game_root()?;
+    let args = ["--json".as_ref(), "-".as_ref(), "--refresh-compiled".as_ref()];
+    let mut songs = scan_catalog(&root, &args)?;
+    let mut fetched = false;
+    for song in &mut songs {
+        if song["cache_update_needs_download"] != true { continue; }
+        let Some(name) = song["name"].as_str() else { continue };
+        match download_at(&root, name) {
+            Ok(()) => fetched = true,
+            Err(error) => {song["cache_update_error"] = error.into();break;}
+        }
+    }
+    if fetched { scan_catalog(&root, &args) } else { Ok(songs) }
 }
 
 pub fn scan_at(root: &Path) -> Result<Vec<Value>,String> {
-    let data = run_at(root, &["--json".as_ref(), "-".as_ref()])?;
+    scan_catalog(root, &["--json".as_ref(), "-".as_ref()])
+}
+
+fn scan_catalog(root: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<Value>, String> {
+    let data = run_at(root, args)?;
     let catalog: Value = serde_json::from_str(&data).map_err(|e| format!("清单格式错误：{e}"))?;
     let mut songs=catalog["songs"].as_array().cloned().ok_or("清单缺少歌曲列表")?;
-    let cached_tracks = compiled_track_counts(root);
-    for song in &mut songs {
-        if let Some(count) = song["md5"].as_str().and_then(|digest| cached_tracks.get(digest)) {
-            song["track_count"] = (*count).into();
-        }
-        refresh_at(root,song);
-    }
+    refresh_many_at(root, &mut songs);
     Ok(songs)
 }
 fn valid_digest(digest:&str)->bool {digest.len()==32 && digest.bytes().all(|b|b.is_ascii_hexdigit())}
 fn raw_path(root:&Path,digest:&str)->PathBuf {root.join("GakuLoader/Cache/gakuactors/music").join(digest)}
-fn preview_path(root: &Path, digest: &str, track: usize) -> PathBuf {
+fn legacy_preview_path(root: &Path, digest: &str, track: usize) -> PathBuf {
     let filename = if track <= 1 { format!("{digest}.wav") } else { format!("{digest}-track-{track}.wav") };
-    root.join("GakuLoader/Cache/gakuactors/music-preview-v1").join(filename)
+    compiled_directory(root).join(filename)
 }
 
-fn compiled_track_counts(root: &Path) -> std::collections::HashMap<String, usize> {
-    let dir = root.join("GakuLoader/Cache/gakuactors/music-preview-v1");
-    let mut counts = std::collections::HashMap::new();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let filename = entry.file_name();
-        let Some((digest, number)) = filename.to_str()
-            .and_then(|name| name.strip_suffix(".wav"))
-            .and_then(|name| name.split_once("-track-")) else { continue };
-        let Ok(track) = number.parse::<usize>() else { continue };
-        if valid_digest(digest) && (2..=4096).contains(&track) && valid_wav(&entry.path()) {
-            let highest = counts.entry(digest.to_owned()).or_insert(0);
-            *highest = track.max(*highest);
+pub(crate) fn preview_path(root: &Path, digest: &str, track: usize) -> PathBuf {
+    let dir = compiled_directory(root);
+    let legacy = legacy_preview_path(root, digest, track);
+    if valid_wav(&legacy) { return legacy; }
+    let suffix = format!(" [{}].wav", legacy.file_stem().unwrap_or_default().to_string_lossy());
+    std::fs::read_dir(&dir).into_iter().flatten().flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
+        .map(|entry| entry.path()).filter(|path| valid_wav(path)).min().unwrap_or(legacy)
+}
+
+pub(crate) fn compiled_directory(root: &Path) -> PathBuf {
+    root.join(r"GakuLoader\Cache\gakuactors\music-preview-v1")
+}
+
+pub(crate) fn compiled_folder_for_shell(root: &Path) -> Result<PathBuf, String> {
+    let directory = compiled_directory(root);
+    std::path::absolute(directory).map_err(|error| format!("无法解析编译音频文件夹：{error}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CompiledFile {
+    pub track: usize,
+    pub bytes: u64,
+    pub modified: u64,
+}
+
+pub(crate) fn compiled_file(path: &Path, track: usize) -> Option<CompiledFile> {
+    let info = std::fs::symlink_metadata(path).ok()?;
+    if !info.file_type().is_file() || !valid_wav(path) { return None; }
+    let modified = info.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(CompiledFile { track, bytes: info.len(), modified: modified.as_nanos().try_into().ok()? })
+}
+
+pub(crate) fn compiled_tracks(song: &Value) -> impl Iterator<Item = CompiledFile> + '_ {
+    song["compiled_files"].as_array().into_iter().flatten()
+        .filter_map(|file| Some(CompiledFile {
+            track: usize::try_from(file["track"].as_u64()?).ok()?,
+            bytes: file["bytes"].as_u64()?,
+            modified: file["modified"].as_u64()?,
+        }))
+}
+
+fn refresh_many_at(root: &Path, songs: &mut [Value]) {
+    let mut files: std::collections::HashMap<String, Vec<CompiledFile>> = Default::default();
+    for entry in std::fs::read_dir(compiled_directory(root)).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".wav")) else { continue };
+        let identity = stem.rsplit_once(" [").and_then(|(_, tail)| tail.strip_suffix(']')).unwrap_or(stem);
+        let (digest, track) = match identity.split_once("-track-") {
+            Some((digest, number)) => match number.parse::<usize>() {
+                Ok(track) if (2..=4096).contains(&track) && track.to_string() == number => (digest, track),
+                _ => continue,
+            },
+            None => (identity, 1),
+        };
+        if valid_digest(digest) {
+            if let Some(file) = compiled_file(&entry.path(), track) {
+                files.entry(digest.to_owned()).or_default().push(file);
+            }
         }
     }
-    counts
+    for tracks in files.values_mut() { tracks.sort_unstable_by_key(|file| file.track); }
+    for song in songs {
+        let tracks = song["md5"].as_str().and_then(|digest| files.get(digest));
+        if let Some(highest) = tracks.and_then(|tracks| tracks.last()) {
+            song["track_count"] = highest.track.max(track_count(song)).into();
+        }
+        refresh_at(root, song);
+        song["compiled"] = tracks.is_some_and(|files| files.iter().any(|file|
+            file.track == selected_track(song).max(1))).into();
+        song["compiled_files"] = Value::Array(tracks.into_iter().flatten().map(|file|
+            serde_json::json!({"track": file.track, "bytes": file.bytes, "modified": file.modified})
+        ).collect());
+    }
+}
+
+pub(crate) fn refresh_many(songs: &mut [Value]) {
+    if let Ok(root) = game_root() { refresh_many_at(&root, songs); }
 }
 
 fn awb_track_count(path: &Path) -> Option<usize> {
@@ -125,7 +194,10 @@ pub fn refresh_at(root:&Path,song:&mut Value) {
     let digest=song["md5"].as_str().unwrap_or("");
     let raw = raw_path(root, digest);
     let own=valid_digest(digest) && raw.is_file();
-    let game_file=song["game_path"].as_str().filter(|p|!p.is_empty()).map(Path::new).filter(|p|p.is_file());
+    let game_file = ["game_path", "game_flat_path"].into_iter().map(|key| &song[key])
+        .chain(song["game_peer_paths"].as_array().into_iter().flatten())
+        .filter_map(|value| value.as_str().filter(|p| !p.is_empty()).map(Path::new))
+        .find(|p| p.is_file());
     let game=game_file.is_some();
     let count = if song["kind"] == "live" {
         1
@@ -134,11 +206,114 @@ pub fn refresh_at(root:&Path,song:&mut Value) {
     };
     song["track_count"] = count.into();
     let digest=song["md5"].as_str().unwrap_or("");
-    let compiled=valid_digest(digest) && valid_wav(&preview_path(root, digest, selected_track(song)));
+    let compiled=valid_digest(digest) && valid_wav(&legacy_preview_path(root, digest, selected_track(song)));
+    let registered = |path: &Value, size: &Value| path.as_str().zip(size.as_u64()).is_some_and(|(path,size)| {
+        let path = Path::new(path);
+        std::fs::metadata(path).is_ok_and(|info| info.is_file() && info.len() == size) &&
+            std::fs::metadata(path.with_file_name(".meta")).is_ok_and(|info| info.is_file() && info.len() == 8)
+    });
+    song["native_cached"] = (registered(&song["game_path"],&song["size"]) &&
+        (song["acb_game_path"].is_null() || registered(&song["acb_game_path"],&song["acb_size"]))).into();
+    song["player_mp3_cached"] = song["player_mp3_paths"].as_array().is_some_and(|paths|
+        paths.iter().any(|path| registered(path,&song["player_mp3_size"]))
+    ).into();
     song["cached"]=Value::Bool(own||game);song["own_cached"]=Value::Bool(own);song["game_cached"]=Value::Bool(game);song["compiled"]=Value::Bool(compiled);
 }
 pub fn refresh(song:&mut Value){if let Ok(root)=game_root(){refresh_at(&root,song);}}
-pub fn download(name:&str)->Result<(),String>{run_at(&game_root()?, &["--download".as_ref(),name.as_ref()])?;Ok(())}
+pub fn download(name:&str)->Result<(),String>{download_at(&game_root()?,name)}
+
+pub(crate) fn download_at(root: &Path, name: &str) -> Result<(), String> {
+    let connection = match super::pipe::Client::connect_music(root) {
+        Ok(connection) => connection,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let result = run_at(root, &["--download-offline".as_ref(), name.as_ref()]);
+            if result.as_ref().is_err_and(|error| error.contains("OCTO_GAME_STARTED")) {
+                let connection = super::pipe::Client::connect_music(root)
+                    .map_err(|error| format!("游戏已启动，请进入主页后重试：{error}"))?;
+                return download_native(root, name, connection);
+            }
+            return result.map(|_| ());
+        }
+        Err(error) => return Err(format!("无法连接游戏原生缓存服务，请进入游戏主页并确认 Actors 插件已更新：{error}")),
+    };
+    download_native(root, name, connection)
+}
+
+fn download_native(root: &Path, name: &str, connection: super::pipe::Client) -> Result<(), String> {
+    music_cache_request(connection, name, "download")?;
+    // Octo writes the metadata asynchronously. Verify both the bytes and its
+    // metadata before publishing success to the desktop window.
+    for attempt in 0..5 {
+        match run_at(root, &["--verify-native".as_ref(), name.as_ref()]) {
+            Ok(_) => return Ok(()),
+            Err(error) if attempt == 4 || !error.contains("尚未落盘") => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(300)),
+        }
+    }
+    unreachable!()
+}
+
+pub fn delete_mp3(name: &str, digest: &str) -> Result<(), String> {
+    let root = game_root()?;
+    let args = ["--mp3-path".as_ref(), name.as_ref(), "--expect-md5".as_ref(), digest.as_ref()];
+    if run_at(&root, &args)?.trim().is_empty() { return Ok(()); }
+    let connection = super::pipe::Client::connect_music(&root).map_err(|error| {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => "游戏未启动。请先启动游戏并进入主页，再删除 MP3 缓存。".into(),
+            std::io::ErrorKind::NotConnected => "游戏已启动，但 Actors 插件尚未连接。请进入游戏主页后重试。".into(),
+            std::io::ErrorKind::PermissionDenied => "乐库无法访问游戏进程。请用相同的权限级别运行游戏和乐库，再重试。".into(),
+            _ => format!("无法连接游戏的 MP3 缓存服务：{error}"),
+        }
+    })?;
+    music_cache_request(connection, name, "delete-mp3")?;
+    if run_at(&root, &args)?.trim().is_empty() { Ok(()) }
+    else { Err("删除后仍检测到 MP3 缓存，请刷新后重试。".into()) }
+}
+
+fn music_cache_request(mut connection: super::pipe::Client, name: &str, action: &str) -> Result<(), String> {
+    let mut reply = connection.request(&serde_json::json!({"version":1,"action":action,"song":name}))
+        .map_err(|error| format!("无法提交游戏音频缓存请求：{error}"))?;
+    let ticket = reply["ticket"].as_u64().ok_or_else(||
+        reply["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("游戏未接受原生缓存请求").to_owned())?;
+    let deadline = Instant::now() + Duration::from_secs(165);
+    loop {
+        match reply["status"].as_str() {
+            Some("complete") => break,
+            Some("queued" | "running") => {}
+            _ => return Err(reply["error"].as_str().filter(|e| !e.is_empty())
+                .unwrap_or("游戏原生缓存操作失败").to_owned()),
+        }
+        if Instant::now() >= deadline { return Err("等待游戏缓存操作超时。".into()); }
+        std::thread::sleep(Duration::from_millis(300));
+        reply = connection.request(&serde_json::json!({"version":1,"action":"status","ticket":ticket}))
+            .map_err(|error| format!("游戏原生缓存连接已中断：{error}"))?;
+    }
+    Ok(())
+}
+pub fn prepare_mp3_preview(name: &str, digest: &str, output: &Path) -> Result<(), String> {
+    let root = game_root()?;
+    let args = ["--mp3-path".as_ref(), name.as_ref(), "--expect-md5".as_ref(), digest.as_ref()];
+    let mut source = run_at(&root, &args)?;
+    if source.trim().is_empty() {
+        download_at(&root, name)?;
+        source = run_at(&root, &args)?;
+    }
+    if source.trim().is_empty() { return Err("游戏 MP3 缓存校验失败，请刷新后重试。".into()); }
+    copy_audio(Path::new(source.trim()), output)
+}
+
+fn copy_audio(source: &Path, output: &Path) -> Result<(), String> {
+    let mut input = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(output)
+        .map_err(|error| format!("无法创建音频文件：{error}"))?;
+    if let Err(error) = std::io::copy(&mut input, &mut target) {
+        drop(target);
+        let _ = std::fs::remove_file(output);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 pub fn remove_raw(digest:&str)->Result<(),String>{
     remove_raw_at(&game_root()?,digest)
 }
@@ -155,18 +330,16 @@ pub fn prepare_preview(name: &str, digest: &str, output: &Path) -> Result<(),Str
 pub fn prepare_track_preview(name: &str, digest: &str, track: usize, output: &Path) -> Result<(),String> {
     let root = game_root()?;
     if !valid_digest(digest) {
-        return export_track_at(&root, name, track, output);
+        return export_track_at(&root, name, track, output, None).map(|_| ());
     }
     let cache=preview_path(&root, digest, track);
     let dir=cache.parent().expect("preview cache parent");
     if valid_wav(&cache) {
-        let mut input=std::fs::File::open(&cache).map_err(|e|e.to_string())?;
-        let mut target=std::fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(|e|format!("无法创建音频文件：{e}"))?;
-        if let Err(e)=std::io::copy(&mut input,&mut target) {drop(target);let _=std::fs::remove_file(output);return Err(e.to_string());}
-        return Ok(());
+        return copy_audio(&cache, output);
     }
     if cache.exists() && !valid_wav(&cache) {let _=std::fs::remove_file(&cache);}
-    export_track_at(&root,name,track,output)?;
+    let filename = export_track_at(&root,name,track,output,Some(digest))?;
+    let cache = dir.join(filename);
     if std::fs::create_dir_all(dir).is_ok() {
         let temp=dir.join(format!("{digest}-{}-{}.tmp",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         if std::fs::copy(output,&temp).is_ok() {let _=std::fs::rename(&temp,&cache);}
@@ -204,28 +377,42 @@ fn valid_wav(path:&Path)->bool {
 }
 
 pub fn export_at(root: &Path, name: &str, output: &Path) -> Result<(),String> {
-    export_track_at(root, name, 0, output)
+    export_track_at(root, name, 0, output, None).map(|_| ())
 }
 
-fn export_track_at(root: &Path, name: &str, track: usize, output: &Path) -> Result<(),String> {
+fn export_track_at(root: &Path, name: &str, track: usize, output: &Path, expected: Option<&str>) -> Result<String,String> {
+    if output.exists() { return Err("目标音频文件已存在。".into()); }
+    let mut source = vec![std::ffi::OsStr::new("--source-status"), std::ffi::OsStr::new(name)];
+    if let Some(digest) = expected {
+        source.extend([std::ffi::OsStr::new("--expect-md5"), std::ffi::OsStr::new(digest)]);
+    }
+    if run_at(root, &source)?.trim() == "missing" { download_at(root, name)?; }
     let mut args = vec!["--filter".as_ref(), name.as_ref(), "--export".as_ref(), name.as_ref(),
         "--output".as_ref(), output.as_os_str()];
     let track_number = track.to_string();
     if track != 0 {
         args.extend([std::ffi::OsStr::new("--track"), std::ffi::OsStr::new(&track_number)]);
     }
-    run_at(root, &args)?;
-    Ok(())
+    if let Some(digest) = expected {
+        args.extend([std::ffi::OsStr::new("--expect-md5"), std::ffi::OsStr::new(digest)]);
+    }
+    let reply = run_at(root, &args)?;
+    reply.lines().find_map(|line| line.strip_prefix("compiled-name: "))
+        .filter(|name| !name.contains(['/', '\\', ':']) && name.ends_with(".wav"))
+        .map(str::to_owned).ok_or_else(|| "音频工具未返回编译文件名。".into())
 }
 
 #[cfg(test)] mod tests {
     use super::*;
     #[test] fn relative_game_path_tracks_the_executable_after_move() {
-        for game in [r"C:\Old Location\Game", r"D:\Moved Game"] {
+        for game in [r"C:\Old Location\Game", r"D:\Moved Game", r"G:\中文 路径\游戏"] {
             let root=PathBuf::from(game);
             let resolved=resolve_game_path(&root.join("GakuActors"),Path::new("..")).unwrap();
             assert_eq!(resolved,root);
             assert_eq!(resolve_game_path(&root.join("GakuActors"),&root).unwrap(),root);
+            let folder = compiled_folder_for_shell(&resolved).unwrap();
+            assert_eq!(folder, root.join(r"GakuLoader\Cache\gakuactors\music-preview-v1"));
+            assert!(!folder.to_string_lossy().contains('/'));
         }
     }
     #[test] fn cache_states_and_deletion_are_independent() {
@@ -242,5 +429,39 @@ fn export_track_at(root: &Path, name: &str, track: usize, output: &Path) -> Resu
         assert!(remove_raw_at(&root,"../escape").is_err());assert!(game.is_file());
         std::fs::remove_file(&wav).unwrap();refresh_at(&root,&mut song);assert_eq!(song["compiled"],false);assert_eq!(song["cached"],true);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test] fn named_wav_is_discoverable_by_hash_and_track() {
+        let root = std::env::temp_dir().join(format!("actors-named-wave-{}", std::process::id()));
+        let directory = compiled_directory(&root);
+        std::fs::create_dir_all(&directory).unwrap();
+        let digest = "0123456789abcdef0123456789abcdef";
+        let path = directory.join(format!("姬崎莉波 - marble heart (游戏版 · 音轨 2) [{digest}-track-2].wav"));
+        std::fs::write(&path, b"RIFF\x04\x00\x00\x00WAVE").unwrap();
+        let mut songs = [serde_json::json!({"md5":digest,"track":2})];
+        refresh_many_at(&root, &mut songs);
+        assert_eq!(preview_path(&root, digest, 2), path);
+        assert_eq!(songs[0]["compiled"], true);
+        assert_eq!(compiled_tracks(&songs[0]).next().unwrap().track, 2);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test] fn game_player_mp3_does_not_mark_the_awb_as_cached() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("gaku-music-mp3-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mp3 = root.join("preview.mp3");
+        std::fs::write(&mp3, b"ID3").unwrap();
+        std::fs::write(root.join(".meta"), [0; 8]).unwrap();
+        let mut song = serde_json::json!({
+            "md5":"0123456789abcdef0123456789abcdef", "game_path":root.join("missing.awb"),
+            "size":42, "player_mp3_paths":[mp3], "player_mp3_size":3
+        });
+        refresh_at(&root, &mut song);
+        assert_eq!(song["player_mp3_cached"],true);
+        assert_eq!(song["game_cached"],false);
+        assert_eq!(song["cached"],false);
+        assert_eq!(song["native_cached"],false);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -36,11 +36,19 @@ struct State {
     GakuDesktopUiService desktop{};GakuDesktopWindowService window{};GakuHotkeyService hotkeys{};
     GakuHookService hooks{};GakuMainThreadService mainThread{};StageLoadHook stageHook;PreLiveLoadHook preLiveHook;
     GakuPathsV1 paths{};NativeApi native;PresetStore store;ActorUi ui;UiSnapshot snapshot;FreeCamera freeCamera;
-    DesktopListener desktopListener;
+    DesktopListener desktopListener,musicListener;
     std::string thumbnailId,thumbnailData,thumbnailStatus,thumbnailHeadData,thumbnailHeadStatus;
     std::string legacyThumbnailId,legacyThumbnailData,legacyThumbnailStatus,legacyHeadData,legacyHeadStatus;
     uint64_t legacyThumbnailRevision{};
     std::mutex mutex;std::deque<Command> commands;
+    struct MusicRequest {
+        uint64_t ticket{};
+        std::string song,status,error;
+        std::chrono::steady_clock::time_point started;
+        bool deleteMp3{};
+    };
+    std::deque<MusicRequest> musicRequests;
+    uint64_t nextMusicTicket{};
     std::optional<bool> panelCameraRequest;
     bool panelCameraProcessing{};
     std::atomic<uint64_t> motionAssetRequest{};
@@ -217,6 +225,85 @@ static std::string DesktopMessage(State& s,const std::string& request) {
         return result.dump();
     } catch(...) {return {};}
 }
+static bool IsMusicResource(const std::string& name) {
+    if(name.empty()||name.size()>160)return false;
+    const bool characters=std::all_of(name.begin(),name.end(),[](unsigned char c){
+        return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.';
+    });
+    if(!characters||name.find("..")!=std::string::npos)return false;
+    if(name.starts_with("sud_music_live_"))return name.find('.')==std::string::npos;
+    return (name.starts_with("sud_music")||name.starts_with("sud_bgm_"))&&(name.ends_with(".awb")||name.ends_with(".mp3"))&&
+           name.find('.')==name.size()-4;
+}
+static std::string DesktopMusicMessage(State& s,const std::string& input) {
+    try {
+        const auto request=Json::parse(input,nullptr,false);
+        if(!request.is_object()||request.value("version",0)!=1)return {};
+        const auto action=request.value("action",std::string{});
+        auto failure=[](const char* error){return Json{{"version",1},{"error",error}}.dump();};
+        auto reply=[](const State::MusicRequest& value){
+            return Json{{"version",1},{"ticket",value.ticket},{"status",value.status},{"error",value.error}}.dump();
+        };
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if(s.stopped)return failure("游戏插件正在退出");
+        if(action=="status"){
+            if(!request.contains("ticket")||!request["ticket"].is_number_unsigned())return failure("音乐下载请求编号无效");
+            const auto ticket=request["ticket"].get<uint64_t>();
+            for(const auto& job:s.musicRequests)if(job.ticket==ticket)return reply(job);
+            return failure("原生音频下载请求已过期");
+        }
+        const bool deleteMp3=action=="delete-mp3";
+        if(action!="download"&&!deleteMp3)return failure("未知音乐缓存操作");
+        const auto song=request.value("song",std::string{});
+        if(!IsMusicResource(song)||(deleteMp3&&!song.ends_with(".mp3")))return failure("音频资源名无效");
+        if(!s.musicRequests.empty()){
+            const auto& previous=s.musicRequests.back();
+            if(previous.status=="queued"||previous.status=="running"){
+                if(previous.song==song&&previous.deleteMp3==deleteMp3)return reply(previous);
+                return failure("游戏正在处理另一项音频缓存操作，请稍后重试");
+            }
+        }
+        if(s.musicRequests.size()>=16)s.musicRequests.pop_front();
+        s.musicRequests.push_back({++s.nextMusicTicket,song,"queued",{},std::chrono::steady_clock::now(),deleteMp3});
+        return reply(s.musicRequests.back());
+    }catch(...){return {};}
+}
+
+static void TickMusicDownload(State& s) {
+    State::MusicRequest job;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if(s.musicRequests.empty())return;
+        const auto& current=s.musicRequests.back();
+        if(current.status!="queued"&&current.status!="running")return;
+        job=current;
+    }
+    const auto age=std::chrono::steady_clock::now()-job.started;
+    try {
+        if(job.status=="queued"){
+            if(!s.ready.load(std::memory_order_acquire)||!s.native.MusicDownloadReady()){
+                if(age<std::chrono::seconds(24))return;
+                throw std::runtime_error("游戏 Octo 尚未就绪，请先进入游戏主页");
+            }
+            if(job.deleteMp3){
+                s.native.DeleteMusicMp3(job.song);
+                job.status="complete";
+            }else{
+                job.status=s.native.BeginMusicDownload(job.song)?"complete":"running";
+            }
+        }else if(s.native.PollMusicDownload()){
+            job.status="complete";
+        }else if(age>std::chrono::seconds(150)){
+            throw std::runtime_error("等待游戏 Octo 下载超时");
+        }else return;
+    }catch(const std::exception& error){
+        s.native.StopMusicDownload();job.status="failed";job.error=error.what();
+        Log(s,"Octo music cache operation failed: "+job.song+" "+job.error,GAKU_LOG_WARNING);
+    }
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if(!s.musicRequests.empty()&&s.musicRequests.back().ticket==job.ticket)
+        s.musicRequests.back()=std::move(job);
+}
 static std::string DesktopSessionMessage(State& s,bool& resourceSession,const std::string& input) {
     auto result=DesktopMessage(s,input);
     const auto request=Json::parse(input,nullptr,false),reply=Json::parse(result,nullptr,false);
@@ -275,6 +362,8 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     auto desktopResources=std::make_shared<bool>(false);
     if(!s.desktopListener.Start([&s,desktopResources](const std::string& input){return DesktopSessionMessage(s,*desktopResources,input);},
         [&s,desktopResources]{DesktopSessionDisconnected(s,*desktopResources);}))Log(s,"独立窗口连接服务不可用",GAKU_LOG_WARNING);
+    if(!s.musicListener.Start([&s](const std::string& input){return DesktopMusicMessage(s,input);},{},L"GakuActors-Music-v1-"))
+        Log(s,"乐库原生下载连接服务不可用",GAKU_LOG_WARNING);
     if(host->registerService){
         const GakuActorsFreeCameraV1 camera{1,sizeof(camera),&s,PanelCameraState,PanelCameraSetEnabled};
         if(host->registerService(host->hostContext,GAKU_SERVICE_ACTORS_FREE_CAMERA,sizeof(camera),&camera)!=GAKU_OK)
@@ -302,6 +391,7 @@ static void ActorTickImpl(void* context,void* actor,float) {
 }
 static void TickImpl(void* context,float) {
     auto& s=*static_cast<State*>(context);if(s.stopped)return;
+    TickMusicDownload(s);
     std::deque<Command> commands;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
@@ -1100,6 +1190,7 @@ static void ShutdownImpl(void* context) {
     auto& s=*static_cast<State*>(context);s.stopped=true;
     s.freeCamera.Shutdown();
     if(s.cameraHandoffRequested&&s.cameraHandoff.request)s.cameraHandoff.request(0);
+    s.musicListener.Stop();
     s.desktopListener.Stop();
     s.stageHook.Shutdown();
     if(s.photoHandoff&&s.handoff.request)s.handoff.request(0);

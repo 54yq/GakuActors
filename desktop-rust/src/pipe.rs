@@ -50,6 +50,12 @@ impl Client {
     /// Discover only the game executable beside this installation, then verify
     /// the pipe server PID before sending any commands.
     pub fn connect_game(game:&std::path::Path) -> io::Result<Self> {
+        Self::connect_channel(game, "GakuActors-v1-")
+    }
+    pub(crate) fn connect_music(game:&std::path::Path) -> io::Result<Self> {
+        Self::connect_channel(game, "GakuActors-Music-v1-")
+    }
+    fn connect_channel(game:&std::path::Path, channel:&str) -> io::Result<Self> {
         use std::os::windows::ffi::OsStrExt;
         type Handle=*mut std::ffi::c_void;
         #[repr(C)] struct ProcessEntry {size:u32,usage:u32,pid:u32,heap:usize,module:u32,threads:u32,parent:u32,priority:i32,flags:u32,exe:[u16;260]}
@@ -72,7 +78,7 @@ impl Client {
                     let readable=unsafe{QueryFullProcessImageNameW(process,0,path.as_mut_ptr(),&mut len)}!=0;
                     let valid=readable && String::from_utf16_lossy(&path[..len as usize]).to_lowercase()==expected;
                     if !readable{unverified=true;}unsafe{CloseHandle(process)};
-                    if valid {game_found=true;let pipe=format!(r"\\.\pipe\GakuActors-v1-{}",entry.pid);let wide:Vec<u16>=std::ffi::OsStr::new(&pipe).encode_wide().chain(Some(0)).collect();
+                    if valid {game_found=true;let pipe=format!(r"\\.\pipe\{channel}{}",entry.pid);let wide:Vec<u16>=std::ffi::OsStr::new(&pipe).encode_wide().chain(Some(0)).collect();
                         let handle=unsafe{CreateFileW(wide.as_ptr(),0xc0000000,0,std::ptr::null_mut(),3,0,std::ptr::null_mut())};
                         if handle as isize != -1 {let mut server=0;let valid=unsafe{GetNamedPipeServerProcessId(handle,&mut server)}!=0 && server==entry.pid;
                             if valid {let file=unsafe{File::from_raw_handle(handle)};if let Ok(output)=file.try_clone(){result=Some(Self{input:file,output});break;}}

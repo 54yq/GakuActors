@@ -1,7 +1,6 @@
 //! Persistent official PNG cache. Normal UI reads are offline; explicit
 //! prefetch can download manifest-listed images into the plugin cache.
 use std::io::{BufRead,BufReader,Read,Write};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::{collections::HashMap, fs};
 use std::process::{Child,ChildStdin,ChildStdout,Command,Stdio};
@@ -13,13 +12,8 @@ fn command(game:&Path)->Result<Command,String>{
     // Send the embedded sources over stdin instead of a large -c argument,
     // keeping well below the Windows command-line length limit.
     let bootstrap="import json,sys,types\nb=json.loads(sys.stdin.readline())\nm=types.ModuleType('music_catalog')\nexec(b['music'],m.__dict__)\nsys.modules['music_catalog']=m\nexec(b['icons'],globals())";
-    let bundled = std::env::current_exe().ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("ResourceBackend/.venv/Scripts/python.exe")))
-        .filter(|path| path.is_file());
-    let python = bundled.map(Ok).unwrap_or_else(super::music::python)?;
-    let mut command=Command::new(python);
-    command.args(["-u","-c",bootstrap]).arg(game).creation_flags(0x08000000).env("PYTHONIOENCODING","utf-8");
-    if let Some(deps)=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join("GakuActors.Desktop.deps"))).filter(|p|p.is_dir()){command.env("PYTHONPATH",deps);}
+    let mut command = super::music::python_command()?;
+    command.args(["-u", "-c", bootstrap]).arg(game);
     Ok(command)
 }
 fn initialize(input:&mut ChildStdin)->Result<(),String>{

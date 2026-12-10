@@ -1003,6 +1003,13 @@ pub(crate) fn main() {
         if let Err(e)=music::export_at(std::path::Path::new(&parts[1]),&name,std::path::Path::new(&parts[3])) {eprintln!("{e}");std::process::exit(1);}
         return;
     }
+    if let Some(parts)=args.windows(3).find(|p|p[0]=="--music-download") {
+        let name=parts[2].to_string_lossy();
+        if let Err(error)=music::download_at(std::path::Path::new(&parts[1]),&name) {
+            eprintln!("{error}");std::process::exit(1);
+        }
+        return;
+    }
     if let Some(path)=std::env::args_os().skip(1).collect::<Vec<_>>().windows(2).find(|pair|pair[0]=="--music-scan").map(|pair|std::path::PathBuf::from(&pair[1])) {
         match music::scan_at(&path) {Ok(songs)=>println!("songs={} cached={}",songs.len(),songs.iter().filter(|s|s["cached"].as_bool()==Some(true)).count()),Err(e)=>{eprintln!("{e}");std::process::exit(1);}}
         return;
