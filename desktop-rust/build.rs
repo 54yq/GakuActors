@@ -1,5 +1,9 @@
 use std::{env,path::PathBuf,process::Command};
 fn main() {
+    // Same HCA decoder as the bundled vgmstream, with no intermediate files.
+    println!("cargo:rerun-if-changed=../vendor/clhca");
+    cc::Build::new().file("../vendor/clhca/clhca.c").opt_level(2)
+        .flag_if_supported("/std:c11").warnings(false).compile("clhca");
     println!("cargo:rustc-env=SLINT_STYLE=fluent-dark");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=app-icon.rc");

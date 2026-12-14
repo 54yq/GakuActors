@@ -43,6 +43,7 @@ impl Library {
  fn meta(&mut self){self.last_meta=Instant::now();self.spawn("meta",||get("/api/meta"));}
  fn redraw(&self,ui:&Manager) {
    ui.set_library_selected(model(self.selection.iter().map(|(key,name)|Entry{key:key.as_str().into(),label:name.as_str().into(),..Default::default()}).collect()));
+   ui.set_library_running(self.jobs.iter().filter(|j|matches!(text(j,"status"),"running"|"queued")).count() as i32);
    ui.set_library_job_summary(self.jobs.first().map(|j|format!("{} · {} · {}/{}",job_status(text(j,"status")),text(j,"message"),j["completed"],j["total"])).unwrap_or_else(||"暂无任务".into()).into());
    ui.set_library_selection(format!("已选择 {} 项资源",self.selection.len()).into());ui.set_library_can_plan(!self.selection.is_empty()&&!self.busy);ui.set_library_can_submit(self.plan.is_some()&&!self.busy);
    ui.set_library_plan(self.plan.as_ref().map(|p|format!("{} 个文件 · {}\n依赖完整，可以开始处理。",p["files"],bytes(p["total_bytes"].as_u64().unwrap_or(0)))).unwrap_or_else(||"选择资源后检查依赖和下载体积。".into()).into());

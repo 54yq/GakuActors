@@ -5,8 +5,10 @@ use std::iter::once;
 
 use std::sync::mpsc;
 use std::time::Duration;
-use windows::core::{implement, HRESULT, PCWSTR};
+use windows::core::{implement, Interface, HRESULT, PCWSTR, w};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::Media::MediaFoundation::{
+    MFCreateMFByteStreamOnStream, IMFAttributes, MF_BYTESTREAM_CONTENT_TYPE, MF_BYTESTREAM_ORIGIN_NAME,
     IMFPMediaPlayer, IMFPMediaPlayerCallback, IMFPMediaPlayerCallback_Impl, MFPCreateMediaPlayer,
     MFP_EVENT_HEADER, MFP_EVENT_TYPE, MFP_EVENT_TYPE_MEDIAITEM_SET, MFP_EVENT_TYPE_PLAY,
     MFP_EVENT_TYPE_PLAYBACK_ENDED, MFP_OPTION_FREE_THREADED_CALLBACK, MFP_POSITIONTYPE_100NS,
@@ -86,13 +88,17 @@ struct MediaPlayback {
 
 impl MediaPlayback {
     fn open(path: &Path, volume: u32) -> Result<(Self, u32), String> {
+        Self::start(Some(path), &[], false, volume)
+    }
+
+    fn start(path: Option<&Path>, audio: &[u8], mp3: bool, volume: u32) -> Result<(Self, u32), String> {
         let apartment = ComApartment::enter()?;
         let (sender, events) = mpsc::channel();
         let callback: IMFPMediaPlayerCallback = PreviewEvents(sender).into();
-        let url = wide(path.as_os_str());
+        let url = path.map(|p| wide(p.as_os_str()));
         let mut player = None;
         unsafe {
-            MFPCreateMediaPlayer(PCWSTR(url.as_ptr()), false, MFP_OPTION_FREE_THREADED_CALLBACK,
+            MFPCreateMediaPlayer(url.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())), false, MFP_OPTION_FREE_THREADED_CALLBACK,
                 &callback, None, Some(&mut player)).map_err(playback_error)?;
         }
         let media = Self {
@@ -100,6 +106,21 @@ impl MediaPlayback {
             events,
             _apartment: apartment,
         };
+        if path.is_none() {
+            if audio.is_empty() || audio.len() > u32::MAX as usize { return Err("音频长度无效。".into()); }
+            // SHCreateMemStream copies the bytes. The media item owns the stream
+            // after SetMediaItem, so Shutdown releases it even on early stop.
+            unsafe {
+                let stream = SHCreateMemStream(Some(audio)).ok_or("无法创建音频内存流。")?;
+                let bytes = MFCreateMFByteStreamOnStream(&stream).map_err(playback_error)?;
+                let attrs: IMFAttributes = bytes.cast().map_err(playback_error)?;
+                attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, if mp3 { w!("audio/mpeg") } else { w!("audio/wav") }).map_err(playback_error)?;
+                attrs.SetString(&MF_BYTESTREAM_ORIGIN_NAME, if mp3 { w!("preview.mp3") } else { w!("preview.wav") }).map_err(playback_error)?;
+                let mut item = None;
+                media.player.CreateMediaItemFromObject(&bytes, true, 0, Some(&mut item)).map_err(playback_error)?;
+                media.player.SetMediaItem(&item.ok_or("无法创建音频播放项。")?).map_err(playback_error)?;
+            }
+        }
         media.wait_for(MFP_EVENT_TYPE_MEDIAITEM_SET)?;
         let length = unsafe { media.player.GetDuration(&MFP_POSITIONTYPE_100NS) };
         let length = media_time(length.map_err(playback_error)?)?;
@@ -166,6 +187,15 @@ impl Player {
         Ok(())
     }
 
+    pub fn play_memory(&mut self, audio: Vec<u8>, mp3: bool) -> Result<(), String> {
+        self.stop()?;
+        let (media, length) = MediaPlayback::start(None, &audio, mp3, self.volume)?;
+        self.media = Some(media);
+        self.open = true;
+        self.length = length;
+        Ok(())
+    }
+
     pub fn toggle_pause(&mut self) -> Result<(), String> {
         let Some(media) = &self.media else { return Ok(()); };
         unsafe {
@@ -192,7 +222,7 @@ impl Player {
 
     pub fn finished(&self) -> bool {
         self.media.as_ref().is_some_and(|media| media.events.try_iter()
-            .any(|(event, _)| event == MFP_EVENT_TYPE_PLAYBACK_ENDED))
+            .any(|(event, status)| status.is_err() || event == MFP_EVENT_TYPE_PLAYBACK_ENDED))
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
@@ -212,6 +242,50 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_preview_with_local_catalog() {
+        use crate::legacy::music;
+        use std::sync::atomic::AtomicBool;
+        if std::env::var_os("GAKUACTORS_TEST_DESKTOP").is_none() { return; }
+        let root = music::game_root().unwrap();
+        let songs = music::scan_at(&root).unwrap();
+        let general = songs.iter().find(|s| s["name"] == "sud_music_general_all-001-all_game-inst.awb").unwrap();
+        let live = songs.iter().find(|s| s["kind"] == "live" && s["cached"] == true).unwrap();
+        assert!(general["cached"] == true && general["player_mp3_cached"] == true);
+        let mut player = Player::new();
+        player.set_volume(0).unwrap();
+        let cancelled = AtomicBool::new(false);
+        for (song, mp3) in [(general,false),(general,true),(live,false),(general,false)] {
+            let started = std::time::Instant::now();
+            let bytes = music::playback_bytes(song, mp3, &cancelled).unwrap();
+            println!("{} mp3={mp3} {} bytes in {:?}", song["name"], bytes.len(), started.elapsed());
+            if !mp3 && song == general {
+                if let Some(reference) = std::env::var_os("GAKUACTORS_TEST_REFERENCE") {
+                    let wave = std::fs::read(reference).unwrap();
+                    assert_eq!(bytes.len(), wave.len());
+                    assert!(bytes[44..] == wave[44..], "PCM differs from vgmstream export");
+                }
+            }
+            player.play_memory(bytes, mp3).unwrap();
+            assert!(player.path.is_none() && player.length > 1500);
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(player.position().unwrap() > 0);
+            player.toggle_pause().unwrap();
+            player.seek(1000).unwrap();
+            player.toggle_pause().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(player.position().unwrap() >= 1000);
+        }
+        player.seek(player.length - 400).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !player.finished() {
+            assert!(std::time::Instant::now() < deadline, "end-of-track event");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        player.stop().unwrap();
+        assert!(player.media.is_none() && !player.open && player.length == 0);
+    }
 
     #[test]
     fn windows_plays_verified_mp3_when_fixture_is_provided() {

@@ -73,8 +73,30 @@ void SetPose(void* actor,const float* position,const float* rotation) {
     if(!p||!r||valueSize_(fromType_(param_(p,0)),&align)!=12||valueSize_(fromType_(param_(r,0)),&align)!=16)throw std::runtime_error("角色位置参数不匹配");
     void* pa[]{const_cast<float*>(position)},*ra[]{const_cast<float*>(rotation)};Call(p,t,pa);Call(r,t,ra);
 }
-void SetActorActive(void* actor,bool active) {
-    void* go=GameObject(actor);void* args[]{&active};Call(Method(objectClass_(go),"SetActive",1,false,{2}),go,args);
+void PrepareSpawnPhysics(void* actor,int instance) {
+    // Only the newly built controller is ours. Never reset a reference
+    // character or guess which graph to use in a nested actor hierarchy.
+    const char* status="unavailable";
+    try {
+        auto* klass=Class("Campus.Common","CampusActorAnimation");
+        const auto components=Method(objectClass_(actor),"GetComponentsInChildren",2,false,{0x12,2});
+        if(klass&&components){
+            Pin type(*this,typeObject_(classType_(klass)));
+            bool inactive=false;void* args[]{type.Get(),&inactive};
+            Pin array(*this,type.Get()?Call(components,actor,args):nullptr);
+            const auto count=array.Get()?arrayLength_(array.Get()):0;
+            if(count==1){
+                void* animation=*reinterpret_cast<void**>(static_cast<char*>(array.Get())+4*sizeof(void*));
+                if(animation&&assignable_(klass,objectClass_(animation))){
+                    const auto reset=Method(objectClass_(animation),"ResetDynamicSkin",0,false);
+                    if(reset&&result_(reset)&&typeCode_(result_(reset))==0x01){
+                        Call(reset,animation);status="reset";
+                    }
+                }
+            }else if(count>1)status="ambiguous";
+        }
+    }catch(const std::exception&){status="failed";}
+    Trace(("Spawn native physics: instance="+std::to_string(instance)+" status="+status).c_str());
 }
 bool SetPresetActorName(void* actor,const std::string& face,int index,const std::string& presetName) {
     const auto name=ActorNameForFace(face,index,presetName);if(name.empty())return false;
@@ -211,6 +233,13 @@ bool StartSpawn(const Preset& p,int reference) {
         if(ownBuild!=build)throw std::runtime_error("新人物构建方法与预检不一致");
         // Let native model initialization see the spawn pose from the start.
         SetPose(actor.Get(),pending_.position,pending_.rotation);
+        auto* spawnObject=GameObject(actor.Get());
+        if(!Bool(spawnObject,"get_activeInHierarchy")){
+            bool active=true;void* activate[]{&active};
+            Call(Method(objectClass_(spawnObject),"SetActive",1,false,{2}),spawnObject,activate);
+            if(!Bool(spawnObject,"get_activeInHierarchy"))
+                throw std::runtime_error("独立人物所在层级未激活，无法初始化原生物理");
+        }
         void* buildArgs[]{settings.Get(),descriptor.Get(),unbox_(token.Get())};Pin task(*this,Call(ownBuild,actor.Get(),buildArgs));
         if(!task.Get())throw std::runtime_error("完整构建任务为空");
         pending_.task=newHandle_(task.Get(),false);if(!pending_.task)throw std::runtime_error("构建任务保留失败");
@@ -270,9 +299,8 @@ void PollSpawn() {
         if(!ResolveLease(pending_.lease))throw std::runtime_error("管理器索引的实例归属已变化");
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("既有角色集合或身份发生变化，已锁定后续操作");
         if(!current.build)throw std::runtime_error("原生 IsBuildSuccess=false");
-        bool active=true;void* args[]{&active};Call(Method(objectClass_(actor.Get()),"SetRendererActive",1,false,{2}),actor.Get(),args);
-        const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested);std::string error;
-        if(!ValidateModelReadiness(evidence,error))throw std::runtime_error(error);
+        if(!Bool(GameObject(actor.Get()),"get_activeInHierarchy"))
+            throw std::runtime_error("独立人物在构建期间失活，取消交接以避免重复初始化");
         // The motion plugin identifies active actors from the face model or
         // the GameObject name. Use the actual built face, not preset category.
         try {
@@ -291,8 +319,11 @@ void PollSpawn() {
         if(correctPose)SetPose(actor.Get(),pending_.position,pending_.rotation);
         Trace(("Spawn initial pose: instance="+std::to_string(current.instance)+
                " build_displacement="+std::to_string(displacement)+
-               " corrected_before_activation="+std::to_string(correctPose)).c_str());
-        if(!Bool(GameObject(actor.Get()),"get_activeInHierarchy"))SetActorActive(actor.Get(),true);
+               " corrected_before_display="+std::to_string(correctPose)).c_str());
+        PrepareSpawnPhysics(actor.Get(),current.instance);
+        bool active=true;void* args[]{&active};Call(Method(objectClass_(actor.Get()),"SetRendererActive",1,false,{2}),actor.Get(),args);
+        const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested);std::string error;
+        if(!ValidateModelReadiness(evidence,error))throw std::runtime_error(error);
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("激活独立人物后既有角色状态发生变化");
         for(auto& o:owned_)if(o.identity.instance==current.instance){std::memcpy(o.spawnPosition,pending_.position,sizeof(o.spawnPosition));o.ready=true;}
         Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" existing_actors_preserved=1").c_str());

@@ -2,7 +2,7 @@
 
 GakuActors 适用于《学园偶像大师》Windows x64 版。用桌面端浏览服装、发型和配件，搭配并保存人物预设。连接 GakuLoader 插件后，可在支持的摄影或 Live 场景中加载人物、调整站位、管理道具和控制镜头。
 
-[下载 v0.7.0 Windows x64 更新包](https://github.com/54yq/GakuActors/releases/tag/v0.7.0) · [所有版本](https://github.com/54yq/GakuActors/releases)
+[下载 v0.8.2 Windows x64 更新包](https://github.com/54yq/GakuActors/releases/tag/v0.8.2) · [所有版本](https://github.com/54yq/GakuActors/releases)
 
 ## 安装与升级
 

@@ -38,14 +38,23 @@ pub fn decode_png(bytes: &[u8]) -> Result<Bitmap, String> {
     let src=&data[..info.buffer_size()];if src.len()!=pixels*channels{return Err("缩略图尺寸不匹配".into());}
     for p in src.chunks_exact(channels) {
         let (r,g,b,a)=match channels {4=>(p[0],p[1],p[2],p[3]),3=>(p[0],p[1],p[2],255),2=>(p[0],p[0],p[0],p[1]),_=>(p[0],p[0],p[0],255)};
-        let blend=|c:u8| -> u8 {((c as u32*a as u32+235*(255-a as u32))/255) as u8};
-        bgra.extend_from_slice(&[blend(b),blend(g),blend(r),255]);
+        // Keep straight alpha for the desktop renderer, including partially covered edges.
+        bgra.extend_from_slice(&[b,g,r,a]);
     }
     Ok(Bitmap{width:info.width,height:info.height,bgra})
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transparent_edges_survive_decoding() {
+        let mut bytes=Vec::new();
+        let mut encoder=png::Encoder::new(&mut bytes,2,1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(&[1,2,3,0,10,20,30,128]).unwrap();
+        assert_eq!(decode_png(&bytes).unwrap().bgra, [3,2,1,0,30,20,10,128]);
+    }
     #[test]
     fn decodes_png_and_rejects_invalid_data() {
         let mut bytes=Vec::new();

@@ -1,22 +1,33 @@
 slint::slint! {
 #[edition = "1.19"]
 import { ComboBox, LineEdit, ListView, ScrollView, Slider, Palette } from "std-widgets.slint";
-import { ActorsTheme, Panel, Divider, PageTitle, SelectionMark, NightCheck } from "night_theme.slint";
+import { ActorsTheme, Panel, Divider, PageTitle, SelectionMark, NightCheck, ScrollRail } from "night_theme.slint";
 export struct GroupRow { key:string, label:string, count:int, selected:bool, folder:bool, expanded:bool, nested:bool }
 export struct SongRow { name:string, title:string, subtitle:string, variant:string, cached:string, compiled:string, mp3_cache:string, selected:bool, checked:bool }
 export struct CompiledTrackRow { number:string, label:string, checked:bool }
-component Title inherits Text { color:ActorsTheme.text; font-size:13px; font-weight:600; min-width:0px; overflow:elide; }
-component Note inherits Text { color:ActorsTheme.muted; font-size:11px; min-width:0px; overflow:elide; }
+component Title inherits Text { color:ActorsTheme.text; font-size:14px; font-weight:600; min-width:0px; overflow:elide; }
+component Note inherits Text { color:ActorsTheme.muted; font-size:12px; min-width:0px; overflow:elide; }
+component ResourceLine inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> status;
+    in property <bool> ready;
+    height:22px;spacing:7px;
+    Note {text:root.label;vertical-alignment:center;color:ActorsTheme.nav-text;}
+    Rectangle {horizontal-stretch:1;min-width:0px;}
+    Rectangle {width:6px;height:6px;border-radius:3px;cross-axis-self-alignment:center;
+        background:root.ready ? #78b29a : #666d78;}
+    Note {text:root.status;vertical-alignment:center;}
+}
 component Action inherits Rectangle {
-    in property <string> text; in property <image> icon; in property <bool> enabled:true; in property <bool> primary:false; in property <bool> chosen:false; in property <bool> selection-tab:false;
-    property <bool> filled:root.primary || (root.selection-tab && root.chosen);
-    callback clicked(); height:34px; min-width:64px; horizontal-stretch:0;
-    background:root.filled && root.enabled ? ActorsTheme.accent : root.chosen ? ActorsTheme.selection : touch.has-hover || root.primary ? ActorsTheme.soft : ActorsTheme.control;
-    border-radius:6px; border-width:root.chosen ? 2px : 1px; border-color:root.enabled && (root.primary || root.chosen) ? ActorsTheme.accent : ActorsTheme.control-line;
+    in property <string> text; in property <bool> danger:false; in property <image> icon; in property <bool> enabled:true; in property <bool> primary:false; in property <bool> chosen:false; in property <bool> selection-tab:false;
+    property <bool> filled:root.primary;
+    callback clicked(); height:34px; min-width:root.selection-tab ? 0px : 64px; horizontal-stretch:0;
+    background:root.filled && root.enabled ? ActorsTheme.accent : root.chosen ? #393e50 : touch.has-hover || root.primary ? ActorsTheme.soft : root.selection-tab ? transparent : ActorsTheme.control;
+    border-radius:8px; border-width:1px; border-color:root.enabled && (root.primary || root.chosen) ? ActorsTheme.accent : root.selection-tab ? transparent : ActorsTheme.control-line;
     accessible-role:button; accessible-label:root.text; accessible-enabled:root.enabled;
-    HorizontalLayout {padding-left:8px;padding-right:8px;spacing:5px;alignment:center;
+    HorizontalLayout {padding-left:root.selection-tab ? 2px : 8px;padding-right:root.selection-tab ? 2px : 8px;spacing:5px;alignment:center;
         if root.icon.width > 0: Rectangle {width:15px;background:transparent;Image {x:0px;y:(parent.height - 15px)/2;source:root.icon;width:15px;height:15px;colorize:!root.enabled ? ActorsTheme.muted : root.filled ? ActorsTheme.on-accent : ActorsTheme.text;}}
-        Text {text:root.text;font-size:12px;font-weight:root.chosen ? 600 : 400;color:!root.enabled ? ActorsTheme.muted.with-alpha(0.55) : root.filled ? ActorsTheme.on-accent : root.chosen ? ActorsTheme.accent : ActorsTheme.text;vertical-alignment:center;}
+        Text {text:root.text;font-size:12px;font-weight:root.chosen ? 600 : 400;color:!root.enabled ? ActorsTheme.muted.with-alpha(0.55) : root.danger ? #f2a4b1 : root.filled ? ActorsTheme.on-accent : ActorsTheme.text;vertical-alignment:center;}
     }
     if focus.has-focus: Rectangle { x:2px; y:2px; width:parent.width - 4px; height:parent.height - 4px; border-width:1px; border-radius:5px; border-color:ActorsTheme.accent; }
     focus := FocusScope {enabled:root.enabled; key-pressed(event)=>{if event.text == "\n" || event.text == " " {root.clicked();return accept;}return reject;}
@@ -29,12 +40,22 @@ component Range inherits Rectangle {
     property <float> portion:Math.clamp(root.value / Math.max(1,root.maximum),0,1);
     Rectangle {x:10px;y:(parent.height - 4px)/2;width:parent.width - 20px;height:4px;border-radius:2px;background:ActorsTheme.line;}
     Rectangle {x:10px;y:(parent.height - 4px)/2;width:(parent.width - 20px)*root.portion;height:4px;border-radius:2px;background:root.enabled ? ActorsTheme.accent : ActorsTheme.muted;}
-    Rectangle {x:2px+(parent.width - 20px)*root.portion;y:(parent.height - 16px)/2;width:16px;height:16px;border-radius:8px;background:root.enabled ? ActorsTheme.accent : ActorsTheme.muted; border-width:native.has-focus ? 2px : 0px;border-color:ActorsTheme.text;}
+    Rectangle {x:4px+(parent.width - 20px)*root.portion;y:(parent.height - 12px)/2;width:12px;height:12px;border-radius:6px;background:root.enabled ? ActorsTheme.accent : ActorsTheme.muted; border-width:native.has-focus ? 2px : 0px;border-color:ActorsTheme.text;}
     native := Slider {x:0px;y:0px;width:parent.width;height:parent.height;opacity:0.001;minimum:0;maximum:root.maximum;value <=> root.value;enabled:root.enabled;changed=>{root.changed(self.value);}released=>{root.released();}}
 }
 export component MusicWindow inherits Window {
     icon: @image-url("../../assets/music-library-window.png");
     title:"GakuActors · 乐库"; preferred-width:1280px; preferred-height:800px; min-width:1040px; min-height:660px;
+    property <bool> compact:root.width<1200px;
+    property <length> version-col:compact ? 55px : 78px;
+    property <length> state-col:compact ? 54px : 76px;
+    property <bool> cleanup;
+    property <bool> resource-open;
+    in property <string> playing-key;
+    in property <bool> preparing;
+    changed resource=>{root.cleanup=false;root.resource-open=false;}
+    changed multi-mode=>{root.cleanup=false;}
+    out property <length> folder-center:folder-button.absolute-position.y + folder-button.height/2;
     default-font-family:"Microsoft YaHei UI"; default-font-size:13px;background:ActorsTheme.paper;
     in property <[SongRow]> songs; in property <[GroupRow]> groups; in property <[string]> artist-options; in property <[string]> title-options;
     in-out property <string> search; in-out property <int> artist-index:0; in-out property <int> title-index:0; in-out property <int> kind-index:0; in-out property <int> awb-filter:0;
@@ -86,24 +107,24 @@ export component MusicWindow inherits Window {
         Divider { x:0px; y:parent.height - 1px; width:parent.width; }
         Image { x:22px; y:(parent.height - 28px)/2; width:28px; height:28px; source:@image-url("../../assets/music-library-window.png"); image-fit:contain; }
         Text { x:62px; y:0px; height:parent.height; text:"GakuActors · 乐库"; color:ActorsTheme.text; font-size:19px; font-weight:650; vertical-alignment:center; }
-        search-box := LineEdit {x:(parent.width - self.width)/2;y:17px;width:300px;height:34px;text <=> root.search;placeholder-text:"搜索歌名、演唱者或资源名";edited=>{root.search-changed();}accepted=>{root.dismiss-search();}key-pressed(event)=>{if event.text == Key.Escape {root.dismiss-search();return accept;}return reject;}changed has-focus=>{if !self.has-focus {self.clear-selection();}}}
+        search-box := LineEdit {x:(parent.width - self.width)/2;y:17px;width:Math.min(450px,root.width * 0.35);height:34px;text <=> root.search;placeholder-text:"搜索歌名、演唱者或资源名";edited=>{root.search-changed();}accepted=>{root.dismiss-search();}key-pressed(event)=>{if event.text == Key.Escape {root.dismiss-search();return accept;}return reject;}changed has-focus=>{if !self.has-focus {self.clear-selection();}}}
         Action {x:parent.width - 94px;y:17px;width:78px;text:"刷新";enabled:!root.busy;clicked=>{root.action("scan","");}}
     }
-    body := HorizontalLayout {x:12px;y:80px;width:root.width - 24px;height:root.height - 204px;spacing:ActorsTheme.workspace-gap;
-        left-card := Panel {width:ActorsTheme.sidebar-width;background:ActorsTheme.aside;
-            VerticalLayout {padding:12px;spacing:10px;
-                Title {text:"资料库";}
-                HorizontalLayout {height:32px;spacing:5px;
-                    Action {text:"全部歌曲";selection-tab:true;chosen:root.group-mode == 3;clicked=>{root.action("reset","");}}
-                    Action {text:"演唱者";selection-tab:true;chosen:root.group-mode == 0;clicked=>{root.action("group-mode","0");}}
+    body := HorizontalLayout {x:12px;y:80px;width:root.width - 24px;height:root.height - 204px;spacing:root.compact ? 12px : ActorsTheme.workspace-gap;
+        left-card := Panel {width:root.compact ? 154px : 183px;background:ActorsTheme.aside;
+            VerticalLayout {padding:root.compact ? 8px : 11px;padding-top:8px;spacing:6px;
+                Title {text:"资料库";height:34px;font-size:16px;vertical-alignment:center;}
+                Action {text:"全部歌曲";chosen:root.group-mode == 3;clicked=>{root.action("reset","");}}
+                HorizontalLayout {height:32px;spacing:2px;
+                    Action {height:32px;horizontal-stretch:1;text:"演唱者";selection-tab:true;chosen:root.group-mode == 0;clicked=>{root.action("group-mode","0");}}
+                    Action {height:32px;horizontal-stretch:1;text:"曲名";selection-tab:true;chosen:root.group-mode == 1;clicked=>{root.action("group-mode","1");}}
+                    Action {height:32px;horizontal-stretch:1;text:"来源";selection-tab:true;chosen:root.group-mode == 2;clicked=>{root.action("group-mode","2");}}
                 }
-                HorizontalLayout {height:32px;spacing:5px;
-                    Action {text:"歌曲名";selection-tab:true;chosen:root.group-mode == 1;clicked=>{root.action("group-mode","1");}}
-                    Action {text:"歌曲来源";selection-tab:true;chosen:root.group-mode == 2;clicked=>{root.action("group-mode","2");}}
-                }
-                group-list := ListView {vertical-stretch:1;horizontal-scrollbar-policy:always-off;
+                Divider {}
+                Rectangle {min-height:0px; vertical-stretch:1;
+                group-list := ListView {height:parent.height; width:parent.width;vertical-scrollbar-policy:always-off;horizontal-scrollbar-policy:always-off;
                     for group in root.groups: Rectangle {width:group-list.visible-width;height:36px;
-                        Rectangle {x:0px;y:2px;width:parent.width - 18px;height:32px;border-radius:5px;background:group.selected ? ActorsTheme.selection : group-touch.has-hover ? ActorsTheme.soft : transparent;border-width:group.selected ? 1px : 0px;border-color:ActorsTheme.accent;
+                        Rectangle {x:0px;y:2px;width:parent.width - 13px;height:32px;border-radius:5px;background:group.selected ? ActorsTheme.selection : group-touch.has-hover ? ActorsTheme.soft : transparent;border-width:group.selected ? 1px : 0px;border-color:ActorsTheme.accent;
                             accessible-role:button;
                             accessible-label:group.folder ? group.label + (group.expanded ? "，已展开" : "，已收起") : group.label;
                             if group.selected: SelectionMark { height:parent.height; }
@@ -116,16 +137,20 @@ export component MusicWindow inherits Window {
                         }
                     }
                 }
+                ScrollRail { x:parent.width - self.width; y:0px; height:parent.height; extent:group-list.content-height; offset<=>group-list.content-y;}
+                }
             }
         }
-        list-card := Panel {horizontal-stretch:1;min-width:420px;
-            VerticalLayout {padding:14px;spacing:10px;
-                PageTitle { text:root.scope-title; }
-                Note {text:root.result-label;}
+        list-card := Panel {horizontal-stretch:1;min-width:420px;background:ActorsTheme.paper;border-width:0px;
+            VerticalLayout {padding:3px;padding-top:8px;spacing:7px;
                 HorizontalLayout {height:34px;spacing:7px;
-                    Action {width:84px;text:root.multi-mode ? "退出多选" : "多选";enabled:!root.busy;chosen:root.multi-mode;clicked=>{root.action("multi-toggle","");}}
-                    Action {width:84px;text:"筛选";chosen:root.filter-active || root.filter-open;clicked=>{root.filter-open = !root.filter-open;}}
-                    Action {width:74px;text:"已编译";chosen:root.wav-filter == 1;clicked=>{root.action("compiled-filter","");}}
+                    Title { text:root.scope-title; font-size:16px; vertical-alignment:center; }
+                    Note {text:root.result-label;horizontal-stretch:1;vertical-alignment:center;}
+                    Action {width:64px;text:"筛选";chosen:root.filter-active || root.filter-open;clicked=>{root.filter-open = !root.filter-open;}}
+                    Action {width:68px;text:"已编译";chosen:root.wav-filter == 1;clicked=>{root.action("compiled-filter","");}}
+                    Action {width:78px;text:root.multi-mode ? "退出多选" : "多选";enabled:!root.busy;chosen:root.multi-mode;clicked=>{root.action("multi-toggle","");}}
+                }
+                if root.filter-active: HorizontalLayout {height:34px;spacing:8px;
                     if root.filter-active: Action {width:84px;text:"取消筛选";clicked=>{root.action("clear-filter","");}}
                     if root.wav-filter == 1: ComboBox {width:124px;model:["原排序","占用从大到小","最近编译优先"];current-index <=> root.compiled-sort;selected=>{root.action("compiled-sort","");}}
                     Rectangle {horizontal-stretch:1;background:transparent;}
@@ -143,48 +168,61 @@ export component MusicWindow inherits Window {
                         }
                     }
                 }
-                HorizontalLayout {height:24px;padding-right:18px;spacing:7px;
+                HorizontalLayout {height:24px;padding-left:10px;padding-right:20px;spacing:7px;
                     if root.multi-mode: NightCheck {cross-axis-self-alignment:center;width:24px;checked:root.visible-count > 0 && root.visible-checked == root.visible-count;enabled:!root.busy && root.visible-count > 0;toggled=>{root.action("check-visible",self.checked ? "1" : "0");}}
+                    if !root.multi-mode: Note {text:"#";width:23px;horizontal-alignment:center;}
                     Note {text:"歌曲 / 演唱者";horizontal-stretch:1;}
-                    Note {text:"版本";width:80px;}
-                    Note {text:"AWB 缓存";width:78px;horizontal-alignment:center;}
-                    Note {text:"WAV 编译";width:78px;horizontal-alignment:center;}
-                    Note {text:"MP3 缓存";width:78px;horizontal-alignment:center;}
+                    Note {text:"版本";width:root.version-col;}
+                    Note {text:root.compact ? "AWB" : "AWB 缓存";width:root.state-col;horizontal-alignment:center;}
+                    Note {text:root.compact ? "WAV" : "WAV 编译";width:root.state-col;horizontal-alignment:center;}
+                    Note {text:root.compact ? "MP3" : "MP3 缓存";width:root.state-col;horizontal-alignment:center;}
                 }
-                versions := ListView {vertical-stretch:1;min-height:0px;horizontal-scrollbar-policy:always-off;
-                    for row in root.songs: Rectangle {height:54px;width:versions.visible-width;
-                        Rectangle {x:0px;y:2px;width:parent.width - 18px;height:parent.height - 4px;clip:true;border-radius:5px;background:row.selected ? ActorsTheme.selection : row.checked ? ActorsTheme.soft : ActorsTheme.panel;border-width:row.selected ? 1px : 0px;border-color:ActorsTheme.accent;
-                            if row.selected: SelectionMark { height:parent.height; }
+                Rectangle {min-height:0px; vertical-stretch:1;
+                versions := ListView {height:parent.height; width:parent.width;vertical-scrollbar-policy:always-off;horizontal-scrollbar-policy:always-off;
+                    for row[index] in root.songs: Rectangle {height:54px;width:versions.visible-width;
+                        Rectangle {x:0px;y:2px;width:parent.width - 13px;height:parent.height - 4px;clip:true;border-radius:5px;background:row.checked ? ActorsTheme.soft : ActorsTheme.paper;border-width:row.selected ? 1px : 0px;border-color:ActorsTheme.outline;
                             TouchArea {clicked=>{root.action("select",row.name);}}
                             HorizontalLayout {padding-left:10px;padding-right:7px;spacing:7px;
                                 if root.multi-mode: NightCheck {cross-axis-self-alignment:center;width:24px;checked:row.checked;enabled:!root.busy;toggled=>{root.action("check",row.name);}}
+                                if !root.multi-mode: Rectangle { width:23px; height:50px; cross-axis-self-alignment:center;
+                                    if row.name!=root.playing-key || !root.playing: Note {text:index+1;vertical-alignment:center;horizontal-alignment:center;}
+                                    if row.name==root.playing-key && root.playing: Rectangle {
+                                        for n in 3: Rectangle {
+                                            x:4px + n * 6px; y:(parent.height - self.height)/2; width:3px;
+                                            height:root.paused ? 6px : 13px + 7px * Math.sin(360deg * (animation-tick() / (580ms + n * 90ms)) + n * 120deg);
+                                            background:ActorsTheme.accent; border-radius:1.5px;
+                                        }
+                                    }
+                                }
                                 Rectangle {horizontal-stretch:1;min-width:0px;background:transparent;
                                     VerticalLayout {spacing:2px;alignment:center;
-                                        Title {text:row.title; color:row.selected ? ActorsTheme.accent : ActorsTheme.text;}
+                                        Title {text:row.title;font-weight:row.selected ? 700 : 500;}
                                         Note {text:row.subtitle;}
                                     }
                                     TouchArea {clicked=>{root.action("select",row.name);}}
                                 }
-                                Note {text:row.variant;width:80px;vertical-alignment:center;}
-                                Note {text:row.cached;width:78px;horizontal-alignment:center;vertical-alignment:center;color:(row.cached == "已缓存" || row.cached == "Live 已缓存") ? ActorsTheme.success : ActorsTheme.muted;}
-                                Note {text:row.compiled;width:78px;horizontal-alignment:center;vertical-alignment:center;color:row.compiled != "未编译" ? ActorsTheme.success : ActorsTheme.muted;}
-                                Note {text:row.mp3_cache;width:78px;horizontal-alignment:center;vertical-alignment:center;color:row.mp3_cache == "已缓存" ? ActorsTheme.success : ActorsTheme.muted;}
+                                Note {text:row.variant;width:root.version-col;vertical-alignment:center;}
+                                Note {text:root.compact && row.cached=="Live 已缓存" ? "Live 已存" : root.compact && row.cached=="Live 未缓存" ? "Live 缺" : row.cached;width:root.state-col;horizontal-alignment:center;vertical-alignment:center;color:(row.cached == "已缓存" || row.cached == "Live 已缓存") ? ActorsTheme.success : ActorsTheme.muted;}
+                                Note {text:row.compiled;width:root.state-col;horizontal-alignment:center;vertical-alignment:center;color:row.compiled != "未编译" ? ActorsTheme.success : ActorsTheme.muted;}
+                                Note {text:row.mp3_cache;width:root.state-col;horizontal-alignment:center;vertical-alignment:center;color:row.mp3_cache == "已缓存" ? ActorsTheme.success : ActorsTheme.muted;}
                             }
                             if !row.selected: Rectangle {x:0px;y:parent.height - 1px;width:parent.width;height:1px;background:ActorsTheme.line;}
                         }
                     }
                 }
+                ScrollRail { x:parent.width - self.width; y:0px; height:parent.height; extent:versions.content-height; offset<=>versions.content-y;}
+                }
             }
         }
-        right-column := Rectangle {width:244px;background:transparent;
-            right-card := Panel {x:0px;y:0px;width:parent.width;height:Math.min(parent.height,root.multi-mode ? 570px : root.has-song ? (root.has-player-mp3 ? parent.height : 535px) : 94px);
-                ScrollView {x:11px;y:14px;width:parent.width - 22px;height:parent.height - 28px;horizontal-scrollbar-policy:always-off;
-                    VerticalLayout {padding-right:16px;spacing:11px;alignment:start;
-                        Note {text:root.multi-mode ? "多选资源 · 批量操作" : "所选版本 · 资源操作";}
+        right-column := Rectangle {width:root.compact ? 240px : 288px;background:transparent;
+            right-card := Panel {x:0px;y:0px;width:parent.width;height:parent.height;
+                ScrollView {content-width:Math.max(1px,self.visible-width - 4px);x:12px;y:8px;width:parent.width - 24px;height:parent.height - 16px;horizontal-scrollbar-policy:always-off;
+                    VerticalLayout {padding-right:5px;spacing:root.compact ? 6px : 9px;alignment:start;
+                        Title {text:root.multi-mode ? "批量操作" : "歌曲详情";height:34px;font-size:14px;color:ActorsTheme.nav-text;vertical-alignment:center;}
                         if root.multi-mode: VerticalLayout {spacing:10px;
-                            Text {text:"已勾选 " + root.checked-count + " 项";color:ActorsTheme.text;font-size:19px;font-weight:600;}
+                            Text {text:"已勾选 " + root.checked-count + " 项";color:ActorsTheme.text;font-size:13px;font-weight:500;}
                             Note {text:"当前列表 " + root.visible-count + " 项，其中已勾选 " + root.visible-checked + " 项。";wrap:word-wrap;}
-                            Action {text:"取消多选";enabled:!root.busy;clicked=>{root.action("clear-checks","");}}
+                            Action {text:"清空勾选";enabled:!root.busy;clicked=>{root.action("clear-checks","");}}
                             Note {text:root.bulk-summary;wrap:word-wrap;}
                             if root.can-edit-tracks: Action {text:root.tracks-expanded ? "收起当前版本音轨" : "展开当前版本音轨";enabled:!root.busy;clicked=>{root.action("compiled-expand","");}}
                             if root.can-edit-tracks && root.tracks-expanded: VerticalLayout {
@@ -196,47 +234,49 @@ export component MusicWindow inherits Window {
                                     Note {text:track.label;vertical-alignment:center;horizontal-stretch:1;}
                                 }
                             }
-                            Action {text:"导出所选编译音频";primary:true;enabled:root.can-bulk-wave && !root.busy;clicked=>{root.action("bulk-export","");}}
-                            Action {text:"删除所选编译";enabled:root.can-bulk-wave && !root.busy;clicked=>{root.action("bulk-wave","");}}
+                            Action {text:"导出所选编译音频";chosen:true;enabled:root.can-bulk-wave && !root.busy;clicked=>{root.action("bulk-export","");}}
                             Action {text:"下载所选缓存";enabled:root.can-bulk-download && !root.busy;clicked=>{root.action("bulk-download","");}}
                             Action {text:"编译所选歌曲";enabled:root.can-bulk-compile && !root.busy;clicked=>{root.action("bulk-compile","");}}
-                            Action {text:"删除所选缓存";enabled:root.can-bulk-raw && !root.busy;clicked=>{root.action("bulk-raw","");}}
+                            Divider {}
+                            Action {text:root.cleanup ? "收起清理选项" : "清理所选资源 ▸";danger:true;clicked=>{root.cleanup=!root.cleanup;}}
+                            if root.cleanup: VerticalLayout {spacing:7px;
+                            Action {danger:true;text:"删除所选编译";enabled:root.can-bulk-wave && !root.busy;clicked=>{root.action("bulk-wave","");}}
+                            Action {danger:true;text:"删除所选缓存";enabled:root.can-bulk-raw && !root.busy;clicked=>{root.action("bulk-raw","");}}
                             Note {text:"编译只处理已缓存版本。删除缓存和删除编译互不影响。";wrap:word-wrap;}
+                            }
                         }
                         if !root.multi-mode && !root.has-song: Note {text:"选择歌曲以查看资源。";wrap:word-wrap;}
-                        if !root.multi-mode && root.has-song: VerticalLayout {spacing:10px;
-                            Text {text:root.detail-title;color:ActorsTheme.text;font-size:20px;font-weight:600;wrap:word-wrap;}
-                            Note {text:root.detail-subtitle;wrap:word-wrap;}
-                            Divider {}
+                        if !root.multi-mode && root.has-song: VerticalLayout {spacing:root.compact ? 10px : 14px;
+                            Rectangle {
+                                background:ActorsTheme.inset;border-radius:8px;
+                                VerticalLayout {padding:12px;spacing:8px;
+                                    Text {text:root.detail-title;color:#cbd0d8;font-size:13px;font-weight:500;wrap:word-wrap;min-width:0px;}
+                                    Text {text:root.detail-subtitle;color:ActorsTheme.muted;font-size:12px;wrap:word-wrap;min-width:0px;}
+                                }
+                            }
+                            Rectangle {
+                                background:ActorsTheme.inset;border-radius:8px;
+                                VerticalLayout {padding:12px;spacing:7px;
+                                    Note {text:"资源状态";font-weight:500;}
+                                    Divider {}
+                                    ResourceLine {label:root.source-kind;status:root.cache-label;ready:root.cached && root.cache-label!="未缓存";}
+                                    ResourceLine {label:"WAV";status:root.compile-label;ready:root.compiled;}
+                                    if root.has-player-mp3: ResourceLine {label:"MP3";status:root.player-mp3-cached ? "已缓存" : "未缓存";ready:root.player-mp3-cached;}
+                                }
+                            }
                             if root.has-player-mp3: VerticalLayout {
-                                spacing:4px;
-                                Title {text:"播放音源";}
+                                spacing:6px;
+                                Note {text:"播放音源";}
                                 ComboBox {
-                                    model:["MP3 · 游戏播放器","WAV · 编译音频"];
+                                    model:["MP3 · 内存播放","WAV · 内存播放"];
                                     current-index <=> root.source-index;
                                     enabled:!root.busy;
                                     selected=>{root.action("source","");}
                                 }
                             }
-                            if root.has-player-mp3: VerticalLayout {
-                                spacing:8px;
-                                Title {text:"MP3 缓存";}
-                                Note {text:root.player-mp3-cached ? "已缓存 · 游戏管理" : "未缓存";color:root.player-mp3-cached ? ActorsTheme.success : ActorsTheme.muted;}
-                                HorizontalLayout {height:34px;spacing:7px;
-                                    Action {text:"下载 MP3";enabled:!root.player-mp3-cached && !root.busy;clicked=>{root.action("download-mp3","");}}
-                                    Action {text:"删除 MP3";enabled:root.player-mp3-cached && !root.busy;clicked=>{root.action("delete-mp3","");}}
-                                }
-                                Divider {}
-                            }
-                            Title {text:root.source-kind + " 原始资源";}
-                            Note {text:root.cache-label;wrap:word-wrap;color:root.cached ? ActorsTheme.success : ActorsTheme.muted;}
-                            HorizontalLayout {height:34px;spacing:7px;
-                                Action {text:"下载缓存";enabled:!root.native-cached && !root.busy;clicked=>{root.action("download","");}}
-                                Action {text:"删除缓存";enabled:root.own-cached && !root.busy;clicked=>{root.action("delete-cache","");}}
-                            }
                             if root.track-options.length > 1 && (!root.has-player-mp3 || root.source-index == 1): VerticalLayout {
                                 spacing:4px;
-                                Title {text:"音轨";}
+                                Note {text:"音轨";}
                                 ComboBox {
                                     model:root.track-options;
                                     current-index <=> root.track-index;
@@ -244,32 +284,42 @@ export component MusicWindow inherits Window {
                                     selected=>{root.action("track","");}
                                 }
                             }
-                            Divider {}
-                            Title {text:"编译音频";}
-                            Note {text:root.compile-label;wrap:word-wrap;color:root.compiled ? ActorsTheme.success : ActorsTheme.muted;}
-                            Note {text:root.compiled ? "WAV · 可直接播放和导出" : root.cached ? "原始缓存就绪，可提前编译" : root.player-mp3-cached ? "编译 WAV 需要下载 AWB" : "请先下载原始资源";wrap:word-wrap;}
-                            HorizontalLayout {height:34px;spacing:7px;
-                                Action {text:"提前编译";enabled:root.cached && !root.compiled && !root.busy;clicked=>{root.action("compile","");}}
-                                Action {text:"删除编译";enabled:root.compiled && !root.busy;clicked=>{root.action("delete-compiled","");}}
+                            Rectangle {
+                                background:ActorsTheme.inset;border-radius:8px;
+                                VerticalLayout {padding:root.compact ? 8px : 12px;spacing:10px;
+                                    Note {text:root.compiled && (!root.has-player-mp3 || root.source-index == 1) ? "内存播放 · 使用已编译的 WAV" : "内存播放 · 切歌或播完即释放";wrap:word-wrap;}
+                                    if root.has-player-mp3 && !root.player-mp3-cached: Action {text:"下载 MP3";enabled:!root.busy;clicked=>{root.action("download-mp3","");}}
+                                    if !root.native-cached: Action {text:"下载原始缓存";enabled:!root.busy;clicked=>{root.action("download","");}}
+                                    HorizontalLayout {spacing:8px;
+                                        if root.cached && !root.compiled: Action {horizontal-stretch:1;text:"提前编译";enabled:!root.busy;clicked=>{root.action("compile","");}}
+                                        Action {horizontal-stretch:1;text:"导出歌曲";enabled:!root.busy;clicked=>{root.action("export","");}}
+                                    }
+                                }
                             }
-                            export-button := Action {text:"导出所选歌曲";primary:true;enabled:!root.busy;clicked=>{root.action("export","");}}
-                            Action {text:"打开已编译文件夹";primary:true;clicked=>{root.action("open-compiled-folder","");}}
-                            Divider {}
-                            Note {text:"资源文件名";}
-                            Text {text:root.resource;color:ActorsTheme.text;font-size:11px;wrap:word-wrap;min-width:0px;}
+                            HorizontalLayout {spacing:8px;
+                                Action {horizontal-stretch:1;selection-tab:true;chosen:root.resource-open;text:root.resource-open ? "收起文件名" : "资源文件名";clicked=>{root.resource-open=!root.resource-open;}}
+                                Action {horizontal-stretch:1;selection-tab:true;chosen:root.cleanup;text:root.cleanup ? "收起管理" : "缓存管理";clicked=>{root.cleanup=!root.cleanup;}}
+                            }
+                            if root.resource-open: Text {text:root.resource;color:ActorsTheme.text;font-size:12px;wrap:word-wrap;min-width:0px;}
+                            if root.cleanup: VerticalLayout {spacing:7px;
+                                if root.has-player-mp3: Action {text:"删除 MP3";danger:true;enabled:root.player-mp3-cached && !root.busy;clicked=>{root.action("delete-mp3","");}}
+                                Action {danger:true;text:"删除缓存";enabled:root.own-cached && !root.busy;clicked=>{root.action("delete-cache","");}}
+                                Action {danger:true;text:"删除编译";enabled:root.compiled && !root.busy;clicked=>{root.action("delete-compiled","");}}
+                            }
                         }
+                        folder-button := Action {text:"打开已编译文件夹";clicked=>{root.action("open-compiled-folder","");}}
                     }
                 }
             }
         }
     }
     player-card := Panel {x:12px;y:root.height - 112px;width:root.width - 24px;height:82px;
-        now := Rectangle {x:14px;y:15px;width:190px;height:52px;
+        now := Rectangle {x:14px;y:15px;width:192px;height:52px;
             VerticalLayout {spacing:3px;alignment:center;Title {text:root.now-title;}Note {text:root.now-artist;}}
         }
         play-action := Action {x:218px;y:24px;width:64px;height:34px;text:"播放";primary:true;icon:@image-url("../../assets/transport-play.svg");enabled:root.has-song && !root.busy && (!root.selected-current || root.paused);clicked=>{root.action("play","");}}
         Action {x:289px;y:24px;width:64px;height:34px;text:"暂停";icon:@image-url("../../assets/transport-pause.svg");enabled:root.playing && !root.paused;clicked=>{root.action("pause","");}}
-        Action {x:360px;y:24px;width:64px;height:34px;text:"停止";icon:@image-url("../../assets/transport-stop.svg");enabled:root.playing;clicked=>{root.action("stop","");}}
+        Action {x:360px;y:24px;width:64px;height:34px;text:"停止";icon:@image-url("../../assets/transport-stop.svg");enabled:root.playing || root.preparing;clicked=>{root.action("stop","");}}
         progress-slider := Range {x:444px;y:29px;width:parent.width - 604px;maximum:1000;value <=> root.seek-value;enabled:root.playing;changed(value)=>{root.seeking=true;root.seek(value);}released=>{root.seeking=false;}}
         Note {x:454px;y:56px;text:root.current-time;}
         Note {x:progress-slider.x + progress-slider.width - 42px;y:56px;text:root.total-time;}

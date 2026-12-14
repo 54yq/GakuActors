@@ -179,7 +179,9 @@ public:
         return m&&typeCode_(result_(m))==0x0e&&fromType_(param_(m,1))==time?m:nullptr;
     }
     void* Class(const char* ns,const char* name) {
-        size_t count{};const auto items=assemblies_(domainGet_(),&count);
+        if(!assemblies_||!domainGet_||!classFind_||!image_)return nullptr;
+        auto* domain=domainGet_();if(!domain)return nullptr;
+        size_t count{};const auto items=assemblies_(domain,&count);
         if(!items||count>8192)return nullptr;
         for(size_t i=0;i<count;++i)if(void* c=classFind_(image_(items[i]),ns,name))return c;
         return nullptr;
@@ -399,6 +401,18 @@ public:
         void* go=GameObject(actor);
         Pin scene(*this,Call(On(go,"get_scene"),go));
         ActorScene out;out.handle=SceneOf(go);out.owner=Text(scene.Get(),"get_name");out.active=ActiveSceneName();return out;
+    }
+    int PhotographyCastOwner() {
+        int owner=0;
+        for(void* actor:Objects(Class("Campus.Common","CampusActorController"))) {
+            void* go=GameObject(actor);
+            if(!go || !Bool(go,"get_activeInHierarchy"))continue;
+            const auto observed=ObserveActorScene(actor);
+            if(observed.owner!="Photography" || !observed.handle)continue;
+            if(owner && observed.handle!=owner)return 0;
+            owner=observed.handle;
+        }
+        return owner;
     }
     void SetAdmittedScene(int scene) {
         if(scene==admittedScene_)return;

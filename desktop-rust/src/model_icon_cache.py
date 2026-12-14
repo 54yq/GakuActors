@@ -81,7 +81,30 @@ def icon_index(game, cache=None, manifest=None):
     return index
 
 
+def write_portraits(index, stamp, directory):
+    # Portraits have a separate namespace. Never affect costume counts or fetch over the network.
+    portraits = {}
+    for name, records in index.items():
+        match = re.fullmatch(r'img_chr_([a-z0-9]{4})_00-thumb-circle', name)
+        if not match or len(records) != 1:
+            continue
+        try:
+            png = decode_icon(bundle_bytes(records[0]), name, limit=96)
+        except Exception:
+            # A missing local bundle leaves this character on the built-in fallback.
+            continue
+        portraits[match[1]] = {'name': name, 'png_sha256': hashlib.sha256(png).hexdigest(),
+                              'png': base64.b64encode(png).decode('ascii')}
+    if portraits:
+        atomic_write(directory / 'portraits-v1.json', json.dumps(
+            {'manifest': stamp, 'portraits': portraits}, separators=(',', ':')).encode('utf-8'))
+
+
 def write_index(game, index, stamp):
+    try:
+        write_portraits(index, stamp, cache_directory(game))
+    except OSError:
+        pass
     records = [{key: values[0][key] for key in ('name', 'id', 'md5', 'size', 'object_name')}
                for name, values in index.items() if MODEL_ICON.fullmatch(name) and len(values) == 1]
     atomic_write(cache_directory(game) / 'index.json', json.dumps(
@@ -165,7 +188,7 @@ def bundle_bytes(record):
     raise ValueError(problem)
 
 
-def decode_icon(data, name):
+def decode_icon(data, name, limit=400):
     import UnityPy
     UnityPy.config.FALLBACK_UNITY_VERSION = '6000.0.77f1'
     env = UnityPy.load(unmask_bundle(data, name))
@@ -182,7 +205,7 @@ def decode_icon(data, name):
     if image.width < 1 or image.height < 1 or image.width * image.height > 4096 * 4096:
         raise ValueError('图标原始尺寸不受支持')
     image = image.convert('RGBA')
-    image.thumbnail((400, 400))
+    image.thumbnail((limit, limit))
     out = io.BytesIO()
     image.save(out, format='PNG')
     result = out.getvalue()

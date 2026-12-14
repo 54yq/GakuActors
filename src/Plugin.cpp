@@ -11,6 +11,7 @@
 #include "NativeApi.hpp"
 #include "ActorUi.hpp"
 #include "SceneGate.hpp"
+#include <GakuStageSceneOwnership.h>
 #include "StageLoadHook.hpp"
 #include "PreLiveLoadHook.hpp"
 #include "DesktopProtocol.hpp"
@@ -59,6 +60,9 @@ struct State {
     std::string motionAssetScene;
     std::atomic<bool> ready{},stopped{};bool sceneRequested{},wasAdmitted{},diagnostics{};
     SceneGate gate;
+    GakuStageSceneOwnershipV1 stageOwner{};
+    GakuStageServiceV1 stage{};
+    uint64_t nextCastProbe{};
     int livePauseScene{},livePauseOwner{};bool ownsLivePause{};std::chrono::steady_clock::time_point nextLivePauseObserve{};
     CatalogStartupRead catalogStartup;
     bool catalogEnrichmentPending{},liveResourceScanned{};
@@ -378,6 +382,13 @@ static void RuntimeReadyImpl(void* context) {
         try{s.cameraCore.onRuntimeReady(s.cameraCoreState);}catch(...){Log(s,"Integrated camera startup failed",GAKU_LOG_ERROR);}
     }
 #endif
+    // Stage is activated after Actors. Resolve the optional services only
+    // after Loader has registered all plugins, outside actor callbacks.
+    if(s.host.queryService && Query(s,kGakuStageSceneOwnershipService,s.stageOwner)){
+        GakuStageServiceV1 api{};
+        if(s.host.queryService(s.host.hostContext,"gakustage.service/v1",1,sizeof(api),&api)==GAKU_OK &&
+           api.apiVersion==kGakuStageApiVersion)s.stage=api;
+    }
     const bool ready=s.native.Resolve(s.runtime.getGameAssembly());s.ready.store(ready,std::memory_order_release);
     Log(s,ready?"IL2CPP exports resolved; catalog available on desktop connection":"IL2CPP exports unavailable",ready?GAKU_LOG_INFO:GAKU_LOG_WARNING);
 }
@@ -388,6 +399,35 @@ static void ActorTickImpl(void* context,void* actor,float) {
     // enumerate models, request Master data or create game objects here.
     const auto scene=s.native.ObserveActorScene(actor);
     s.gate.Observe(scene.owner,scene.handle,scene.active,MonotonicMs());
+}
+static void RefreshStageCast(State& s,uint64_t now) {
+    GakuStageStatusSnapshot status{};
+    if(!s.stageOwner.ownsPhotographyBackground || !s.stage.GetStatus ||
+        !s.stageOwner.ownsPhotographyBackground() || !s.stage.GetStatus(&status)) {
+        s.gate.LeaveStage();
+        return;
+    }
+    const auto active=s.native.ActiveSceneName();
+    if(!SceneGate::StageMatches(status,active)){
+        s.gate.LeaveStage();
+        return;
+    }
+    if(s.gate.InStage() && s.gate.MatchesActive(active) && s.gate.Fresh(now))return;
+    // A paused director may stop actor callbacks. Revalidate the owner from
+    // real active controllers, never by enumerating the venue's VirtualActors.
+    if(now<s.nextCastProbe)return;
+    s.nextCastProbe=now+250;
+    const int previous=s.gate.Scene();
+    const bool entered=!s.gate.InStage() || !s.gate.MatchesActive(active);
+    const int owner=s.native.PhotographyCastOwner();
+    s.gate.ObserveStage(owner,active,now);
+    if(owner && (entered || previous!=owner)){
+        s.sceneRequested=true;s.nextScan={};
+        if(s.log.write){
+            const auto message="[GakuActors] Stage cast owner="+std::to_string(owner)+" active="+active;
+            s.log.write(s.log.context,GAKU_LOG_INFO,message.c_str());
+        }
+    }
 }
 static void TickImpl(void* context,float) {
     auto& s=*static_cast<State*>(context);if(s.stopped)return;
@@ -434,9 +474,11 @@ static void TickImpl(void* context,float) {
         s.panelCameraProcessing=false;s.snapshot=std::move(next);
     };
     try {
-        // Idle startup takes no Unity/Master/scene-enumeration path. Only an
-        // existing actor callback can open the performance-scene gate.
-        next.admitted=s.gate.Fresh(MonotonicMs());
+        // Ordinary startup still performs no scene enumeration. Stage can
+        // request a cast probe only while it owns a native photo venue.
+        const auto gateNow=MonotonicMs();
+        RefreshStageCast(s,gateNow);
+        next.admitted=s.gate.Fresh(gateNow);
         // A paused Live can stop the actor callback used to refresh the gate.
         // Keep it admitted only while our own pause still belongs to the same
         // active scene and a freshly re-discovered presenter confirms it.

@@ -20,28 +20,25 @@ const SIZES: [(&str, u32, u32, f32); 3] = [
 ];
 
 fn verify_home_geometry(ui: &Manager, size: &str) {
-    let (nav, directory) = if size == "compact" { (152.0, 180.0) } else { (186.0, 220.0) };
+    let (nav, directory) = if size == "compact" { (142.0, 208.0) } else { (178.0, 268.0) };
     assert!((ui.get_review_nav_width() - nav).abs() < 2.0, "{size}: navigation expanded");
     assert!((ui.get_review_home_directory_width() - directory).abs() < 2.0, "{size}: directory width changed");
     let header_y = ui.get_review_header_action_y();
     assert!((13.0..=18.0).contains(&header_y), "{size}: header buttons are off center (y = {header_y})");
 }
 
-// Measure the rendered surface itself. A fixed height never emits a Slint
-// size-change callback on its first frame, but its painted bounds are visible.
+// Check the painted preset surface extends to the bottom of the directory.
 fn verify_empty_panel(pixels: &[Rgb8Pixel], width: u32, height: u32, scale: f32, size: &str) {
-    let x = width * 2 / 3;
-    let rows = ((140.0 * scale) as u32..height).filter(|&y| {
-        let p = pixels[(y * width + x) as usize];
-        (p.r, p.g, p.b) == (26, 30, 41)
-    });
-    let (mut top, mut bottom) = (height, 0);
-    for y in rows {
-        top = top.min(y);
-        bottom = bottom.max(y);
-    }
-    let panel_height = bottom.saturating_sub(top) as f32 / scale;
-    assert!((145.0..=195.0).contains(&panel_height), "{size}: painted empty preset panel is {panel_height}px");
+    let panel_bottom = |x: u32| {
+        ((height / 2)..height).rev().find(|&y| {
+            let p = pixels[(y * width + x) as usize];
+            (p.r, p.g, p.b) == (35, 38, 43)
+        }).unwrap_or_else(|| panic!("{size}: no lower panel surface at {x}"))
+    };
+    let directory_x = if size == "compact" { 164.0 } else { 210.0 };
+    let directory = panel_bottom((directory_x * scale) as u32);
+    let presets = panel_bottom(width * 2 / 3);
+    assert!(directory.abs_diff(presets) <= 3, "{size}: directory and preset bottoms differ ({directory}, {presets})");
 }
 
 fn capture(window: &MinimalSoftwareWindow, output: Option<&Path>, state: &str, sizes: &[(&str, u32, u32, f32)], manager: Option<&Manager>) {
@@ -58,6 +55,15 @@ fn capture(window: &MinimalSoftwareWindow, output: Option<&Path>, state: &str, s
         assert_ne!((top.r, top.g, top.b), (0, 0, 0), "{state}/{size_name}: blank frame");
         assert!(top.r < 65 && body.r < 65, "{state}/{size_name}: unexpected light background");
         let name = format!("{state}-{size_name}");
+        if state.starts_with("version-") {
+            // Sample inside the left margin: the popup must hug its controls, never fill the sidebar.
+            let menu_rows=(0..height).filter(|y|{
+                let p=pixels[(*y*width+(16.0*scale) as u32)as usize];
+                (p.r,p.g,p.b)==(32,37,52)
+            }).count() as f32 / scale;
+            let target=match state {"version-available"=>120., "version-error"=>130., _=>85.};
+            assert!((menu_rows-target).abs()<10.,"{name} version menu height {menu_rows}");
+        }
         if let Some(dir) = output {
             let file = fs::File::create(dir.join(format!("{name}.png"))).unwrap();
             let mut encoder = png::Encoder::new(file, width, height);
@@ -66,17 +72,26 @@ fn capture(window: &MinimalSoftwareWindow, output: Option<&Path>, state: &str, s
             encoder.write_header().unwrap().write_image_data(&bytes).unwrap();
         }
         if let Some(ui) = manager {
-            let footer_start = height - (50.0 * scale) as u32;
-            let music_icon_painted = (footer_start..height).any(|y|
-                (((20.0 * scale) as u32)..((44.0 * scale) as u32)).any(|x| {
-                    let p = pixels[(y*width+x) as usize];
-                    p.r > 130 && p.g > 125 && p.b > 170
-                }));
-            assert_eq!(music_icon_painted, ui.get_libraries_unlocked(),
-                "{state}/{size_name}: last navigation icon must be visible only after unlock");
+            if ui.get_libraries_unlocked() {
+                use slint::{LogicalPosition, platform::PointerEventButton};
+                // Check the actual navigation hit target, including its bottom edge.
+                let y=if size_name=="compact" {222.0} else {322.0};
+                let row=if size_name=="compact" {32.} else {40.};
+                assert!(y>65. && y+row<=height as f32/scale,"{name}: music entry outside window at {y}");
+                let called=Rc::new(std::cell::Cell::new(false));
+                let result=called.clone();
+                ui.on_action(move |action,_| result.set(action=="music"));
+                for point in [y+2.,y+row/2.,y+row-2.] {
+                called.set(false);
+                let position=LogicalPosition::new(66.,point);
+                window.dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
+                window.dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
+                assert!(called.get(),"{name}: click at {point} must trigger music");
+                }
+            }
             if state.starts_with("home-") {
                 verify_home_geometry(ui, size_name);
-                if state != "home-populated" {
+                if matches!(state,"home-offline" | "home-startup-empty" | "zero-counts") {
                     verify_empty_panel(&pixels, width, height, scale, size_name);
                 }
             }
@@ -142,10 +157,171 @@ fn render_native_review_matrix() {
     state.render(&ui);
     assert_eq!(ui.get_presets().row_count(), 3);
     capture(&window, output, "home-populated", &SIZES, Some(&ui));
+    if let Some(game)=std::env::var_os("GAKU_REVIEW_GAME") {
+        state.list_icons=crate::legacy::icons::Cache::load(Path::new(&game));
+        if let Some(out)=output {
+            // Build only an isolated review cache. Never write into the supplied game.
+            state.list_icons.use_review_pixels(out);
+            let (ready,total)=state.list_icons.prepare_list_pixels().unwrap();
+            println!("review cache {ready}/{total}");
+        }
+        state.portraits=None;
+        let snapshot=state.snapshot.clone();
+        state.snapshot["resource_status"]="".into();
+        state.snapshot["creation_enabled"]=true.into();
+        let mut bodies=vec![];
+        let mut heads=vec![];
+        let mut presets=vec![];
+        for (i,(code,name)) in [("cstm-0053","应援造型"),("cstm-0004","舞台造型"),("cstm-0065","街头造型"),("casl-0000","日常搭配"),("cstm-0093","春日舞台"),("cstm-0185","特别演出服")].iter().enumerate() {
+            bodies.push(json!({"character":"amao","id":code,"name":name,"thumbnail":format!("img_cos_amao-{code}_body")}));
+            heads.push(json!({"character":"amao","id":code,"name":name,"thumbnail":format!("img_cos_costume_head_amao-{code}_head")}));
+            presets.push(json!({"character":"amao","id":code,"name":name,"body":code,"head":code,"builtin":i==0}));
+        }
+        state.snapshot["bodies"]=bodies.into();
+        state.snapshot["heads"]=heads.into();
+        state.snapshot["presets"]=presets.into();
+        state.render(&ui);
+        assert!(ui.get_presets().iter().all(|p|p.body_ready && p.head_ready));
+        capture(&window,output,"home-cache",&SIZES,Some(&ui));
+        ui.set_version_has_update(true);
+        ui.set_version_status("测试版本可用".into());
+        ui.set_version_latest_tag("v0.7.1".into());
+        capture(&window,None,"home-update",&SIZES,Some(&ui));
+        ui.set_version_has_update(false);
+        ui.set_version_status("已是最新版本".into());
+        let catalog=crate::offline_catalog::load(Path::new(&game));
+        if catalog["characters"].as_array().is_some_and(|v|v.len()>10) {
+            let original_directory=state.snapshot.clone();
+            for field in ["characters","resources","models","bodies","heads"] {
+                state.snapshot[field]=catalog[field].clone();
+            }
+            // Retain the sample presets with their exact local identifiers.
+            for preset in state.snapshot["presets"].as_array_mut().unwrap() {
+                let code=preset["id"].as_str().unwrap().to_owned();
+                preset["body"]=format!("amao-{code}").into();
+                preset["head"]=format!("costume_head_amao-{code}").into();
+            }
+            state.render(&ui);
+            let count=ui.get_characters().iter().filter(|r|r.head_ready).count();
+            println!("Directory portraits {count}/{}", ui.get_characters().row_count());
+            assert!(count>0);
+            let index=ui.get_directory_index();
+            assert!(index>=0);
+            let selection=ui.get_characters().row_data(index as usize).unwrap();
+            println!("Selected {} body {} head {} face {} hair {}",selection.label,selection.body_count,selection.head_count,selection.face_count,selection.hair_count);
+            assert!(ui.get_detail().contains("amao-cstm-0053"));
+            assert!(ui.get_detail().contains("costume_head_amao-cstm-0053"));
+            capture(&window,output,"directory",&SIZES,Some(&ui));
+            let busiest=ui.get_characters().iter()
+                .max_by_key(|r|r.body_count+r.head_count+r.face_count+r.hair_count).unwrap();
+            state.act(&ui,"character",&busiest.key);
+            assert_eq!(ui.get_character_name(),busiest.label);
+            println!("Largest {} body {} head {} face {} hair {}",busiest.label,busiest.body_count,busiest.head_count,busiest.face_count,busiest.hair_count);
+            capture(&window,output,"directory-largest",&SIZES,Some(&ui));
+            let row=ui.get_person_row();
+            let top=ui.get_dir_offset()+ui.get_directory_index() as f32*row;
+            assert!(top>= -0.5 && top+row<=ui.get_dir_size()+0.5,"resource counts must stay visible after resize: {top}");
+            if let Some(id)=std::env::var_os("GAKU_REVIEW_ACTOR") {
+                let who=id.to_string_lossy();
+                let saved=crate::offline_presets::load(Path::new(&game)).unwrap();
+                let matching=saved.into_iter().filter(|p|p["character"]==who.as_ref()).collect::<Vec<_>>();
+                assert!(!matching.is_empty());
+                let original=state.snapshot["presets"].take();
+                state.snapshot["presets"]=matching.clone().into();
+                state.act(&ui,"character",&who);
+                let original_notice=ui.get_notice();
+                ui.set_notice("人物目录已自动读取 · 场景就绪".into());
+                assert_eq!(ui.get_preset_count() as usize,matching.len());
+                for (entry,preset) in ui.get_presets().iter().zip(&matching) {
+                    assert_eq!(Some(entry.label.as_str()),preset["name"].as_str());
+                    assert!(entry.body_ready && entry.head_ready);
+                }
+                println!("Review {} presets {}",ui.get_character_name(),matching.len());
+                capture(&window,output,"saved-presets",&SIZES,Some(&ui));
+                let height=ui.get_person_row();
+                let neutral=ui.get_characters().iter().find(|r|r.body_count+r.head_count+r.face_count+r.hair_count==0);
+                if let Some(empty)=neutral {
+                    state.act(&ui,"character",&empty.key);
+                    assert!(ui.get_directory_index()>=0);
+                    capture(&window,output,"zero-counts",&SIZES[2..],Some(&ui));
+                    assert_eq!(height,ui.get_person_row());
+                }
+                ui.set_notice(original_notice);
+                state.snapshot["presets"]=original;
+            }
+            state.act(&ui,"character",&selection.key);
+            capture(&window,None,"directory-restored",&SIZES[2..],Some(&ui));
+            let x=ui.get_dir_right()-6.;
+            let top=ui.get_dir_top();
+            let h=ui.get_dir_size();
+            println!("directory rail {x} {top} {h}");
+            let press=|x,y|window.dispatch_event(WindowEvent::PointerPressed{position:LogicalPosition::new(x,y),button:PointerEventButton::Left});
+            let release=|x,y|window.dispatch_event(WindowEvent::PointerReleased{position:LogicalPosition::new(x,y),button:PointerEventButton::Left});
+            press(x,top+10.);
+            window.dispatch_event(WindowEvent::PointerMoved{position:LogicalPosition::new(x,top+h-2.)});
+            release(x,top+h-2.);
+            capture(&window,output,"directory-end",&SIZES[2..],None);
+            assert!(ui.get_dir_offset() < -100., "directory drag must move list");
+            press(x,top+1.); release(x,top+1.);
+            capture(&window,None,"directory-start",&SIZES[2..],None);
+            assert!(ui.get_dir_offset().abs()<1., "directory must jump back to top");
+            ui.set_search("amao".into()); state.render(&ui);
+            assert_eq!(ui.get_characters().row_count(),1);
+            capture(&window,output,"directory-search",&SIZES[2..],None);
+            ui.set_search("".into()); state.render(&ui);
+            press(66.,413.);release(66.,413.);
+            assert!(ui.get_settings());
+            capture(&window,output,"version-menu",&SIZES,None);
+            let update_clicked=Rc::new(std::cell::Cell::new(false));
+            let result=update_clicked.clone();
+            ui.on_action(move|action,_|result.set(action=="check-update"));
+            press(65.,366.);release(65.,366.);
+            assert!(update_clicked.get(),"manual update button");
+            ui.set_version_checking(true);
+            capture(&window,output,"version-checking",&SIZES[2..],None);
+            ui.set_version_checking(false);
+            ui.set_version_has_update(true);
+            capture(&window,output,"version-available",&SIZES[2..],None);
+            ui.set_version_has_update(false);
+            ui.set_version_error(true);
+            ui.set_version_status("等待 GitHub 响应超时或连接中断。".into());
+            capture(&window,output,"version-error",&SIZES[2..],None);
+            press(530.,395.);release(530.,395.);
+            assert!(!ui.get_settings());
+            ui.set_version_error(false);
+            ui.set_version_status("".into());
+            state.snapshot=original_directory;
+            state.render(&ui);
+        }
+        // Reuse the actual cached head/body pairs under distinct preset keys.
+        let originals=rows(&state.snapshot,"presets");
+        state.snapshot["presets"]=(0..(super::PAGE * 7)).map(|i|{
+            let mut preset=originals[i%originals.len()].clone();
+            preset["id"]=format!("review-{i}").into();
+            preset
+        }).collect::<Vec<_>>().into();
+        state.render(&ui);
+        let start=std::time::Instant::now();
+        for turn in 0..60 {
+            let forward=turn%12<6;
+            state.act(&ui,"preset-page",if forward {"1"} else {"-1"});
+            let page=if forward {turn%12+1} else {11-turn%12};
+            assert!(ui.get_preset_paged());
+            assert_eq!(ui.get_presets().row_count(),super::PAGE);
+            for (slot,p) in ui.get_presets().iter().enumerate(){
+                assert_eq!(p.key.as_str(),format!("review-{}",page*super::PAGE+slot));
+                assert!(p.body_ready && p.head_ready);
+            }
+            if turn==5 {capture(&window,output,"home-pages",&SIZES[2..],Some(&ui));}
+        }
+        println!("60 consecutive page actions, page data and thumbnails checked in {:?}",start.elapsed());
+        state.snapshot=snapshot;
+        state.render(&ui);
+    }
     state.act(&ui, "edit", "");
     state.render(&ui);
     assert_eq!(ui.get_page(), 4);
-    capture(&window, output, "preset-edit", &SIZES[..1], Some(&ui));
+    capture(&window, output, "preset-edit", &SIZES, Some(&ui));
     state.actor = key(&fixture["actors"][0]);
     state.act(&ui, "nav", "1");
     assert_eq!(ui.get_stage_markers().row_count(), 3);
@@ -178,15 +354,34 @@ fn render_native_review_matrix() {
     state.render(&ui);
     capture(&window, output, "scene-props-readonly", &SIZES[..1], Some(&ui));
     state.act(&ui, "nav", "5");
-    capture(&window, output, "stage-import", &SIZES[..1], Some(&ui));
+    assert_eq!(ui.get_page(),0, "obsolete photography page must return to presets");
     ui.set_library_mode(true);
     ui.set_library_status("资源库已连接".into());
     ui.set_library_manifest("示例清单".into());
+    ui.set_library_running(2);
+    ui.set_library_selection("已选择 1 项资源".into());
+    ui.set_library_selected(model(vec![Entry { label:"初始演出服".into(),..Default::default() }]));
+    ui.set_library_plan("2 个文件 · 3.5 MiB\n依赖完整，可以开始处理。".into());
+    ui.set_library_can_plan(true);
+    ui.set_library_can_submit(true);
+    ui.set_library_page("1 / 1 · 2 项".into());
     ui.set_library_resources(model(vec![
-        Entry { label:"初始演出服".into(), tags:"模型部件".into(), detail:"已缓存 · 2 个依赖".into(), ..Default::default() },
+        Entry { label:"初始演出服".into(), selected:true, tags:"模型部件".into(), detail:"已缓存 · 2 个依赖".into(), ..Default::default() },
         Entry { label:"舞台背景".into(), tags:"舞台与场景".into(), detail:"1 个依赖".into(), ..Default::default() },
     ]));
-    capture(&window, output, "resource-library", &SIZES[..1], None);
+    capture(&window, output, "resource-library", &SIZES, None);
+    let long_id="mdl_chr_hski-cstm-0123_body_material_accessory_ribbon_variant_0001";
+    ui.set_library_selected(model(vec![Entry{label:long_id.into(),..Default::default()}]));
+    ui.set_library_resources(model(vec![
+        Entry{label:long_id.into(),tags:"花海咲季 · 衣装 · 配饰 · 材质 · 纹理 · 舞台演出资源".into(),
+              detail:"已缓存 · 依赖 12 项 · 32.4 MiB".into(),selected:true,..Default::default()},
+        Entry{label:"舞台背景".into(),tags:"舞台与场景".into(),detail:"1 个依赖".into(),..Default::default()}
+    ]));
+    capture(&window,output,"resource-names",&SIZES,None);
+    ui.set_library_jobs(model(vec![Entry{label:long_id.into(),detail:"处理完成 · 1/1 · 已保存".into(),selected:true,..Default::default()}]));
+    ui.set_library_job_detail(format!("已完成\n{long_id}\n3.5 MiB").into());
+    ui.set_library_show_tasks(true);
+    capture(&window,output,"resource-tasks",&SIZES,None);
     ui.hide().unwrap();
     drop(ui);
     let music = crate::music_window::visual_fixture();

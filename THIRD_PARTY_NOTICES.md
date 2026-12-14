@@ -1,5 +1,7 @@
 # 来源与许可
 
+- 乐库在内存中解码 AWB 音轨时使用 vgmstream r2117 的 clHCA，源码与授权文本保留在 `vendor/clhca/`。16 位采样的缩放系数与同版 vgmstream 的 WAV 导出保持一致。桌面包中的授权文本位于 `GakuActors.Vgmstream/COPYING`。
+
 - 乐库清单解码和资源头掩码格式参考 [gkmasToolkit](https://github.com/kishidanatsumi/gkmasToolkit) 的 `ManifestDecryptor.py`、`octodb.proto` 和 `MaskedHeaderStream.py`。Live 音频导出使用 [UnityPy](https://github.com/K0lb3/UnityPy) 及其依赖；安装目录中的 `GakuActors.Desktop.deps` 保留各发行包的许可与元数据。通用音频解码使用 [vgmstream](https://github.com/vgmstream/vgmstream)；安装目录 `GakuActors.Vgmstream` 保留发布包的许可证和随附文件。
 
 - `include/GakuPlugin.h`、`include/GakuPaths.h`：复制自本地 `source-clock-fix/include`，基线 Git 提交 `5ecedd0`。为 GakuLoader C ABI v1 消费者头文件，未改动；随附来源仓的 MIT 许可于 `vendor/GakuMotion-LICENSE.txt`。不声称这些文件为本项目原创。

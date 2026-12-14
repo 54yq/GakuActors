@@ -1210,9 +1210,10 @@ dependencies = [
 
 [[package]]
 name = "gakuactors-desktop"
-version = "0.7.0"
+version = "0.8.2"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "png 0.17.16",
  "serde_json",
  "slint",

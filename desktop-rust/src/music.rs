@@ -9,6 +9,8 @@ pub(crate) const SCRIPT: &str = include_str!("music_catalog.py");
 const NO_WINDOW: u32 = 0x08000000;
 
 fn desktop_dir() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("GAKUACTORS_TEST_DESKTOP") { return Ok(dir.into()); }
     let exe = std::env::current_exe().map_err(|e| format!("无法定位桌面程序：{e}"))?;
     exe.parent().map(Path::to_path_buf).ok_or_else(|| "无法定位桌面程序目录。".into())
 }
@@ -47,16 +49,58 @@ pub fn game_root() -> Result<PathBuf,String> {
     Ok(root)
 }
 
-fn run_at(root: &Path, args: &[&std::ffi::OsStr]) -> Result<String,String> {
+fn catalog_command(root: &Path, args: &[&std::ffi::OsStr], cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<std::process::Output,String> {
+    use std::io::Write;
+    use std::process::Stdio;
     let mut cmd = python_command()?;
     let decoder = desktop_dir()?.join("GakuActors.Vgmstream/vgmstream-cli.exe");
-    cmd.arg("-c").arg(SCRIPT).arg("--game").arg(root).arg("--decoder").arg(decoder).args(args);
-    let output=cmd.output().map_err(|e| format!("无法启动音频工具：{e}"))?;
+    // Keep the embedded script outside the Windows command line length limit.
+    cmd.args(["-c", "import sys; exec(sys.stdin.buffer.read())"])
+        .arg("--game").arg(root).arg("--decoder").arg(decoder).args(args);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("无法启动音频工具：{e}"))?;
+    let sent = child.stdin.take().unwrap().write_all(SCRIPT.as_bytes());
+    let output = if let Some(cancel) = cancel {
+        // UnityPy may still be loading a Live bundle when the user switches.
+        // Drain both pipes while watching just this read-only decoder process.
+        use std::io::Read;
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut audio = Vec::new();
+        let mut errors = Vec::new();
+        let status = std::thread::scope(|scope| -> std::io::Result<_> {
+            let out = scope.spawn(|| stdout.read_to_end(&mut audio));
+            let err = scope.spawn(|| stderr.read_to_end(&mut errors));
+            let status = loop {
+                if let Some(status) = child.try_wait()? { break status; }
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            };
+            out.join().unwrap()?;
+            err.join().unwrap()?;
+            Ok(status)
+        }).map_err(|e| e.to_string())?;
+        std::process::Output { status, stdout: audio, stderr: errors }
+    } else {
+        child.wait_with_output().map_err(|e| e.to_string())?
+    };
+    sent.map_err(|e| e.to_string())?;
+    Ok(output)
+}
+
+fn checked_bytes(output: std::process::Output) -> Result<Vec<u8>, String> {
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("音频处理失败：{}", err.lines().last().unwrap_or("未知错误")));
     }
-    String::from_utf8(output.stdout).map_err(|e| e.to_string())
+    Ok(output.stdout)
+}
+
+fn run_at(root: &Path, args: &[&std::ffi::OsStr]) -> Result<String,String> {
+    String::from_utf8(checked_bytes(catalog_command(root, args, None)?)?).map_err(|e| e.to_string())
 }
 
 pub fn scan() -> Result<Vec<Value>,String> {
@@ -290,16 +334,34 @@ fn music_cache_request(mut connection: super::pipe::Client, name: &str, action: 
     }
     Ok(())
 }
-pub fn prepare_mp3_preview(name: &str, digest: &str, output: &Path) -> Result<(), String> {
+#[path="music_hca.rs"] mod hca;
+
+pub fn playback_bytes(song: &Value, mp3: bool, cancelled: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::Ordering;
     let root = game_root()?;
-    let args = ["--mp3-path".as_ref(), name.as_ref(), "--expect-md5".as_ref(), digest.as_ref()];
-    let mut source = run_at(&root, &args)?;
-    if source.trim().is_empty() {
-        download_at(&root, name)?;
-        source = run_at(&root, &args)?;
+    let digest = song["md5"].as_str().filter(|s| valid_digest(s)).ok_or("歌曲标识无效")?;
+    let track = selected_track(song);
+    if !mp3 {
+        let wave = preview_path(&root, digest, track);
+        if valid_wav(&wave) {
+            return std::fs::read(wave).map_err(|e| e.to_string());
+        }
     }
-    if source.trim().is_empty() { return Err("游戏 MP3 缓存校验失败，请刷新后重试。".into()); }
-    copy_audio(Path::new(source.trim()), output)
+    let data = song.to_string();
+    let number = track.to_string();
+    let mut args: Vec<&std::ffi::OsStr> = vec!["--preview".as_ref(), data.as_ref(), "--track".as_ref(), number.as_ref()];
+    if mp3 { args.push("--mp3".as_ref()); }
+    let mut output = catalog_command(&root, &args, Some(cancelled))?;
+    if output.status.code() == Some(3) && !cancelled.load(Ordering::Acquire) {
+        let name = song[if mp3 { "player_mp3_name" } else { "name" }].as_str().ok_or("音源无效")?;
+        download_at(&root, name)?;
+        if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
+        output = catalog_command(&root, &args, Some(cancelled))?;
+        if output.status.code() == Some(3) { return Err("音源不可用，请刷新乐库。".into()); }
+    }
+    let audio = checked_bytes(output)?;
+    if mp3 || song["kind"] == "live" { return Ok(audio); }
+    hca::decode(audio, cancelled)
 }
 
 fn copy_audio(source: &Path, output: &Path) -> Result<(), String> {

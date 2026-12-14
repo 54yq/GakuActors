@@ -42,14 +42,14 @@ fn stage_markers(actors: &[Value], selection: &str) -> Vec<StageMarker> {
     fn coordinate(actor: &Value, axis: usize) -> Option<f64> {
         actor["position"][axis].as_f64().filter(|v| v.is_finite())
     }
-    let positioned: Vec<_> = actors.iter().filter(|a|flag(a,"pose_supported")).filter_map(|a| Some((a, coordinate(a,0)?, coordinate(a,2)?))).collect();
+    let positioned: Vec<_> = actors.iter().enumerate().filter(|(_,a)|flag(a,"pose_supported")).filter_map(|(i,a)| Some(((i,a), coordinate(a,0)?, coordinate(a,2)?))).collect();
     let limit = positioned.iter().fold(2.5_f64, |limit, (_,x,z)| limit.max(x.abs()).max(z.abs()));
-    positioned.into_iter().map(|(actor,x,z)| {
+    positioned.into_iter().map(|((i,actor),x,z)| {
         let id=key(actor);
         let name=s(actor,"name");
         StageMarker {
             key:id.clone().into(), name:name.into(),
-            label:name.chars().last().unwrap_or('•').to_string().into(),
+            label:format!("{:02}", i+1).into(),
             x:(0.5+x/(2.0*limit)) as f32, z:(0.5+z/(2.0*limit)) as f32,
             selected:id==selection, ..Default::default()
         }
@@ -102,6 +102,24 @@ fn apply_initial_window_size(window:&slint::Window)->bool {
 }
 #[cfg(test)] mod window_sizing_tests {
     #[test] fn uses_work_area_and_respects_scaling(){assert_eq!(super::initial_window_size(1920,1080,1.0),(1320,960));for (sw,sh,dpi) in [(1024,768,1.5),(1920,1080,1.5),(2560,1440,1.25)] {let (w,h)=super::initial_window_size(sw,sh,dpi);assert!(w<=(sw-32) as u32&&h<=(sh-56) as u32);assert!((w as f64/h as f64-1.375).abs()<0.01);}assert_eq!(super::initial_window_size(3840,2160,1.0),(1320,960));}
+    #[test] fn footer_tracks_latest_change_without_replaying_old_messages() {
+        let mut state = super::State::default();
+        let mut snapshot = serde_json::json!({"notice":"人物已加入","resource_status":"交接完成"});
+        state.accept_snapshot(snapshot.clone());
+        assert_eq!(state.footer_notice(), "交接完成");
+        snapshot["notice"] = "人物已移除".into();
+        state.accept_snapshot(snapshot.clone());
+        assert_eq!(state.footer_notice(), "人物已移除");
+        state.message = "保存成功".into();
+        state.accept_snapshot(snapshot.clone());
+        assert_eq!(state.footer_notice(), "保存成功");
+        snapshot["prelive_catalog_status"] = "目录已刷新".into();
+        state.accept_snapshot(snapshot.clone());
+        assert_eq!(state.footer_notice(), "目录已刷新");
+        snapshot["prelive_catalog_status"] = "".into();
+        state.accept_snapshot(snapshot);
+        assert!(state.footer_notice().is_empty());
+    }
     #[test] fn explains_unavailable_game_database(){assert!(super::catalog_notice("not found master db file").contains("重试目录"));}
     #[test] fn high_dpi_startup_preserves_logical_size_when_space_allows(){assert_eq!(super::initial_window_size(2560,1600,1.5),(1980,1440));assert_eq!(super::initial_window_size(3840,2160,2.0),(2640,1920));}
 }
@@ -126,6 +144,18 @@ fn offline_snapshot(game: Option<&std::path::Path>) -> Value {
         }
     }
     snapshot
+}
+
+// Show the exact saved ID even when the costume has a translated name.
+fn preset_part_detail(snapshot: &Value, group: &str, label: &str, id: &str) -> String {
+    let name = snapshot[group].as_array()
+        .and_then(|parts| parts.iter().find(|part| s(part, "id") == id))
+        .map_or("", |part| s(part, "name"));
+    if name.is_empty() || name == id {
+        format!("{label}：{id}")
+    } else {
+        format!("{label}：{name}\n{id}")
+    }
 }
 
 // One pipe owner. Commands are drained before thumbnail work; memory and queues
@@ -262,9 +292,11 @@ fn visibility_request(r:&Value,hidden:bool)->Option<Value>{
 }
 #[derive(Default)]
 struct State {
+    latest_notice:Option<&'static str>,
     snapshot:Value,tx:Option<mpsc::SyncSender<Work>>,connected:bool,connection_detail:String,character:String,preset:String,actor:String,resource:String,
     body:String,head:String,edit_id:String,raw:[Vec<people_catalog::RawChoice>;3],cache:HashMap<String,Pictures>,lru:VecDeque<String>,requested:HashSet<String>,
     list_icons:legacy::icons::Cache,picture_queue:PictureQueue,
+    portraits:Option<HashMap<String,Image>>,
     visible_pictures:VecDeque<(String,Value)>,picture_retry:HashMap<String,Instant>,
     tree_rows:Vec<scene_tree::TreeRow>,collapsed:HashSet<String>,notes:BTreeMap<String,String>,notes_path:Option<std::path::PathBuf>,notes_error:bool,yaw_dirty:bool,
     part_people:Vec<(String,String)>,part_filter:[String;2],
@@ -272,6 +304,27 @@ struct State {
     version_tx:Option<mpsc::Sender<(bool,version_check::VersionOutcome)>>,version_checking:bool,release_url:String,
 }
 impl State {
+    // Snapshots have no event timestamps. For simultaneous changes prefer
+    // direct operation feedback over background catalog progress.
+    fn accept_snapshot(&mut self, next: Value) {
+        let changed = ["store_notice", "resource_status", "notice", "resource_catalog_notice", "prelive_catalog_status"]
+            .into_iter().find(|&k| !s(&next,k).trim().is_empty() && s(&next,k) != s(&self.snapshot,k));
+        if let Some(key) = changed {
+            self.latest_notice = Some(key);
+            self.message.clear();
+        } else if self.latest_notice.is_some_and(|k| s(&next,k).trim().is_empty()) {
+            self.latest_notice = None;
+        }
+        self.snapshot = next;
+    }
+    fn footer_notice(&self) -> String {
+        if !self.message.is_empty() { return self.message.clone(); }
+        match self.latest_notice {
+            Some("prelive_catalog_status") => catalog_notice(s(&self.snapshot,"prelive_catalog_status")),
+            Some(key) => s(&self.snapshot,key).to_owned(),
+            None => String::new(),
+        }
+    }
     fn send(&mut self,mut v:Value){if !self.connected&&!matches!(v["action"].as_str(),Some("save_preset"|"delete_preset")){return;}v["version"]=1.into();if let Some(tx)=&self.tx {if tx.try_send(Work::Command(v)).is_err(){self.message="操作队列忙，请稍后重试。".into();}}else{self.message="游戏插件未连接。".into();}}
     fn image_key(&self, base: &str, request: &Value) -> String {
         let names = legacy::icons::names(&self.snapshot, request);
@@ -407,13 +460,17 @@ impl State {
         ui.set_can_scan_catalog(!self.catalog_scan && if self.connected {can_read_game} else {self.tx.is_some()&&self.game_configured});
         ui.set_can_scan_resources(can_read_game);
         ui.set_scene_scan_status(s(&self.snapshot,"resource_status").into());
-        ui.set_status(if !self.connected{self.connection_detail.clone().into()}else if flag(&self.snapshot,"offline_catalog"){if flag(&self.snapshot,"offline_provisional"){"正在浏览游戏安装目录中的人物图标".into()}else{"正在浏览本地人物目录；场景操作需进入拍摄或 Live".into()}}else{s(&self.snapshot,"status").into()});ui.set_notice(if self.message.is_empty(){["prelive_catalog_status","resource_catalog_notice","notice","resource_status","store_notice"].iter().map(|k|if *k=="prelive_catalog_status"{catalog_notice(s(&self.snapshot,k))}else{s(&self.snapshot,k).to_owned()}).filter(|x|!x.is_empty()).collect::<Vec<_>>().join(" · ").into()}else{self.message.clone().into()});
+        ui.set_status(if !self.connected{self.connection_detail.clone().into()}else if flag(&self.snapshot,"offline_catalog"){if flag(&self.snapshot,"offline_provisional"){"正在浏览游戏安装目录中的人物图标".into()}else{"正在浏览本地人物目录；场景操作需进入拍摄或 Live".into()}}else{s(&self.snapshot,"status").into()});ui.set_notice(self.footer_notice().into());
         let chars=rows(&self.snapshot,"characters");if !chars.iter().any(|v|s(v,"id")==self.character){self.character=chars.first().map(|v|s(v,"id").to_owned()).unwrap_or_default();}
         ui.set_character_count(chars.len().min(i32::MAX as usize) as i32);
         ui.set_character_name(chars.iter().find(|v| s(v,"id")==self.character).map(|v| s(v,"name")).unwrap_or_default().into());
         ui.set_scene_name(s(&self.snapshot,"active_scene_name").into());
         let counts=people_catalog::counts(&self.snapshot);let query=ui.get_search().to_lowercase();let presets:Vec<_>=rows(&self.snapshot,"presets").into_iter().filter(|v|s(v,"character")==self.character).collect();
-        ui.set_characters(model(chars.iter().filter(|v|s(v,"name").to_lowercase().contains(&query)||s(v,"id").contains(&query)).map(|v|Entry{key:s(v,"id").into(),label:s(v,"name").into(),detail:{let empty=people_catalog::Counts::default();let c=counts.get(s(v,"id")).unwrap_or(&empty);format!("身体 {} · 头部组合 {}\n脸部 {} · 发型 {}",c.bodies,c.heads,c.faces,c.hairs).into()},body_count:counts.get(s(v,"id")).map_or(0,|c|c.bodies.min(i32::MAX as usize) as i32),head_count:counts.get(s(v,"id")).map_or(0,|c|c.heads.min(i32::MAX as usize) as i32),face_count:counts.get(s(v,"id")).map_or(0,|c|c.faces.min(i32::MAX as usize) as i32),hair_count:counts.get(s(v,"id")).map_or(0,|c|c.hairs.min(i32::MAX as usize) as i32),selected:s(v,"id")==self.character,..Default::default()}).collect()));
+        let portraits = self.portraits.get_or_insert_with(|| self.list_icons.portraits());
+        let directory:Vec<Entry>=chars.iter().filter(|v|s(v,"name").to_lowercase().contains(&query)||s(v,"id").contains(&query)).map(|v|Entry{head:portraits.get(s(v,"id")).cloned().unwrap_or_default(),head_ready:portraits.contains_key(s(v,"id")),key:s(v,"id").into(),label:s(v,"name").into(),detail:{let empty=people_catalog::Counts::default();let c=counts.get(s(v,"id")).unwrap_or(&empty);format!("身体 {} · 头部组合 {}\n脸部 {} · 发型 {}",c.bodies,c.heads,c.faces,c.hairs).into()},body_count:counts.get(s(v,"id")).map_or(0,|c|c.bodies.min(i32::MAX as usize) as i32),head_count:counts.get(s(v,"id")).map_or(0,|c|c.heads.min(i32::MAX as usize) as i32),face_count:counts.get(s(v,"id")).map_or(0,|c|c.faces.min(i32::MAX as usize) as i32),hair_count:counts.get(s(v,"id")).map_or(0,|c|c.hairs.min(i32::MAX as usize) as i32),selected:s(v,"id")==self.character,..Default::default()}).collect();
+        let index=directory.iter().position(|e|e.selected);
+        ui.set_directory_index(index.map_or(-1,|i|i as i32));
+        ui.set_characters(model(directory));
         if !presets.iter().any(|v|s(v,"id")==self.preset){self.preset=presets.first().map(|v|s(v,"id").to_owned()).unwrap_or_default();}
         ui.set_body_placeholder("暂无图片".into());ui.set_head_placeholder("暂无图片".into());let page=ui.get_page();let current=presets.iter().find(|v|s(v,"id")==self.preset).cloned();let mut pictures=Pictures::default();
         ui.set_can_undo(self.undo.as_ref().is_some_and(|p|!rows(&self.snapshot,"presets").iter().any(|v|s(v,"id")==s(p,"id")))&&flag(&self.snapshot,"writable"));
@@ -421,9 +478,14 @@ impl State {
         if page==0 {
             let xs=self.paged(&presets,0);let selected=self.preset.clone();ui.set_presets(model(xs.iter().map(|v|self.entry(v,"preset",&selected)).collect()));
             ui.set_preset_pager(self.pager(presets.len(),0).into());
-            if let Some(p)=current {let req=json!({"version":1,"action":"load_thumbnail","preset_id":self.preset});let k=self.image_key(&format!("preset:{}",self.preset),&req);self.request(k.clone(),req);pictures=self.cache.get(&k).cloned().unwrap_or_default();ui.set_selection(s(&p,"name").into());let detail=if !s(&p,"bodyAsset").is_empty(){format!("身体：{}\n脸部：{}\n头发：{}",s(&p,"bodyAsset"),s(&p,"faceAsset"),s(&p,"hairAsset"))}else if !s(&p,"factory").is_empty(){format!("人物模型：{}",s(&p,"name"))}else{format!("身体：{}\n头部：{}",s(&p,"body"),s(&p,"head"))};ui.set_detail(detail.into());ui.set_can_delete(!flag(&p,"builtin")&&flag(&self.snapshot,"writable"));}
+            ui.set_preset_count(presets.len() as i32);
+            ui.set_builtin_preset(current.as_ref().is_some_and(|p|flag(p,"builtin")));
+            ui.set_preset_paged(presets.len()>PAGE);
+            if let Some(p)=current {let req=json!({"version":1,"action":"load_thumbnail","preset_id":self.preset});let k=self.image_key(&format!("preset:{}",self.preset),&req);self.request(k.clone(),req);pictures=self.cache.get(&k).cloned().unwrap_or_default();ui.set_selection(s(&p,"name").into());let detail=if !s(&p,"bodyAsset").is_empty(){format!("身体：{}\n脸部：{}\n头发：{}",s(&p,"bodyAsset"),s(&p,"faceAsset"),s(&p,"hairAsset"))}else if !s(&p,"factory").is_empty(){format!("人物模型：{}",s(&p,"name"))}else{format!("{}\n{}",
+                    preset_part_detail(&self.snapshot,"bodies","身体",s(&p,"body")),
+                    preset_part_detail(&self.snapshot,"heads","头部",s(&p,"head")))};ui.set_detail(detail.into());ui.set_can_delete(!flag(&p,"builtin")&&flag(&self.snapshot,"writable"));}
         }
-        let actors=rows(&self.snapshot,"actors");ui.set_references(strings(actors.iter().map(|v|format!("与 {} 同位置",s(v,"name"))).collect()));let ri=actors.iter().position(|a|a["instance"].as_i64()==Some(self.reference)).or(if actors.is_empty(){None}else{Some(0)});self.reference=ri.and_then(|i|actors[i]["instance"].as_i64()).unwrap_or(0);ui.set_reference_index(ri.map(|i|i as i32).unwrap_or(-1));ui.set_stage_available(self.connected&&flag(&self.snapshot,"stage_available"));ui.set_stage_index(self.snapshot["stage_choice"].as_i64().unwrap_or(0) as i32);ui.set_stage_status(s(&self.snapshot,"stage_status").into());
+        let actors=rows(&self.snapshot,"actors");ui.set_references(strings(actors.iter().map(|v|format!("与 {} 同位置",s(v,"name"))).collect()));let ri=actors.iter().position(|a|a["instance"].as_i64()==Some(self.reference)).or(if actors.is_empty(){None}else{Some(0)});self.reference=ri.and_then(|i|actors[i]["instance"].as_i64()).unwrap_or(0);ui.set_reference_index(ri.map(|i|i as i32).unwrap_or(-1));
         if page==4 {
             if ui.get_raw_mode(){self.raw_choices(ui);}
             let bodies=self.part_rows(ui,"bodies");let heads=self.part_rows(ui,"heads");
@@ -456,13 +518,19 @@ impl State {
         if (1..=2).contains(&page){let query=ui.get_resource_search().to_lowercase();
             let resources=rows(&self.snapshot,"scene_resources");
             ui.set_actor_count(actors.len().min(i32::MAX as usize) as i32);
-            ui.set_actors(model(actors.iter().filter(|v|s(v,"name").to_lowercase().contains(&query)).map(|v| {
+            let actor_no=actors.iter().position(|v|key(v)==self.actor);
+            ui.set_actor_number(actor_no.map(|i|format!("{:02}",i+1)).unwrap_or_default().into());
+            ui.set_actors(model(actors.iter().enumerate().filter(|(_,v)|s(v,"name").to_lowercase().contains(&query)).map(|(i,v)| {
                 let name=s(v,"name");
                 let visibility=actor_visibility(&resources,v);
+                let who=s(v,"character");
+                let who=if who.is_empty() {chars.iter().find(|c|s(c,"name")==name).map_or("",|c|s(c,"id"))} else {who};
+                let portrait=self.portraits.as_ref().and_then(|images|images.get(who));
                 Entry {
                     key:key(v).into(),
                     label:name.into(),
-                    avatar:name.chars().last().unwrap_or('•').to_string().into(),
+                    avatar:format!("{:02}",i+1).into(),
+                    head:portrait.cloned().unwrap_or_default(),head_ready:portrait.is_some(),
                     detail:if flag(v,"owned"){"本插件新增".into()}else{"场景原有人物".into()},
                     selected:key(v)==self.actor,
                     hidden:visibility.is_some_and(|resource|flag(resource,"hidden")),
@@ -524,7 +592,7 @@ impl State {
     }
     fn act(&mut self,ui:&Manager,action:&str,arg:&str){
         self.message.clear();match action {
-            "nav"=>{let page=arg.parse().unwrap_or(0);let page=if page==3{2}else{page};ui.set_page(page);self.pose_dirty=false;},
+            "nav"=>{let page=arg.parse().unwrap_or(0);let page=match page{0..=2|4=>page,3=>2,_=>0};ui.set_page(page);self.pose_dirty=false;},
             "character"=>{self.character=arg.into();self.preset.clear();self.pages=[0;3];},"preset"=>self.preset=arg.into(),
             "body-person" | "head-person" => {
                 let (index, selected) = if action == "body-person" {
@@ -589,6 +657,7 @@ impl State {
                     if let Some(vtx)=self.version_tx.clone() {
                         self.version_checking=true;
                         ui.set_version_checking(true);
+                        ui.set_version_error(false);
                         ui.set_version_status("正在检查 GitHub 版本…".into());
                         std::thread::spawn(move || {
                             let cfg=version_check::RepoConfig::gaku_actors();
@@ -664,7 +733,7 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
     std::thread::spawn(move||worker(client,rx,events_tx,worker_pictures));
     let notes_path=legacy::music::game_root().ok().map(|p|p.join("GakuLoader/Configs/gakuactors/scene-notes.json"));
     let (notes,notes_error)=match notes_path.as_ref().map(|p|scene_tree::load_notes(p)){Some(Ok(v))=>(v,false),Some(Err(_))=>(BTreeMap::new(),true),None=>(BTreeMap::new(),true)};
-    let state=Rc::new(RefCell::new(State{snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),list_icons:legacy::music::game_root().ok().as_deref().map(legacy::icons::Cache::load).unwrap_or_default(),picture_queue,visible_pictures:VecDeque::new(),picture_retry:HashMap::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,part_people:Vec::new(),part_filter:Default::default(),pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
+    let state=Rc::new(RefCell::new(State{latest_notice:None,snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),portraits:None,list_icons:legacy::music::game_root().ok().as_deref().map(legacy::icons::Cache::load).unwrap_or_default(),picture_queue,visible_pictures:VecDeque::new(),picture_retry:HashMap::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,part_people:Vec::new(),part_filter:Default::default(),pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
     let library=Rc::new(RefCell::new(resource_library::Library::new()));
     let weak=ui.as_weak();let lib=library.clone();ui.on_library_action(move|action,arg|{if let Some(ui)=weak.upgrade(){lib.borrow_mut().action(&ui,&action,&arg);}});
     let weak=ui.as_weak();let st=state.clone();ui.on_action(move|a,b|{if let Some(ui)=weak.upgrade(){st.borrow_mut().act(&ui,&a,&b);}});
@@ -690,13 +759,13 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
             ui.set_picture_checking(false);
         }
     });
-    let st=state.clone();ui.on_stage_selected(move|choice|st.borrow_mut().send(json!({"action":"select_stage","choice":choice})));
+
     let weak=ui.as_weak();let st=state.clone();ui.on_changed(move|kind|{if let Some(ui)=weak.upgrade(){let mut st=st.borrow_mut();if kind=="cross"{st.body.clear();st.head.clear();st.pages=[0;3];st.raw_choices(&ui);}st.render(&ui);}});
     state.borrow_mut().render(&ui);
     ui.show()?;
     let mut startup_size_ready=apply_initial_window_size(ui.window());
     {let weak=ui.as_weak();let state=state.clone();ui.on_drag_position(move |axis,delta|{let Some(ui)=weak.upgrade()else{return;};if !delta.is_finite()||delta==0.0{return;}let mut st=state.borrow_mut();if axis.as_str()=="朝向" {let value=signed_yaw(ui.get_yaw_pos() as f64+delta as f64*0.1);ui.set_yaw_pos(value as f32);ui.set_yaw_value(format!("{value:.1}").into());st.yaw_dirty=true;if let Some(a)=st.actor_value(){st.send(json!({"action":"set_yaw","instance":a["instance"],"degrees":value.rem_euclid(360.0)}));}return;}let mut values=[ui.get_x_value().parse::<f64>().unwrap_or(0.0),ui.get_y_value().parse::<f64>().unwrap_or(0.0),ui.get_z_value().parse::<f64>().unwrap_or(0.0)];let i=match axis.as_str(){"X"=>0,"Y"=>1,"Z"=>2,_=>return};let current=match i{0=>ui.get_x_pos(),1=>ui.get_y_pos(),_=>ui.get_z_pos()};values[i]=(current as f64+delta as f64*0.01).clamp(-10000.0,10000.0);match i{0=>{ui.set_x_pos(values[i] as f32);ui.set_x_value(format!("{:.2}",values[i]).into());},1=>{ui.set_y_pos(values[i] as f32);ui.set_y_value(format!("{:.2}",values[i]).into());},_=>{ui.set_z_pos(values[i] as f32);ui.set_z_value(format!("{:.2}",values[i]).into());}};st.pose_dirty=true;if let Some(a)=st.actor_value(){st.send(json!({"action":"move","instance":a["instance"],"position":values}));}});}
-    let timer=slint::Timer::default();let weak=ui.as_weak();let lib=library.clone();let mut title_bar_ready=false;timer.start(slint::TimerMode::Repeated,Duration::from_millis(160),move||{let Some(ui)=weak.upgrade()else{return;};lib.borrow_mut().poll(&ui);if !startup_size_ready{startup_size_ready=apply_initial_window_size(ui.window());}if !title_bar_ready{title_bar_ready=music_window::platform::sync_title_bar(ui.window(),2);}let mut st=state.borrow_mut();for (manual,outcome) in ver_rx.try_iter(){st.version_checking=false;ui.set_version_checking(false);match outcome{version_check::VersionOutcome::UpdateAvailable{latest_tag,html_url,prerelease,..}=>{st.release_url=html_url;ui.set_version_has_update(true);ui.set_version_latest_tag(latest_tag.clone().into());ui.set_version_status(if prerelease{format!("发现预发布版 {latest_tag}")}else{format!("发现新版本 {latest_tag}")}.into());},version_check::VersionOutcome::UpToDate{html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status("已是最新版本".into());},version_check::VersionOutcome::AheadOfRelease{latest_tag,html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(format!("本地开发版（线上 {latest_tag}）").into());},version_check::VersionOutcome::Failed{reason}=>{ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(if manual{reason}else{String::new()}.into());}}}let now=Instant::now();let retry_count=st.picture_retry.len();st.picture_retry.retain(|_, deadline| *deadline>now);let mut dirty=retry_count!=st.picture_retry.len();for e in events_rx.try_iter().take(16){dirty=true;match e {Event::IconsUpdated(cache)=>{st.list_icons=cache;st.picture_retry.clear();let empty:Vec<_>=st.cache.iter().filter(|(k,p)|if k.starts_with("part:body:"){p.body.size().width==0}else if k.starts_with("part:head:"){p.head.size().width==0}else{p.body.size().width==0||p.head.size().width==0}).map(|(k,_)|k.clone()).collect();for k in empty{st.cache.remove(&k);st.lru.retain(|x|x!=&k);}},Event::Snapshot(v)=>{if flag(&v,"runtime")&&st.message=="游戏连接已断开，正在等待重新连接。"{st.message.clear();}st.snapshot=v;},Event::Picture(k,a,b)=>st.picture(k,a,b),Event::NotesSaved(result)=>{st.message=match result{Ok(())=>"备注已保存。".into(),Err(e)=>format!("备注保存失败：{e}")};},Event::CatalogRead(result)=>{st.catalog_scan=false;st.message=result.unwrap_or_else(|e|format!("读取本地人物目录失败：{e}"));},Event::PresetWriteFailed(error)=>{st.save=None;st.message=error;},Event::Probe(notice)=>{if st.message=="游戏连接已断开，正在等待重新连接。"||st.message.ends_with("；窗口会继续自动检测。") {st.message=format!("{notice}；窗口会继续自动检测。");}st.connection_detail=notice;},Event::RetryFailed(notice)=>{st.connection_detail=notice.clone();st.message=format!("{notice}；窗口会继续自动检测。");},Event::Connected=>{st.connected=true;st.connection_detail.clear();st.message.clear();},Event::Disconnected=>{st.connected=false;st.connection_detail="正在检测游戏".into();st.requested.clear();st.snapshot=json!({"status":"游戏连接已断开，等待重新连接","runtime":false});st.message="游戏连接已断开，正在等待重新连接。".into();}}}if dirty||st.save.is_some()||st.catalog_scan{st.render(&ui);}});
+    let timer=slint::Timer::default();let weak=ui.as_weak();let lib=library.clone();let mut title_bar_ready=false;timer.start(slint::TimerMode::Repeated,Duration::from_millis(160),move||{let Some(ui)=weak.upgrade()else{return;};lib.borrow_mut().poll(&ui);if !startup_size_ready{startup_size_ready=apply_initial_window_size(ui.window());}if !title_bar_ready{title_bar_ready=music_window::platform::sync_title_bar(ui.window(),2);}let mut st=state.borrow_mut();for (manual,outcome) in ver_rx.try_iter(){st.version_checking=false;ui.set_version_checking(false);ui.set_version_error(manual && matches!(&outcome,version_check::VersionOutcome::Failed{..}));match outcome{version_check::VersionOutcome::UpdateAvailable{latest_tag,html_url,prerelease,..}=>{st.release_url=html_url;ui.set_version_has_update(true);ui.set_version_latest_tag(latest_tag.clone().into());ui.set_version_status(if prerelease{format!("发现预发布版 {latest_tag}")}else{format!("发现新版本 {latest_tag}")}.into());},version_check::VersionOutcome::UpToDate{html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status("已是最新版本".into());},version_check::VersionOutcome::AheadOfRelease{latest_tag,html_url,..}=>{st.release_url=html_url;ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(format!("本地开发版（线上 {latest_tag}）").into());},version_check::VersionOutcome::Failed{reason}=>{ui.set_version_has_update(false);ui.set_version_latest_tag("".into());ui.set_version_status(if manual{reason}else{String::new()}.into());}}}let now=Instant::now();let retry_count=st.picture_retry.len();st.picture_retry.retain(|_, deadline| *deadline>now);let mut dirty=retry_count!=st.picture_retry.len();for e in events_rx.try_iter().take(16){dirty=true;match e {Event::IconsUpdated(cache)=>{st.list_icons=cache;st.portraits=None;st.picture_retry.clear();let empty:Vec<_>=st.cache.iter().filter(|(k,p)|if k.starts_with("part:body:"){p.body.size().width==0}else if k.starts_with("part:head:"){p.head.size().width==0}else{p.body.size().width==0||p.head.size().width==0}).map(|(k,_)|k.clone()).collect();for k in empty{st.cache.remove(&k);st.lru.retain(|x|x!=&k);}},Event::Snapshot(v)=>{if flag(&v,"runtime")&&st.message=="游戏连接已断开，正在等待重新连接。"{st.message.clear();}st.accept_snapshot(v);},Event::Picture(k,a,b)=>st.picture(k,a,b),Event::NotesSaved(result)=>{st.message=match result{Ok(())=>"备注已保存。".into(),Err(e)=>format!("备注保存失败：{e}")};},Event::CatalogRead(result)=>{st.catalog_scan=false;st.message=result.unwrap_or_else(|e|format!("读取本地人物目录失败：{e}"));},Event::PresetWriteFailed(error)=>{st.save=None;st.message=error;},Event::Probe(notice)=>{if st.message=="游戏连接已断开，正在等待重新连接。"||st.message.ends_with("；窗口会继续自动检测。") {st.message=format!("{notice}；窗口会继续自动检测。");}st.connection_detail=notice;},Event::RetryFailed(notice)=>{st.connection_detail=notice.clone();st.message=format!("{notice}；窗口会继续自动检测。");},Event::Connected=>{st.connected=true;st.connection_detail.clear();st.message.clear();},Event::Disconnected=>{st.connected=false;st.connection_detail="正在检测游戏".into();st.requested.clear();st.snapshot=json!({"status":"游戏连接已断开，等待重新连接","runtime":false});st.message="游戏连接已断开，正在等待重新连接。".into();}}}if dirty||st.save.is_some()||st.catalog_scan{st.render(&ui);}});
     music_window::platform::sync_title_bar(ui.window(),2);
     ui.run()?;Ok(())
 }

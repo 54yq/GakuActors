@@ -1,28 +1,29 @@
 export global ActorsTheme {
-    out property <color> accent:#beb8ff;
-    out property <color> text:#eff1f7;
-    out property <color> muted:#a7b0c5;
-    out property <color> line:#2b3243;
-    out property <color> paper:#101219;
-    out property <color> panel:#1a1e29;
-    out property <color> header:#171a24;
-    out property <color> aside:#151821;
-    out property <color> soft:#252b3c;
+    out property <color> accent:#b9b6e4;
+    out property <color> outline:#999ab9;
+    out property <color> text:#dfe2e6;
+    out property <color> muted:#a8afb9;
+    out property <color> line:#373b42;
+    out property <color> paper:#1b1d21;
+    out property <color> panel:#23262b;
+    out property <color> header:#202227;
+    out property <color> aside:#1e2025;
+    out property <color> soft:#2c3036;
     out property <color> selection:#2b2a49;
-    out property <color> inset:#131620;
+    out property <color> inset:#1c1e23;
     out property <color> success:#85d8ae;
     out property <color> on-accent:#171531;
-    out property <color> control:#222838;
-    out property <color> control-line:#394257;
+    out property <color> control:#30343c;
+    out property <color> control-line:#474c56;
     out property <color> tag:#212b40;
     out property <color> tag-line:#3a455e;
     out property <color> tag-text:#bfcdf6;
-    out property <color> nav-text:#bbc3d6;
+    out property <color> nav-text:#bdc3cd;
     out property <color> selected-text:#e1ddff;
     out property <color> hint:#25253c;
     out property <color> warning:#e7c17c;
     out property <length> header-height:65px;
-    out property <length> sidebar-width:186px;
+    out property <length> sidebar-width:178px;
     out property <length> content-gutter:24px;
     out property <length> workspace-gap:16px;
 }
@@ -39,7 +40,7 @@ export component Divider inherits Rectangle {
 }
 export component PageTitle inherits Text {
     color: ActorsTheme.text;
-    font-size: 27px;
+    font-size: 23px;
     font-weight: 700;
     min-width: 0px;
     overflow: elide;
@@ -122,6 +123,41 @@ export component NightCheck inherits Rectangle {
         pointer := TouchArea {
             enabled: root.enabled;
             clicked => { keyboard.focus(); root.toggle(); }
+        }
+    }
+}
+
+
+// The thumb stays slim while the full gutter responds to drag and wheel input.
+export component ScrollRail inherits Rectangle {
+    in property <length> extent;
+    in-out property <length> offset;
+    property <length> limit: Math.max(0px,root.extent - self.height);
+    property <length> travel: Math.max(1px,self.height - thumb.height);
+    width:12px;
+    visible: limit > 0.5px;
+    thumb := Rectangle {
+        width: drag.pressed || drag.has-hover ? 6px : 4px;
+        height: Math.min(parent.height,Math.max(30px,parent.height * (parent.height / Math.max(1px,root.extent))));
+        x:(parent.width - self.width)/2;
+        y:root.travel * Math.clamp(-root.offset/Math.max(1px,root.limit),0,1);
+        border-radius:3px;
+        background:drag.pressed ? ActorsTheme.accent : drag.has-hover ? #8993ad : #515a70;
+        animate background, width {duration:110ms;}
+    }
+    drag := TouchArea {
+        property <length> grab;
+        pointer-event(e) => {
+            if e.button==PointerEventButton.left && e.kind==PointerEventKind.down {
+                self.grab = self.mouse-y>=thumb.y && self.mouse-y<=thumb.y+thumb.height ? self.mouse-y - thumb.y : thumb.height/2;
+                root.offset = -root.limit * Math.clamp((self.mouse-y - self.grab)/root.travel,0,1);
+            }
+        }
+        moved => { if self.pressed {root.offset = -root.limit * Math.clamp((self.mouse-y - self.grab)/root.travel,0,1);} }
+        scroll-event(e) => {
+            if e.delta-y==0px {return reject;}
+            root.offset = Math.clamp(root.offset + e.delta-y,-root.limit,0px);
+            return accept;
         }
     }
 }

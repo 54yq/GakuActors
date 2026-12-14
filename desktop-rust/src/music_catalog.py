@@ -223,9 +223,10 @@ def add_titles(entries, game):
             item['performer_is_group'] = True
 
 
-def hca_streams(path):
+def hca_streams(path, data=None):
     """Return bounded stream slices from an AFS2 archive, without modifying it."""
-    data = path.read_bytes()
+    if data is None:
+        data = path.read_bytes()
     if data[:4] != b'AFS2' or len(data) < 16:
         raise ValueError('not an AFS2 archive')
     offset_size, id_size = data[5], data[6]
@@ -550,11 +551,44 @@ def local_manifests(game):
                   key=lambda p: int(p.parent.name), reverse=True)
 
 
+def preview_bytes(song, game, mp3, track):
+    """Use the scanned manifest entry. Only verified source bytes reach the decoder."""
+    if mp3:
+        item = dict(name=song['player_mp3_name'], md5=song['player_mp3_md5'],
+                    size=song['player_mp3_size'])
+        for path in map(Path, song['player_mp3_paths']):
+            try:
+                verify_registered(item, path)
+            except (OSError, ValueError):
+                continue
+            return path.read_bytes()
+        return None
+    digest = song['md5']
+    paths = [song['game_path'], song['game_flat_path'], *song.get('game_peer_paths', ()),
+             game / 'GakuLoader/Cache/gakuactors/music' / digest]
+    path = next((p for p in map(Path, paths) if p.is_file()), None)
+    if path is None:
+        return None
+    data = path.read_bytes()
+    if hashlib.md5(data).hexdigest() != digest:
+        raise ValueError('音频缓存校验失败，请刷新乐库。')
+    if song['kind'] == 'live':
+        return unity_audio(data, song['name'])
+    streams = hca_streams(path, data)
+    if not track and len(streams) > 1:
+        raise ValueError(f'共有 {len(streams)} 条音轨，请先选择音轨。')
+    if track > len(streams):
+        raise ValueError('该音轨不存在，请重新选择。')
+    return streams[(track or 1) - 1]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game', type=Path, required=True, help='game root directory')
     parser.add_argument('--manifest', type=Path, help='specific octocacheevai; default: newest numeric version')
     parser.add_argument('--json', type=Path, help='write an inventory to this path')
+    parser.add_argument('--preview', help='scanned song for in-memory playback')
+    parser.add_argument('--mp3', action='store_true')
     parser.add_argument('--filter', default='', help='case-insensitive substring in resource name')
     parser.add_argument('--export', help='exact AWB name to decode to PCM WAV')
     parser.add_argument('--download-offline', help='download an exact audio resource when the game is closed')
@@ -567,6 +601,13 @@ def main():
     parser.add_argument('--expect-md5', help='expected catalog hash for the requested export')
     parser.add_argument('--refresh-compiled', action='store_true', help='update compiled WAVs from the latest local manifest')
     args = parser.parse_args()
+    if args.preview:
+        song = json.loads(args.preview)
+        audio = preview_bytes(song, args.game, args.mp3, args.track)
+        if audio is None:
+            sys.exit(3)
+        sys.stdout.buffer.write(audio)
+        return
     if bool(args.export) != bool(args.output):
         parser.error('--export and --output must be used together')
     if args.track is not None and (not args.export or args.track < 1):

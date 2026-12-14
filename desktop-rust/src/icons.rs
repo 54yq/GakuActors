@@ -86,6 +86,7 @@ fn sha256(data: &[u8]) -> Result<String, String> {
 #[derive(Clone, Default)]
 pub struct Cache {
     root: PathBuf,
+    #[cfg(test)] review_pixels: Option<PathBuf>,
     records: HashMap<String, String>,
 }
 
@@ -104,17 +105,73 @@ impl Cache {
                 }
             }
         }
-        Self { root, records }
+        Self { root, records, #[cfg(test)] review_pixels: None }
+    }
+
+    // The official character portrait is independent of the active costume.
+    fn default_portraits(&self) -> HashMap<String, slint::Image> {
+        let mut images = HashMap::new();
+        if self.root.as_os_str().is_empty() {return images;}
+        let mut bytes = Vec::new();
+        let Ok(file) = fs::File::open(self.root.join("portraits-v1.json")) else {return images;};
+        if file.take(4*1024*1024+1).read_to_end(&mut bytes).is_err() || bytes.len()>4*1024*1024 {return images;}
+        let Ok(index) = serde_json::from_slice::<Value>(&bytes) else {return images;};
+        let Some(records) = index["portraits"].as_object() else {return images;};
+        use base64::Engine;
+        for (who,record) in records.iter().take(128) {
+            if who.len()!=4 || !who.bytes().all(|c| c.is_ascii_alphanumeric())
+                || record["name"]!=format!("img_chr_{who}_00-thumb-circle") {continue;}
+            let Some(encoded) = record["png"].as_str().filter(|s|s.len()<=128*1024) else {continue;};
+            let Ok(png) = base64::engine::general_purpose::STANDARD.decode(encoded) else {continue;};
+            let Ok(digest) = sha256(&png) else {continue;};
+            if record["png_sha256"]!=digest {continue;}
+            let Ok(mut image) = super::thumbnail::decode_png(&png) else {continue;};
+            if image.width!=image.height || image.width>128 {continue;}
+            for pixel in image.bgra.chunks_exact_mut(4) {pixel.swap(0,2);}
+            let pixels=slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&image.bgra,image.width,image.height);
+            images.insert(who.clone(), slint::Image::from_rgba8(pixels));
+        }
+        images
+    }
+
+    // Use the daily hairstyle only if the game has no portrait for this character.
+    pub fn portraits(&self) -> HashMap<String, slint::Image> {
+        let mut images = self.default_portraits();
+        let mut keys: Vec<_> = self.records.keys().filter_map(|name| {
+            let (who, style) = name.strip_prefix("img_cos_costume_head_")?
+                .strip_suffix("_head")?.split_once('-')?;
+            Some((who, style!="casl-0000", name))
+        }).collect();
+        keys.sort_unstable();
+        for (who, _, name) in keys {
+            if images.contains_key(who) { continue; }
+            if let Some((w,h,rgba)) = self.list_pixels(name) {
+                let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba,w,h);
+                images.insert(who.to_owned(), slint::Image::from_rgba8(pixels));
+            }
+        }
+        images
     }
 
     pub fn source_digest(&self, name: &str) -> &str {
         self.records.get(name).map(String::as_str).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub fn use_review_pixels(&mut self, path:&Path) {
+        self.review_pixels=Some(path.to_path_buf());
+    }
+
+    fn list_dir(&self)->PathBuf {
+        #[cfg(test)]
+        if let Some(dir)=&self.review_pixels {return dir.join("list-rgba-v2");}
+        self.root.join("list-rgba-v2")
+    }
+
     fn list_path(&self, name: &str) -> Option<std::path::PathBuf> {
         let md5 = self.records.get(name)?;
         let hash = sha256(name.as_bytes()).ok()?;
-        Some(self.root.join("list-rgba-v1").join(format!("{md5}-{}.rgba", &hash[..16])))
+        Some(self.list_dir().join(format!("{md5}-{}.rgba", &hash[..16])))
     }
 
     pub fn list_pixels(&self, name: &str) -> Option<(u32, u32, Vec<u8>)> {
@@ -135,7 +192,7 @@ impl Cache {
     }
 
     pub fn prepare_list_pixels(&self) -> Result<(usize, usize), String> {
-        let root = self.root.join("list-rgba-v1");
+        let root = self.list_dir();
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let mut ready = 0;
         for name in self.records.keys() {
@@ -206,4 +263,3 @@ pub fn fill(image:&mut Option<super::thumbnail::Bitmap>,name:&str,status:&mut St
     if let Some(reader)=reader{match reader.read(name){Ok(bitmap)=>{*image=Some(bitmap);*status="系统模型预览图 · 本地缓存".into();},Err(error)=>*status=error}}
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn raw_heads_require_both_native_relations(){let mut s=json!({"presets":[{"id":"p","hairAsset":"hair","faceAsset":"face"}],"heads":[{"id":"h1","resource":"hair","face_resource":"face","thumbnail":"exact"},{"id":"h2","resource":"hair","face_resource":"other","thumbnail":"wrong"}]});assert_eq!(names(&s,&json!({"action":"load_thumbnail","preset_id":"p"})).1,"exact");s["heads"][1]["face_resource"]="face".into();assert!(names(&s,&json!({"action":"load_thumbnail","preset_id":"p"})).1.is_empty());}}
-

@@ -1,5 +1,6 @@
 #include "PresetStore.hpp"
 #include "NativeApi.hpp"
+#include "FreeCamera.hpp"
 #include "ActorUi.hpp"
 #include <cassert>
 #include <iostream>
@@ -14,7 +15,6 @@
 #include "DesktopTransport.hpp"
 #include "ActorModelAssets.hpp"
 #include "CatalogStartupRead.hpp"
-#include "FreeCamera.hpp"
 
 namespace GakuActors {
 struct StageLoadHookTestAccess {
@@ -266,6 +266,34 @@ int main() {
     check(BaselinePreserved({original},{created,original}));check(!BaselinePreserved({original},{created}));
     reused=original;reused.unique="changed";check(!BaselinePreserved({original},{reused}));
     reused=original;reused.rendered=false;check(!BaselinePreserved({original},{reused}));
+    SceneGate stageGate;
+    GakuStageStatusSnapshot stageStatus{};
+    stageStatus.enabled=true;
+    stageStatus.apiVersion=kGakuStageApiVersion;
+    stageStatus.sourceKind=GAKU_STAGE_SOURCE_NATIVE_LIVE;
+    stageStatus.mountStatus=GAKU_STAGE_STATUS_LOADED;
+    const std::string venue="env_3d_live_unit002-00-night";
+    venue.copy(stageStatus.activeStageId,venue.size());
+    check(!SceneGate::StageMatches(stageStatus,"env_3d_live_unit001-00-night"));
+    check(!SceneGate::StageMatches(stageStatus,"env_3d_live_unit002"));
+    check(SceneGate::StageMatches(stageStatus,venue));
+    stageStatus.mountStatus=GAKU_STAGE_STATUS_LOADING;check(SceneGate::StageMatches(stageStatus,venue));
+    stageStatus.mountStatus=GAKU_STAGE_STATUS_FAILED;check(!SceneGate::StageMatches(stageStatus,venue));
+    stageStatus.mountStatus=GAKU_STAGE_STATUS_LOADED;
+    stageStatus.sourceKind=GAKU_STAGE_SOURCE_EXTERNAL_BUNDLE;check(!SceneGate::StageMatches(stageStatus,venue));
+    stageGate.Observe("Photography",-54234,venue,1);check(!stageGate.Fresh(1));
+    stageGate.ObserveStage(-54234,venue,10);
+    stageGate.Observe("Live",-77730,venue,11);
+    check(stageGate.Mode()==PerformanceMode::Photography && stageGate.Scene()==-54234);
+    check(stageGate.MatchesActive(venue)&&!stageGate.MatchesActive("Live"));
+    stageGate.Observe("Photography",-54234,venue,1400);
+    check(stageGate.Fresh(2100)&&!stageGate.Fresh(3100));
+    stageGate.ObserveStage(-54234,venue,3200);check(stageGate.Fresh(3200));
+    stageGate.Observe("Photography",-54234,"Photography",3300);
+    check(!stageGate.InStage()&&stageGate.Scene()==-54234&&stageGate.Fresh(3300));
+    stageGate.ObserveStage(-54234,venue,3400);stageGate.LeaveStage();
+    check(!stageGate.Fresh(3400)&&!stageGate.MatchesActive(venue));
+    stageGate.ObserveStage(0,venue,3500);check(!stageGate.Fresh(3500));
     SceneGate gate;
     check(!gate.Fresh(0));
     gate.Observe("OutGame",1,"OutGame",100);check(!gate.Fresh(100));
@@ -345,6 +373,10 @@ int main() {
     check(!LearnResourcePattern("mdl_chr_krnh-schl-0000_body","unrelated/hash"));
     {
         struct MockAuthHarness {
+            int legacyCalls{};
+            bool rejectSubmit{};
+            bool legacyReady{};
+            uint32_t legacyEnabled{};
             bool mainThread{true};
             bool camReady{true};
             void* mainCam{reinterpret_cast<void*>(0x4444)};
@@ -413,10 +445,28 @@ int main() {
                         return GAKU_OK;
                     };
                     auth->submitState = [](void*, uint64_t id, const GakuCameraDesiredStateV1* d) -> GakuStatus {
+                        if (h.rejectSubmit) return GAKU_E_UNAVAILABLE;
                         if (id != h.leaseId || h.leaseState != GAKU_CAMERA_LEASE_ACTIVE) return GAKU_E_CONFLICT;
                         ++h.submitCalls;
                         h.lastDesired = *d;
                         return GAKU_OK;
+                    };
+                    return GAKU_OK;
+                }
+                // Localify can register this service even when Loader already owns its camera targets.
+                if (std::string(name) == "gakulocalify.free-camera-control" && ver == 1 && size >= sizeof(LocalifyFreeCameraControl)) {
+                    auto* ctrl = static_cast<LocalifyFreeCameraControl*>(out);
+                    *ctrl = {
+                        1, sizeof(*ctrl),
+                        [](uint32_t e) -> GakuStatus {
+                            ++h.legacyCalls;
+                            if (!h.legacyReady) return GAKU_E_UNAVAILABLE;
+                            h.legacyEnabled = e;
+                            return GAKU_OK;
+                        },
+                        []() -> uint32_t { return h.legacyEnabled; },
+                        []() -> uint32_t { return h.legacyEnabled; },
+                        [](uint64_t*, uint64_t*, uint64_t*) {}
                     };
                     return GAKU_OK;
                 }
@@ -461,6 +511,9 @@ int main() {
         check(!fc.HasAuthority(host));
         h.camReady = true;
         check(fc.HasAuthority(host));
+        h.enabled = 1; // Stage uses the same input core with its own Loader lease.
+        check(!fc.ProviderActive(host) && fc.DisableFromUser(host) && h.enabled == 1);
+        h.enabled = 0;
         bool pending = false;
         check(fc.BeginAuthorityEnable(host, pending) && pending && fc.IsAuthorityPending() && !fc.Active());
         check(fc.PollAuthorityEnable() == 0);
@@ -468,11 +521,13 @@ int main() {
         ++h.epoch;
         check(fc.PollAuthorityEnable() == 1 && !fc.IsAuthorityPending() && fc.Active() && fc.UsingAuthority());
         check(h.enabled == 1u && h.seedCalls == 1 && h.submitCalls == 1);
+        check(fc.ProviderActive(host) && fc.FrameReady() && h.legacyCalls == 0);
         check(h.seededPos[0] == 3.0f && h.lastDesired.fov == 52.0f && h.lastDesired.nearClipPlane == 0.001f);
         check((h.lastDesired.suppressMask & (GAKU_CAMERA_RES_FOCUS | GAKU_CAMERA_RES_CINEMACHINE)) ==
               (GAKU_CAMERA_RES_FOCUS | GAKU_CAMERA_RES_CINEMACHINE));
+        h.seededPos[2] += 1.f;
         fc.TickAuthority();
-        check(h.submitCalls == 2);
+        check(h.submitCalls == 2 && h.lastDesired.position[2] == 6.f);
         fc.Disable();
         check(!fc.Active() && h.enabled == 0u && h.releaseCalls == 1 && h.lastReleaseMode == GAKU_CAMERA_RELEASE_RESTORE_NATIVE);
 
@@ -481,6 +536,18 @@ int main() {
         h.leaseState = GAKU_CAMERA_LEASE_REVOKED;
         fc.TickAuthority();
         check(!fc.Active() && h.enabled == 0u);
+        h.rejectSubmit = true;
+        check(!fc.BeginAuthorityEnable(host, pending) && !fc.Active());
+        check(h.enabled == 0 && h.releaseCalls == 2 && !fc.ProviderActive(host));
+        h.rejectSubmit = false;
+        h.syncAcquire = false;
+        check(fc.BeginAuthorityEnable(host, pending) && pending);
+        fc.DisableFromUser(host);
+        check(!fc.IsAuthorityPending() && h.releaseCalls == 3 && h.legacyCalls == 0);
+        h.camReady = false;
+        h.legacyReady = true;
+        check(!fc.HasAuthority(host) && fc.Enable(host) && fc.ProviderActive(host));
+        check(fc.DisableFromUser(host) && h.legacyCalls == 2 && !fc.ProviderActive(host));
     }
     raw.character="hski";raw.bodyAsset="mdl_chr_nasr-casl-0000_body";
     check(ValidatePreset(raw,error)); // classification never restricts model identity

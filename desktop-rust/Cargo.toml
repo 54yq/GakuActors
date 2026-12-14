@@ -1,6 +1,6 @@
 [package]
 name = "gakuactors-desktop"
-version = "0.7.0"
+version = "0.8.2"
 edition = "2021"
 publish = false
 autobins = false
@@ -17,6 +17,9 @@ slint = { version = "=1.19.0", default-features = false, features = ["std", "bac
 
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = ["Win32_Media_MediaFoundation", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+
+[build-dependencies]
+cc = "1"
 
 [profile.release]
 lto = true

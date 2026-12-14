@@ -99,11 +99,15 @@ pub fn load(game: &Path) -> Value {
 pub fn refresh(game: &Path) -> Result<(Value, super::legacy::icons::Cache, String), String> {
     use super::legacy::icons;
     let latest = latest_manifest(game).ok_or("找不到本地游戏资源清单。")?;
+    let portraits=path(game).join("model-icons/portraits-v1.json");
     if manifest(game) != latest {
         icons::build_index(game)?;
         if manifest(game) != latest {
             return Err("游戏资源清单正在变更，请更新完成后重新读取。".into());
         }
+    } else if !portraits.is_file() && !needs_prefetch(game) {
+        // One-time migration for existing offline costume caches.
+        let _ = icons::build_index(game);
     }
 
     // Local bundles are sufficient. A cache miss must never delay the game pipe.

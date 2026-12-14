@@ -38,11 +38,15 @@ class FreeCamera {
     uint64_t leaseEpoch_{0};
     std::atomic_bool active_{false};
     uint64_t startPushes_{};
-    static LocalifyFreeCameraControl Provider(const GakuHostApi& host){
+    LocalifyFreeCameraControl Provider(const GakuHostApi& host)const{
         LocalifyFreeCameraControl service{};
         if(!host.queryService)return {};
-        auto result=host.queryService(host.hostContext,"gakulocalify.free-camera-control",1,sizeof(service),&service);
-        if(result!=GAKU_OK){
+        // Loader owns Cinemachine and transform writes. In that mode the input
+        // controller must live in the same DLL as the pose sampler, even if
+        // legacy Localify advertises a control service during startup.
+        const bool integrated=AuthorityReady();
+        auto result=host.queryService(host.hostContext,integrated?"gakuactors.camera-core":"gakulocalify.free-camera-control",1,sizeof(service),&service);
+        if(!integrated&&result!=GAKU_OK){
             service={};
             result=host.queryService(host.hostContext,"gakuactors.camera-core",1,sizeof(service),&service);
         }
@@ -95,7 +99,7 @@ class FreeCamera {
         if(!userData)return;
     }
     void HandleAuthorityReleaseRequested(uint64_t leaseId){
-        if(leaseId==0||(leaseId_!=0&&leaseId_!=leaseId))return;
+        if(leaseId==0||leaseId_!=leaseId)return;
         const bool ok=!service_.setEnabled||service_.setEnabled(0)==GAKU_OK;
         active_.store(false,std::memory_order_release);
         usingAuthority_=false;pendingAuthority_=false;leaseId_=0;leaseEpoch_=0;targetCamera_=nullptr;
@@ -126,14 +130,18 @@ class FreeCamera {
             poseSvc_.seedFromCameraState(liveSeed.position,liveSeed.rotation,liveSeed.fov);
         }
         usingAuthority_=true;pendingAuthority_=false;
-        SubmitAuthorityFrame();
+        if(!SubmitAuthorityFrame()){
+            DisableInternal(true);
+            status="自由视角首帧提交失败，已交还相机";
+            return false;
+        }
         uint64_t keys{},queries{};service_.stats(&keys,&queries,&startPushes_);
         active_.store(true,std::memory_order_release);
         status="已启用自由视角：WASD 移动，方向键转向，空格 / Ctrl 升降，Q / E 视野，F 切换模式";
         return true;
     }
     void DisableInternal(bool releaseLease){
-        const bool wasActive=active_.exchange(false,std::memory_order_acq_rel);
+        active_.store(false,std::memory_order_release);
         const bool wasAuth=usingAuthority_||pendingAuthority_;
         const uint64_t lease=leaseId_;
         usingAuthority_=false;pendingAuthority_=false;leaseId_=0;leaseEpoch_=0;targetCamera_=nullptr;
@@ -142,7 +150,7 @@ class FreeCamera {
             authSvc_.releaseLease(authSvc_.context,lease,GAKU_CAMERA_RELEASE_RESTORE_NATIVE);
         }
         service_={};
-        status=(wasActive||wasAuth)?"自由视角已关闭":"自由视角已关闭";
+        status="自由视角已关闭";
     }
 public:
     ~FreeCamera(){Shutdown();}
@@ -187,6 +195,9 @@ public:
     }
     bool HasAuthority(const GakuHostApi& host){
         PrewarmAuthority(host);
+        return AuthorityReady();
+    }
+    bool AuthorityReady()const{
         return camSvc_.isReady&&camSvc_.isReady(camSvc_.context)!=0&&
             camSvc_.getMainCamera&&camSvc_.readState&&
             authSvc_.acquireLease&&authSvc_.releaseLease&&authSvc_.submitState&&authSvc_.getLeaseState;
@@ -244,7 +255,10 @@ public:
             return;
         }
         leaseEpoch_=epoch;
-        SubmitAuthorityFrame();
+        if(!SubmitAuthorityFrame()){
+            DisableInternal(true);
+            status="自由视角更新失败，已交还相机";
+        }
     }
     bool Enable(const GakuHostApi& host){
         if(Active())return true;
@@ -257,11 +271,15 @@ public:
     }
     bool Available(const GakuHostApi& host)const{return Provider(host).setEnabled!=nullptr;}
     bool ProviderActive(const GakuHostApi& host)const{
+        // Stage may be using our keyboard and pose services under its own lease.
+        // The shared input switch is not evidence that Actors owns the camera.
+        if(AuthorityReady())return usingAuthority_ && Active() && service_.isEnabled && service_.isEnabled();
         const auto service=Provider(host);
         return service.isEnabled&&service.isEnabled();
     }
     bool DisableFromUser(const GakuHostApi& host){
         if(Active()||pendingAuthority_||usingAuthority_)return Disable();
+        if(AuthorityReady())return true;
         const auto service=Provider(host);
         const bool ok=!service.isEnabled||!service.isEnabled()||
             (main_.isMainThread&&main_.isMainThread(main_.context)&&service.setEnabled(0)==GAKU_OK);
