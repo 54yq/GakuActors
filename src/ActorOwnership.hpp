@@ -25,6 +25,23 @@ struct ActorLease {
     bool fresh{},ready{};
     float spawnPosition[3]{};
 };
+
+// Only original controllers from the pre-spawn scene can establish a shared
+// animation manager. A second imported controller is not independent evidence.
+struct SpawnRigPeers {
+    void* manager{};
+    int count{};
+    bool conflict{};
+    void Observe(void* value) {
+        if(!value)return;
+        if(manager&&manager!=value)conflict=true;
+        manager=value;
+        ++count;
+    }
+    void* MissingBinding(void* current)const {
+        return !current&&!conflict&&count>=2?manager:nullptr;
+    }
+};
 inline bool FreshIdentity(const ActorIdentity& actor,int index,int scene,const std::vector<int>& before) {
     // Unity instance IDs and scene handles can be negative; zero is invalid.
     return actor.instance&&actor.scene&&actor.index==index&&actor.scene==scene&&

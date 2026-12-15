@@ -322,6 +322,56 @@ fn render_native_review_matrix() {
     state.render(&ui);
     assert_eq!(ui.get_page(), 4);
     capture(&window, output, "preset-edit", &SIZES, Some(&ui));
+    // Exercise the same gallery and preset submission used by a pre-release costume.
+    if let Some(root)=std::env::var_os("GAKU_REVIEW_MODEL_FIXTURE") {
+        let dir=PathBuf::from(root);
+        let (tx,rx)=mpsc::sync_channel(8);
+        let mut catalog=crate::model_parts::Catalog::default();
+        catalog.replace(serde_json::from_slice(&fs::read(dir.join("parts.json")).unwrap()).unwrap());
+        let snapshot=serde_json::from_slice::<Value>(&fs::read(dir.join("snapshot.json")).unwrap()).unwrap();
+        let mut edit=State{tx:Some(tx),snapshot:catalog.merge(&snapshot,&Value::Null),
+            character:"hmsz".into(),list_icons:crate::legacy::icons::Cache::load(&dir),..Default::default()};
+        edit.list_icons.use_review_pixels(output.unwrap());
+        edit.list_icons.prepare_list_pixels().unwrap();
+        if dir.join("GakuLoader/Cache/gakuactors/model-icons/portraits-v1.json").exists(){
+            ui.set_page(0);
+            edit.act(&ui,"character","andk");
+            edit.render(&ui);
+            assert!(ui.get_characters().iter().any(|r|r.key=="andk" && r.head_ready));
+            assert!(!ui.get_portrait_only());
+            capture(&window,output,"portrait-andk",&SIZES[2..],Some(&ui));
+            ui.set_search("prkr".into());
+            edit.act(&ui,"character","prkr");
+            edit.render(&ui);
+            assert!(ui.get_portrait_only());
+            assert!(ui.get_characters().iter().any(|r|r.key=="prkr" && r.head_ready));
+            capture(&window,output,"portrait-prkr",&SIZES[2..],Some(&ui));
+            ui.set_search("".into());
+            edit.act(&ui,"character","hmsz");
+        }
+        edit.act(&ui,"new","");
+        ui.set_model_filter(1);
+        edit.act(&ui,"body","hmsz-cstm-0167");
+        edit.render(&ui);
+        assert_eq!(ui.get_bodies().row_count(),2);
+        assert_eq!(ui.get_heads().row_count(),2);
+        assert!(ui.get_bodies().row_data(0).unwrap().body_ready);
+        assert!(ui.get_heads().row_data(0).unwrap().body_ready);
+        assert_eq!(edit.head,"costume_head_hmsz-cstm-0167");
+        assert!(ui.get_save_ready() && ui.get_parts_ready());
+        capture(&window,output,"preview-costume",&SIZES,Some(&ui));
+        edit.act(&ui,"prepare-parts","");
+        let super::Work::PrepareParts(names)=rx.try_recv().unwrap() else{panic!()};
+        assert_eq!(names[1],"mdl_chr_hmsz-base-0000_face");
+        edit.act(&ui,"save","");
+        let super::Work::Command(req)=rx.try_recv().unwrap() else{panic!()};
+        for (i,k) in ["bodyAsset","faceAsset","hairAsset"].iter().enumerate(){
+            assert_eq!(req["preset"][*k],names[i]);
+        }
+        assert_eq!(req["preset"]["body"],"");
+        ui.set_model_filter(0);
+        ui.set_parts_busy(false);
+    }
     state.actor = key(&fixture["actors"][0]);
     state.act(&ui, "nav", "1");
     assert_eq!(ui.get_stage_markers().row_count(), 3);

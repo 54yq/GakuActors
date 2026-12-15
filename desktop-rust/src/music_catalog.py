@@ -181,6 +181,14 @@ def add_titles(entries, game):
         performers = {row['id']: row.get('lastName', '') + row.get('firstName', '') for row in characters if isinstance(row, dict) and 'id' in row}
     except (OSError, ValueError, KeyError, TypeError):
         performers = {}
+    stage_titles = {}
+    try:
+        stages = json.loads((game / 'GakuLoader/plugins/GakuStage/UI/native_live_stages.json').read_text(encoding='utf-8-sig'))
+        for stage in stages['stages']:
+            if isinstance(stage, dict) and isinstance(stage.get('musicTitle'), str):
+                stage_titles[stage.get('timelineAssetKey')] = stage['musicTitle']
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     # The Live resource uses "unit" in place of the lineup code used by the AWB.
     unit_titles = {'006': 'アンバランス'}
     for music_id, title in titles.items():
@@ -211,6 +219,7 @@ def add_titles(entries, game):
             elif category == performer:
                 music_id = f'music-char-{category}-{number}'
                 title = titles.get(music_id) or CHARACTER_TITLE_FALLBACKS.get(music_id, '')
+            title = title or stage_titles.get(f'tln_live_{category}-{number}', '')
         item['title'] = title
         item['performer'] = performers.get(performer) or UNIT_MEMBER_NAMES.get(performer, fallback_performer)
         if fallback_performer:

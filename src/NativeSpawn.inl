@@ -73,6 +73,60 @@ void SetPose(void* actor,const float* position,const float* rotation) {
     if(!p||!r||valueSize_(fromType_(param_(p,0)),&align)!=12||valueSize_(fromType_(param_(r,0)),&align)!=16)throw std::runtime_error("角色位置参数不匹配");
     void* pa[]{const_cast<float*>(position)},*ra[]{const_cast<float*>(rotation)};Call(p,t,pa);Call(r,t,ra);
 }
+void CompleteSpawnRig(void* animation,int instance) {
+    const auto prefix="Spawn rig before display: instance="+std::to_string(instance);
+    try {
+        Pin rig(*this,FieldObject(animation,"_actorAnimationRig"));
+        if(!rig.Get()){Trace((prefix+" rig=missing").c_str());return;}
+        Pin before(*this,FieldObject(rig.Get(),"manageData"));
+        Pin animator(*this,FieldObject(rig.Get(),"_animator"));
+        Pin job(*this,FieldObject(rig.Get(),"_job"));
+        auto* managerClass=Class("ActorAnimation","ActorAnimationManageData");
+        const auto scene=pending_.lease.identity.scene;
+        SpawnRigPeers peers;
+        std::string report=prefix+" scene="+std::to_string(scene)+" originalManagers=";
+        for(auto* actor:Objects(Class("Campus.Common","CampusActorController"))){
+            const int id=Int(actor,"GetInstanceID");
+            if(!id||id==instance||std::any_of(owned_.begin(),owned_.end(),[&](const auto& o){return o.identity.instance==id;}))continue;
+            if(std::none_of(pending_.baseline.begin(),pending_.baseline.end(),[&](const auto& a){
+                return a.instance==id&&a.scene==scene&&a.build&&a.active;
+            })||SceneOf(GameObject(actor))!=scene)continue;
+            Pin anim(*this,FieldObject(actor,"_actorAnimation"));
+            if(!anim.Get()||anim.Get()==animation)continue;
+            Pin other(*this,FieldObject(anim.Get(),"_actorAnimationRig"));
+            if(!other.Get()||other.Get()==rig.Get())continue;
+            Pin data(*this,FieldObject(other.Get(),"manageData"));
+            if(!data.Get()||objectClass_(data.Get())!=managerClass||!Bool(data.Get(),"get_isActiveAndEnabled"))continue;
+            peers.Observe(data.Get());
+            report+=std::to_string(id)+":"+std::to_string(Int(data.Get(),"GetInstanceID"))+",";
+        }
+        report+=" importedBefore="+std::to_string(before.Get()?Int(before.Get(),"GetInstanceID"):0)+
+            " animator="+std::to_string(bool(animator.Get()))+" job="+std::to_string(bool(job.Get()));
+        Pin shared(*this,peers.MissingBinding(before.Get()));
+        if(!shared.Get()){Trace((report+" result=unchanged").c_str());return;}
+        const auto field=FindField(objectClass_(rig.Get()),"manageData");
+        const auto update=Method(objectClass_(rig.Get()),"UpdateManageProperty",1,false,{0x12});
+        if(!setRigReference_||!field||!fieldFlags_||(fieldFlags_(field)&0x30)||
+           fromType_(fieldType_(field))!=managerClass||!animator.Get()||!job.Get()||
+           !update||typeCode_(result_(update))!=0x01||!assignable_(fromType_(param_(update,0)),objectClass_(animator.Get()))||
+           FieldObject(rig.Get(),"manageData")){
+            Trace((report+" result=unsupported").c_str());return;
+        }
+        void* args[]{animator.Get()};
+        setRigReference_(rig.Get(),field,shared.Get());
+        try {
+            if(FieldObject(rig.Get(),"manageData")!=shared.Get()){Trace((report+" result=not-set").c_str());return;}
+            Call(update,rig.Get(),args);
+        }catch(...){
+            if(FieldObject(rig.Get(),"manageData")==shared.Get()){
+                setRigReference_(rig.Get(),field,nullptr);
+                Call(update,rig.Get(),args);
+            }
+            throw;
+        }
+        Trace((report+(FieldObject(rig.Get(),"manageData")==shared.Get()?" result=linked":" result=replaced")).c_str());
+    }catch(const std::exception& e){Trace((prefix+" result=failed "+e.what()).c_str());}
+}
 void PrepareSpawnPhysics(void* actor,int instance) {
     // Only the newly built controller is ours. Never reset a reference
     // character or guess which graph to use in a nested actor hierarchy.
@@ -88,6 +142,7 @@ void PrepareSpawnPhysics(void* actor,int instance) {
             if(count==1){
                 void* animation=*reinterpret_cast<void**>(static_cast<char*>(array.Get())+4*sizeof(void*));
                 if(animation&&assignable_(klass,objectClass_(animation))){
+                    CompleteSpawnRig(animation,instance);
                     const auto reset=Method(objectClass_(animation),"ResetDynamicSkin",0,false);
                     if(reset&&result_(reset)&&typeCode_(result_(reset))==0x01){
                         Call(reset,animation);status="reset";

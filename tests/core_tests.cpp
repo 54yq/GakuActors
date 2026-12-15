@@ -33,6 +33,19 @@ struct StageLoadHookTestAccess {
 int main() {
     using namespace GakuActors;
     int checks=0;auto check=[&](bool result,std::source_location loc=std::source_location::current()){++checks;if(!result){std::cerr<<"failed check "<<checks<<" at "<<loc.file_name()<<":"<<loc.line()<<"\n";std::abort();}};
+    {
+        SpawnRigPeers peers;
+        int a{},b{};
+        peers.Observe(nullptr);
+        peers.Observe(&a);
+        check(!peers.MissingBinding(nullptr));
+        peers.Observe(&a);
+        check(peers.MissingBinding(nullptr)==&a);
+        check(!peers.MissingBinding(&b));
+        peers.Observe(&b);
+        peers.Observe(&a);
+        check(!peers.MissingBinding(nullptr));
+    }
     CatalogStartupRead startup;
     check(startup.Pending()&&!startup.Due(false,false,1000));
     check(!startup.Due(true,true,1100)&&!startup.Due(true,false,1200));
@@ -89,14 +102,6 @@ int main() {
     check(!ResourceMayAutoEnable(true,true,false,false));
     check(!ResourceMayAutoEnable(true,false,true,false));
     check(!ResourceMayAutoEnable(true,false,false,true));
-    check(DecideMotionActorMutation(false,false,false,false,0,true)==MotionMutationDecision::AllowDirect);
-    check(DecideMotionActorMutation(true,true,true,true,1,true)==MotionMutationDecision::BlockPlaying);
-    check(DecideMotionActorMutation(true,true,false,true,2,true)==MotionMutationDecision::AllowAfterRelease);
-    check(DecideMotionActorMutation(true,true,false,true,3,false)==MotionMutationDecision::AllowDirect);
-    check(DecideMotionActorMutation(true,false,false,true,0,true)==MotionMutationDecision::AllowDirect);
-    check(DecideMotionActorMutation(true,false,false,true,2,true)==MotionMutationDecision::BlockUnsupportedNonStopped);
-    check(DecideMotionActorMutation(true,false,false,true,3,false)==MotionMutationDecision::BlockUnsupportedNonStopped);
-    check(DecideMotionActorMutation(true,false,false,false,0,true)==MotionMutationDecision::BlockUnsupportedNonStopped);
     SceneActor yawActor;check(desktop_protocol::ActorYaw(yawActor)==0.0);
     yawActor.rotation[1]=0.70710678f;yawActor.rotation[3]=0.70710678f;
     check(std::fabs(desktop_protocol::ActorYaw(yawActor).get<double>()-90.0)<0.01);

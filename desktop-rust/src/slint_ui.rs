@@ -322,6 +322,8 @@ export component Manager inherits Window {
     in property <string> asset-state; in property <string> asset-path;
     in property <string> fixed-count; in property <string> moving-count;
     in-out property <bool> fixed-open:true; in-out property <bool> moving-open:true;
+    in property <bool> portrait-only;
+    in property <bool> scanning-catalog;
     in property <bool> motion-present; in property <bool> can-scan-catalog; in property <bool> can-undo; in property <bool> actor-owned; in property <bool> pose-supported; in property <bool> save-ready; in property <bool> can-delete; in property <bool> can-hide;
     in property <bool> catalog-failed; in property <int> connection-state: 0; in property <string> connection-label: "正在检测游戏";
     in property <string> status: "等待游戏插件连接"; in property <string> notice; in property <string> detail; in property <string> selection;
@@ -330,6 +332,9 @@ export component Manager inherits Window {
     in property <brush> color-preview: #00ff00; in-out property <string> resource-note; in property <bool> note-writable;
     in-out property <string> x-value; in-out property <string> y-value; in-out property <string> z-value; in-out property <string> yaw-value: "0";
     in-out property <bool> cross; in-out property <bool> raw-mode;
+    in-out property <int> model-filter: 0;
+    in-out property <bool> parts-ready;
+    in-out property <bool> parts-busy;
     in property <[string]> part-people;
     in-out property <int> body-person-index: 0;
     in-out property <int> head-person-index: 0;
@@ -455,7 +460,7 @@ export component Manager inherits Window {
                     subtitle:root.short-window || (root.page==0 && root.character-count>0) ? "" : root.page==1 || root.page==2 ? root.scene-summary : root.page==4 ? "选择部件，预览并保存造型。" :
                         root.admitted ? "选择人物与造型预设，可将造型加入当前场景。" : root.characters.length==0 ? "读取人物目录后即可浏览人物并管理造型预设。" : "可浏览本地人物目录。加入场景需进入拍摄或 Live。";
                     if root.page==0: Button { cross-axis-self-alignment:center; quiet:true; text:"检查图片"; enabled:!root.picture-checking; clicked=>{root.check-pictures();} }
-                    if root.page==0: Button { cross-axis-self-alignment:center; quiet:true; text:"读取人物目录"; primary:root.character-count==0; enabled:root.can-scan-catalog; clicked=>{root.action("scan","");} }
+                    if root.page==0: Button { cross-axis-self-alignment:center; quiet:true; text:root.scanning-catalog?"正在校验…":"读取人物目录"; primary:root.character-count==0; enabled:root.can-scan-catalog; clicked=>{root.action("scan","");} }
                     if (root.page==0 || root.page==1) && root.admitted: Button { cross-axis-self-alignment:center; text:root.creation ? "关闭人物加载" : "启用人物加载"; enabled:root.ready; clicked=>{root.action("creation","");} }
                     if root.page==1: Button { text:"⟳  刷新人物"; primary:true; enabled:root.ready; clicked=>{root.action("scan-scene","");} }
                     if root.page==2: Button { text:"⟳  扫描当前场景"; primary:true; enabled:root.can-scan-resources; clicked=>{root.action("scan-resources","");} }
@@ -548,12 +553,12 @@ export component Manager inherits Window {
                             Caption { text:root.character-name=="" ? "造型预设" : root.character-name; horizontal-stretch:1; overflow:elide; wrap:no-wrap; cross-axis-self-alignment:center; }
                             if !root.can-undo || !root.slim: Note { text:root.preset-count+" 个预设"; cross-axis-self-alignment:center; }
                             if root.can-undo: Button { text:"撤销删除"; height:root.short-window ? 30px : 34px; clicked=>{root.action("undo","");} }
-                            if root.character-name!="": Button { text:"＋ 新建预设"; tonal:true; height:root.short-window ? 30px : 34px; enabled:root.writable; clicked=>{root.action("new","");} }
+                            if root.character-name!="" && !root.portrait-only: Button { text:"＋ 新建预设"; tonal:true; height:root.short-window ? 30px : 34px; enabled:root.writable; clicked=>{root.action("new","");} }
                         }
                         if root.presets.length==0: Rectangle { height:76px; border-radius:7px; background:ActorsTheme.inset; border-width:1px; border-color:ActorsTheme.line;
                             VerticalLayout { padding-left:14px; padding-right:14px; spacing:6px; alignment:center;
-                                Caption { text:root.character-name=="" ? "等待人物目录" : "这个人物还没有预设"; }
-                                Note { text:root.character-name=="" ? "读取目录后，选择人物即可查看和新建造型预设。" : "新建预设后，选择身体与头部并保存。"; }
+                                Caption { text:root.portrait-only ? "仅有角色头像" : root.character-name=="" ? "等待人物目录" : "这个人物还没有预设"; }
+                                Note { text:root.portrait-only ? "人物目录尚未收录该角色，暂时无法新建预设。" : root.character-name=="" ? "读取目录后，选择人物即可查看和新建造型预设。" : "新建预设后，选择身体与头部并保存。"; }
                             }
                         }
                         gallery := Gallery { entries:root.presets; pair:true; small:root.compact; low:root.short-window; visible:root.presets.length>0; min-height:0px; vertical-stretch:1;
@@ -602,6 +607,11 @@ export component Manager inherits Window {
                     Button { text:"服装与头部"; primary:!root.raw-mode; clicked=>{if root.raw-mode {root.raw-mode=false;root.changed("raw");}} }
                     Button { text:"原始身体 / 脸 / 头发"; primary:root.raw-mode; clicked=>{if !root.raw-mode {root.raw-mode=true;root.changed("raw");}} }
                     Rectangle {horizontal-stretch:1;}
+                    if !root.raw-mode: ThemeComboBox {
+                        width:118px; model:["全部","最近新增","预更新","已下载","未下载"];
+                        current-index <=> root.model-filter; selected=>{root.action("model-filter","");}
+                    }
+                    Button {text:root.parts-busy?"下载中…":"下载所选模型";enabled:root.parts-ready && !root.parts-busy && !root.scanning-catalog;clicked=>{root.action("prepare-parts","");}}
                     NightCheck {cross-axis-self-alignment:center;text:"跨人物部件";checked <=> root.cross;toggled=>{root.changed("cross");}}
                 }
                 HorizontalLayout { spacing: 14px;

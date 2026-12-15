@@ -63,6 +63,7 @@ class NativeApi {
     void* (*fieldType_)(const void*){};
     uint32_t (*fieldFlags_)(const void*){};
     void* (*fieldValue_)(const void*,void*){};
+    void (*setRigReference_)(void*,const void*,void*){};
     bool creationEnabled_{},faulted_{};
     struct ResourceScan {
         void* iterator{};const void* moveNext{},*current{},*converter{};
@@ -164,6 +165,7 @@ public:
         Export(fieldType_,"il2cpp_field_get_type");
         Export(fieldFlags_,"il2cpp_field_get_flags");
         Export(fieldValue_,"il2cpp_field_get_value_object");
+        Export(setRigReference_,"il2cpp_field_set_value_object");
         Export(valueBox_,"il2cpp_value_box");
         Export(nestedTypes_,"il2cpp_class_get_nested_types");
         return ok;

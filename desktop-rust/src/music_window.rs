@@ -13,7 +13,8 @@ enum PendingDeletion {
     Compiled(PathBuf, Vec<compiled::Job>),
     Mp3 { source: String, hash: String },
 }
-struct State {pending_play:Option<Arc<AtomicBool>>,songs:Vec<Value>,selected:String,playing_name:String,playing_track:usize,playing_mp3:bool,checked:HashSet<String>,excluded_tracks:HashSet<(String,usize)>,expanded_tracks:Option<String>,pending_delete:Option<PendingDeletion>,multi_mode:bool,busy:bool,player:preview::Player,tx:mpsc::Sender<Event>,alive:Arc<AtomicBool>}
+#[path="music_art.rs"] mod art;
+struct State {art:art::Artwork,pending_play:Option<Arc<AtomicBool>>,songs:Vec<Value>,selected:String,playing_name:String,playing_track:usize,playing_mp3:bool,checked:HashSet<String>,excluded_tracks:HashSet<(String,usize)>,expanded_tracks:Option<String>,pending_delete:Option<PendingDeletion>,multi_mode:bool,busy:bool,player:preview::Player,tx:mpsc::Sender<Event>,alive:Arc<AtomicBool>}
 fn field<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or("")}
 fn flag(v:&Value,k:&str)->bool {v[k].as_bool().unwrap_or(false)}
 const SONG_SOURCES: [&str; 4] = ["全部来源", "游戏版", "Live", "BGM"];
@@ -264,6 +265,11 @@ impl State {
  fn sync_selection(&mut self,ui:&MusicWindow){let visible=self.visible(ui);if !visible.contains(&self.selected){self.selected=visible.first().cloned().unwrap_or_default();}}
  fn filter(&self,ui:&MusicWindow)->Filter {let artists=options(&self.songs,true);let titles=options(&self.songs,false);Filter{search:ui.get_search().trim().to_lowercase(),artist:if ui.get_artist_index()>0{artists.get(ui.get_artist_index() as usize).cloned().unwrap_or_default()}else{String::new()},title:if ui.get_title_index()>0{titles.get(ui.get_title_index() as usize).cloned().unwrap_or_default()}else{String::new()},kind:ui.get_kind_index(),awb:ui.get_awb_filter(),wav:ui.get_wav_filter(),mp3:ui.get_mp3_filter()}}
  fn visible(&self,ui:&MusicWindow)->Vec<String>{let f=self.filter(ui);self.songs.iter().filter(|s|f.matches(s)).map(|s|field(s,"name").to_owned()).collect()}
+ fn render_background(&self,ui:&MusicWindow){
+    let (index,count)=self.art.position(&self.selected);
+    ui.set_background_step(if count>1{format!("{index}/{count}").into()}else{"".into()});
+    ui.set_backdrop(self.art.preview(&self.selected,true));
+ }
  fn render(&self,ui:&MusicWindow){
     let filter=self.filter(ui);let artists=options(&self.songs,true);let titles=options(&self.songs,false);
     ui.set_artist_options(ModelRc::new(VecModel::from(artists.iter().map(|v|v.as_str().into()).collect::<Vec<slint::SharedString>>())));ui.set_title_options(ModelRc::new(VecModel::from(titles.iter().map(|v|v.as_str().into()).collect::<Vec<slint::SharedString>>())));
@@ -306,7 +312,7 @@ impl State {
         let mp3_cache = if flag(s,"player_mp3_cached") { "已缓存" }
             else if s["player_mp3_name"].is_string() { "未缓存" }
             else { "—" };
-        SongRow{name:name.into(),title:song_title(s).into(),subtitle:artist(s).into(),variant:variant(s).into(),checked:self.checked.contains(name),cached:cache.into(),compiled:status.into(),mp3_cache:mp3_cache.into(),selected:name==self.selected}
+        SongRow{cover:self.art.preview(name,false),name:name.into(),title:song_title(s).into(),subtitle:artist(s).into(),variant:variant(s).into(),checked:self.checked.contains(name),cached:cache.into(),compiled:status.into(),mp3_cache:mp3_cache.into(),selected:name==self.selected}
     }).collect();
     ui.set_result_label(format!("{} 个版本",list.len()).into());ui.set_visible_count(list.len() as i32);ui.set_visible_checked(list.iter().filter(|r|r.checked).count() as i32);ui.set_scope_title(if !filter.artist.is_empty(){filter.artist.clone().into()}else if !filter.title.is_empty(){filter.title.clone().into()}else if filter.kind>0{SONG_SOURCES[filter.kind as usize].into()}else{match ui.get_group_mode(){0=>"演唱者",1=>"歌曲名",2=>"歌曲来源",_=>"全部歌曲"}.into()});ui.set_songs(ModelRc::new(VecModel::from(list)));ui.set_busy(self.busy);
     ui.set_playing_key(self.playing_name.clone().into());
@@ -326,6 +332,8 @@ impl State {
     let options: Vec<slint::SharedString> = (1..=count).map(|number| format!("音轨 {number}").into()).collect();
     ui.set_track_options(ModelRc::new(VecModel::from(options)));
     ui.set_track_index(track.saturating_sub(1) as i32);
+    ui.set_cover(self.art.preview(&self.selected,false));
+    self.render_background(ui);
     ui.set_has_song(song.is_some());
     if let Some(s)=song {
         ui.set_detail_title(song_title(s).into());
@@ -478,6 +486,18 @@ impl State {
         self.sync_selection(ui);self.render(ui);return
     }
     if action=="source"{self.render(ui);return}
+    if matches!(action,"next-background"|"previous-background"){
+        self.art.step(&self.selected,action=="next-background");
+        self.render_background(ui);
+        return
+    }
+    if matches!(action,"save-cover"|"save-background"){
+        match self.art.save(&self.selected,action=="save-background"){
+            Ok(Some(path))=>ui.set_notice(format!("已保存至 {}",path.display()).into()),
+            Err(e)=>ui.set_notice(e.into()),Ok(None)=>{}
+        }
+        return
+    }
     if action=="select"{self.selected=arg.into();self.render(ui);return}if action=="scan"{self.scan(ui);return}
     if action=="pause"{if let Err(e)=self.player.toggle_pause(){ui.set_notice(e.into());}self.render(ui);return}
     if action=="stop"{self.cancel_play();ui.set_notice("播放已停止。".into());self.render(ui);return}
@@ -561,20 +581,22 @@ impl State {
 
 pub fn run()->Result<(),slint::PlatformError>{
  platform::configure_font_fallback();
- let ui=MusicWindow::new()?;let (tx,rx)=mpsc::channel();let state=Rc::new(RefCell::new(State{pending_play:None,songs:Vec::new(),selected:String::new(),playing_name:String::new(),playing_track:0,playing_mp3:false,checked:HashSet::new(),excluded_tracks:HashSet::new(),expanded_tracks:None,pending_delete:None,multi_mode:false,busy:false,player:preview::Player::new(),tx,alive:Arc::new(AtomicBool::new(true))}));
+ let ui=MusicWindow::new()?;let (tx,rx)=mpsc::channel();let state=Rc::new(RefCell::new(State{art:Default::default(),pending_play:None,songs:Vec::new(),selected:String::new(),playing_name:String::new(),playing_track:0,playing_mp3:false,checked:HashSet::new(),excluded_tracks:HashSet::new(),expanded_tracks:None,pending_delete:None,multi_mode:false,busy:false,player:preview::Player::new(),tx,alive:Arc::new(AtomicBool::new(true))}));
  ui.set_volume(state.borrow().player.volume as f32);state.borrow_mut().scan(&ui);
  let weak=ui.as_weak();let st=state.clone();ui.on_action(move|a,b|{if let Some(ui)=weak.upgrade(){st.borrow_mut().action(&ui,&a,&b);}});
  let weak=ui.as_weak();let st=state.clone();ui.on_search_changed(move||{if let Some(ui)=weak.upgrade(){let mut st=st.borrow_mut();st.sync_selection(&ui);st.render(&ui);}});
  let weak=ui.as_weak();let st=state.clone();ui.on_seek(move|value|{if let Some(ui)=weak.upgrade(){let mut st=st.borrow_mut();let at=(value.clamp(0.0,1000.0)*st.player.length as f32/1000.0) as u32;if let Err(e)=st.player.seek(at){ui.set_notice(e.into());}}});
  let weak=ui.as_weak();let st=state.clone();ui.on_volume_changed(move|value|{if let Some(ui)=weak.upgrade(){let mut st=st.borrow_mut();let value=value.round().clamp(0.0,100.0) as u32;if let Err(e)=st.player.set_volume(value){ui.set_notice(e.into());}}});
  let weak=ui.as_weak();let st=state.clone();ui.on_volume_save(move||{if let Some(ui)=weak.upgrade(){if let Err(e)=preview::save_volume(st.borrow().player.volume){ui.set_notice(e.into());}}});
+ let mut pictures=art::load();
  let timer=slint::Timer::default();let weak=ui.as_weak();let st=state.clone();let mut title_bar_ready=false;
  let mut shown_seconds = (0, 0);
  timer.start(slint::TimerMode::Repeated,Duration::from_millis(33),move||{
     let Some(ui)=weak.upgrade()else{return};
     if !title_bar_ready{title_bar_ready=platform::sync_title_bar(ui.window(),2);}
     let mut st=st.borrow_mut();
-    let mut changed=false;
+    let selected=st.selected.clone();
+    let mut changed=st.art.update(&mut pictures,&selected);
     for event in rx.try_iter(){
     if let Event::BulkProgress(message)=event{ui.set_notice(message.into());continue}
     if let Event::Play(token, result) = event {
@@ -771,7 +793,7 @@ pub(crate) fn visual_fixture() -> MusicWindow {
    probe.set_family("Segoe UI Symbol".into());slint::platform::update_timers_and_animations();window.draw_if_needed(|renderer|{renderer.render(&mut pixels,200);});assert_eq!(fallback,glyph_shape(&pixels));
    probe.set_family("Microsoft YaHei UI".into());probe.set_sample("∀ﾟ".into());slint::platform::update_timers_and_animations();window.draw_if_needed(|renderer|{renderer.render(&mut pixels,200);});let mixed=glyph_shape(&pixels);
    probe.set_family("Yu Gothic Medium".into());slint::platform::update_timers_and_animations();window.draw_if_needed(|renderer|{renderer.render(&mut pixels,200);});assert_eq!(mixed,glyph_shape(&pixels),"mixed symbol/kana cluster must select a font covering both characters");probe.hide().unwrap();drop(probe);
-   let ui=MusicWindow::new().unwrap();let (tx,_rx)=mpsc::channel();let mut data=fixture();for i in 0..40 {data.push(serde_json::json!({"name":format!("scroll-test-{i}"),"title":"滚动列表中的歌曲版本","performer":format!("演唱者姓名 {i:02}"),"kind":"general","cached":true,"compiled":false}));}let mut st=State{pending_play:None,songs:data,selected:"track-a".into(),playing_name:"track-a".into(),playing_track:1,playing_mp3:false,checked:HashSet::new(),excluded_tracks:HashSet::new(),expanded_tracks:None,pending_delete:None,multi_mode:false,busy:false,player:preview::Player::new(),tx,alive:Arc::new(AtomicBool::new(true))};st.render(&ui);ui.show().unwrap();
+   let ui=MusicWindow::new().unwrap();let (tx,_rx)=mpsc::channel();let mut data=fixture();for i in 0..40 {data.push(serde_json::json!({"name":format!("scroll-test-{i}"),"title":"滚动列表中的歌曲版本","performer":format!("演唱者姓名 {i:02}"),"kind":"general","cached":true,"compiled":false}));}let mut st=State{art:Default::default(),pending_play:None,songs:data,selected:"track-a".into(),playing_name:"track-a".into(),playing_track:1,playing_mp3:false,checked:HashSet::new(),excluded_tracks:HashSet::new(),expanded_tracks:None,pending_delete:None,multi_mode:false,busy:false,player:preview::Player::new(),tx,alive:Arc::new(AtomicBool::new(true))};st.render(&ui);ui.show().unwrap();
    assert!(!ui.get_multi_mode());assert_eq!(ui.get_checked_count(),0);
    st.action(&ui,"check","track-a");assert!(st.checked.is_empty());
    ui.set_filter_open(true);st.action(&ui,"multi-toggle","");assert!(st.checked.is_empty());
@@ -799,6 +821,43 @@ pub(crate) fn visual_fixture() -> MusicWindow {
              }
          };
          save_preview(&format!("approved-theme-{theme}.png"), &pixels);
+         if std::env::var_os("GAKU_ART_FIXTURE").is_some(){
+             let mut pictures=art::load();
+             let name="sud_music_live_hmsz-006-hmsz_true-001";
+             for _ in 0..3000 {
+                 st.art.update(&mut pictures,name);
+                 if st.art.preview(name,true).size().width>0 {break}
+                 std::thread::sleep(Duration::from_millis(10));
+             }
+             assert!(st.art.preview(name,true).size().width>0);
+             let old=st.songs[1].clone();
+             st.songs[1]=serde_json::json!({"name":name,"kind":"live","title":"海奏ララバイ","performer":"秦谷美铃","cached":true,"native_cached":true});
+             st.selected=name.into();
+             st.render(&ui);
+             slint::platform::update_timers_and_animations();
+             window.draw_if_needed(|renderer|{renderer.render(&mut pixels,w as usize);});
+             save_preview("music-art.png",&pixels);
+             let multi="sud_music_live_hski-001-hski_true-001";
+             for _ in 0..3000 {
+                 st.art.update(&mut pictures,multi);
+                 if st.art.position(multi).1==5 {break}
+                 std::thread::sleep(Duration::from_millis(10));
+             }
+             assert_eq!(st.art.position(multi),(1,5));
+             st.songs[1]=serde_json::json!({"name":multi,"kind":"live","title":"Fighting My Way","performer":"花海咲季","cached":true,"native_cached":true});
+             st.selected=multi.into();
+             st.render(&ui);
+             st.action(&ui,"next-background","");
+             assert_eq!(ui.get_background_step().as_str(),"2/5");
+             slint::platform::update_timers_and_animations();
+             window.draw_if_needed(|renderer|{renderer.render(&mut pixels,w as usize);});
+             save_preview("music-switch.png",&pixels);
+             st.action(&ui,"previous-background","");
+             assert_eq!(ui.get_background_step().as_str(),"1/5");
+             st.songs[1]=old;
+             st.selected="track-b".into();
+             st.render(&ui);
+         }
          let original=st.songs[1].clone();
          st.songs[1]=serde_json::json!({"name":"track-b","kind":"bgm","title":"剧情 BGM · all-001-atbm_normal-004","cached":true,"native_cached":true});
          st.render(&ui);

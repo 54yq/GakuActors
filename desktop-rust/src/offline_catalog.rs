@@ -97,10 +97,14 @@ pub fn load(game: &Path) -> Value {
 }
 
 pub fn refresh(game: &Path) -> Result<(Value, super::legacy::icons::Cache, String), String> {
+    refresh_mode(game,false,&|_|{})
+}
+pub fn refresh_mode(game:&Path,full:bool,progress:&dyn Fn(String))->Result<(Value,super::legacy::icons::Cache,String),String>{
     use super::legacy::icons;
     let latest = latest_manifest(game).ok_or("找不到本地游戏资源清单。")?;
     let portraits=path(game).join("model-icons/portraits-v1.json");
-    if manifest(game) != latest {
+    if full || manifest(game) != latest {
+        progress("重读游戏资源清单并核验角色头像…".into());
         icons::build_index(game)?;
         if manifest(game) != latest {
             return Err("游戏资源清单正在变更，请更新完成后重新读取。".into());
@@ -111,7 +115,8 @@ pub fn refresh(game: &Path) -> Result<(Value, super::legacy::icons::Cache, Strin
     }
 
     // Local bundles are sufficient. A cache miss must never delay the game pipe.
-    if needs_prefetch(game) {
+    if full || needs_prefetch(game) {
+        progress("检查本地缩略图源文件，重建缺失图片…".into());
         let _ = icons::background_prefetch(game);
     }
     let catalog = load(game);
@@ -120,12 +125,13 @@ pub fn refresh(game: &Path) -> Result<(Value, super::legacy::icons::Cache, Strin
         return Err("游戏安装目录中没有可用的身体和头部目录。".into());
     }
     let cache = icons::Cache::load(game);
-    let (ready, total) = cache.prepare_list_pixels()?;
+    let (ready, total) = cache.check_pixels(full,progress)?;
     if manifest(game) != latest {
         return Err("游戏资源清单正在变更，请更新完成后重新读取。".into());
     }
     let revision = latest.split(':').next().unwrap_or_default();
     let status = format!("已读取本地清单 {revision} · 身体 {} · 头部 {} · 缩略图 {ready}/{total}", count("bodies"), count("heads"));
+    let status=if full {format!("头像 {} · 缩略图 {ready}/{total}",cache.portrait_count())}else{status};
     Ok((catalog, cache, status))
 }
 

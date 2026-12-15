@@ -26,6 +26,39 @@ struct PreLiveLoadHookTestAccess {
 int main() {
     using namespace GakuActors;
     PreLiveLoadHookTestAccess::Forwarding();
+    // Optional GakuAutoTools entry points use the production queue/guards.
+    {
+        State session;
+        auto call=[&](const auto fn,const Json& request){
+            char out[16384]{};uint32_t required{};
+            assert(fn(&session,request.dump().c_str(),sizeof(out),out,&required)==GAKU_OK);
+            assert(required==std::strlen(out)+1);
+            return Json::parse(out);
+        };
+        auto& snap=session.snapshot;
+        snap.presets.push_back(Preset{"sea","Sea outfit","hmsz","body","head"});
+        snap.catalog.defaults.push_back(Preset{"other","Other outfit","other","body","head"});
+        auto rows=call(ActorsMcp<0>,{{"character","hmsz"},{"limit",1}});
+        assert(rows["ok"]==true&&rows["total"]==1&&rows["presets"][0]["id"]=="sea");
+        const Json import={{"preset_id","sea"},{"reference_actor",-7},{"reference_scene",-9}};
+        assert(call(ActorsMcp<2>,import)["error"]=="scene_not_ready_for_import");
+        snap.admitted=snap.runtime=snap.mutationsEnabled=true;
+        SceneActor reference;reference.instance=-7;reference.scene=-9;reference.uniqueId="reference";reference.identityValid=true;
+        snap.actors.push_back(reference);
+        auto stale=import;stale["reference_scene"]=-10;
+        assert(call(ActorsMcp<2>,stale)["error"]=="stale_reference_actor");
+        uint32_t required{};char tiny[1]{};
+        assert(ActorsMcp<2>(&session,import.dump().c_str(),sizeof(tiny),tiny,&required)==GAKU_E_SIZE);
+        assert(required>sizeof(tiny)&&session.commands.empty());
+        assert(call(ActorsMcp<2>,import)["state"]=="queued");
+        assert(session.commands.size()==1&&session.commands.front().actorScene==-9&&session.commands.front().actorUnique=="reference");
+        assert(call(ActorsMcp<2>,import)["error"]=="import_busy");
+        const auto status=call(ActorsMcp<1>,Json::object());
+        assert(status["busy"]==true&&status["actors"].size()==1&&status["actors"][0]["imported"]==false);
+        session.commands.clear();snap.playing=true;
+        assert(call(ActorsMcp<2>,import)["error"]=="scene_not_ready_for_import");
+    }
+
     {
         State session;bool used=false;
         DesktopSessionMessage(session,used,R"({"version":1,"action":"snapshot"})");

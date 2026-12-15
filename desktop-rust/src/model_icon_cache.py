@@ -95,9 +95,9 @@ def write_portraits(index, stamp, directory):
             continue
         portraits[match[1]] = {'name': name, 'png_sha256': hashlib.sha256(png).hexdigest(),
                               'png': base64.b64encode(png).decode('ascii')}
-    if portraits:
-        atomic_write(directory / 'portraits-v1.json', json.dumps(
-            {'manifest': stamp, 'portraits': portraits}, separators=(',', ':')).encode('utf-8'))
+    expected = sum(bool(re.fullmatch(r'img_chr_([a-z0-9]{4})_00-thumb-circle', n)) for n in index)
+    atomic_write(directory / 'portraits-v1.json', json.dumps(
+        {'manifest': stamp, 'expected': expected, 'portraits': portraits}, separators=(',', ':')).encode('utf-8'))
 
 
 def write_index(game, index, stamp):
@@ -232,9 +232,9 @@ def read_icon(index, name, cached_only=False, write_cache=True):
     return base64.b64encode(result).decode('ascii')
 
 
-def download_bundle(record):
+def download_bundle(record, limit=MAX_BUNDLE):
     size, obj = record['size'], record['object_name']
-    if not isinstance(size, int) or not 8 <= size <= MAX_BUNDLE or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', obj):
+    if not isinstance(size, int) or not 8 <= size <= limit or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', obj):
         raise ValueError('官方资源清单的下载字段无效')
     target = record['bundle']
     target.parent.mkdir(parents=True, exist_ok=True)

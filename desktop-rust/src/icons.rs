@@ -109,6 +109,11 @@ impl Cache {
     }
 
     // The official character portrait is independent of the active costume.
+    pub fn portrait_count(&self)->String {
+        fs::read(self.root.join("portraits-v1.json")).ok()
+            .and_then(|raw|serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|v|v["portraits"].as_object().map(|x|format!("{}/{}",x.len(),v["expected"].as_u64().unwrap_or(x.len() as u64)))).unwrap_or_else(||"未就绪".into())
+    }
     fn default_portraits(&self) -> HashMap<String, slint::Image> {
         let mut images = HashMap::new();
         if self.root.as_os_str().is_empty() {return images;}
@@ -192,11 +197,17 @@ impl Cache {
     }
 
     pub fn prepare_list_pixels(&self) -> Result<(usize, usize), String> {
+        self.check_pixels(false,&|_|{})
+    }
+
+    pub fn check_pixels(&self,full:bool,progress:&dyn Fn(String))->Result<(usize,usize),String>{
         let root = self.list_dir();
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let mut ready = 0;
-        for name in self.records.keys() {
-            if self.list_pixels(name).is_some() {
+        for (i,name) in self.records.keys().enumerate() {
+            if full && i%25==0 {progress(format!("校验缩略图与显示缓存 {}/{}",i+1,self.records.len()));}
+            let existing=self.list_pixels(name);
+            if !full && existing.is_some() {
                 ready += 1;
                 continue;
             }
@@ -205,6 +216,10 @@ impl Cache {
             let mut bitmap = bitmap.fit(192, 192);
             for pixel in bitmap.bgra.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
+            }
+            if existing.is_some_and(|(w,h,pixels)|w==bitmap.width && h==bitmap.height && pixels==bitmap.bgra){
+                ready+=1;
+                continue;
             }
             let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
             let result = (|| -> std::io::Result<()> {

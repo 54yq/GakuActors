@@ -232,9 +232,11 @@ unsafe fn combo_selected(hwnd:Handle)->Option<usize> {let n=SendMessageW(hwnd,CB
 unsafe fn combo_add(hwnd:Handle,value:&str) {let w=wide(value);SendMessageW(hwnd,CB_ADDSTRING,0,w.as_ptr() as isize);}
 unsafe fn get_text(hwnd:Handle)->String {let mut data=[0u16;512];let n=GetWindowTextW(hwnd,data.as_mut_ptr(),data.len() as i32);String::from_utf16_lossy(&data[..n.max(0) as usize])}
 pub(crate) unsafe fn choose_audio_path(owner:Handle,name:&str)->Option<std::path::PathBuf> {
-    let default=name.trim_end_matches(".awb").to_owned()+".wav";
+    choose_media_path(owner,&(name.trim_end_matches(".awb").to_owned()+".wav"),"wav")
+}
+pub(crate) unsafe fn choose_media_path(owner:Handle,default:&str,extension:&str)->Option<std::path::PathBuf> {
     let mut filename=vec![0u16;32768];let init=wide(&default);if init.len()>filename.len(){return None;}filename[..init.len()].copy_from_slice(&init);
-    let filter:Vec<u16>="WAV 音频\0*.wav\0\0".encode_utf16().collect();let ext=wide("wav");
+    let filter:Vec<u16>=format!("{} 文件\0*.{}\0\0",extension.to_uppercase(),extension).encode_utf16().collect();let ext=wide(extension);
     let mut ofn:OpenFileName=std::mem::zeroed();ofn.size=std::mem::size_of::<OpenFileName>() as u32;ofn.owner=owner;ofn.filter=filter.as_ptr();ofn.filter_index=1;ofn.file=filename.as_mut_ptr();ofn.max_file=filename.len() as u32;ofn.default_ext=ext.as_ptr();ofn.flags=0x00000800|0x00000008;
     if GetSaveFileNameW(&mut ofn)==0{return None;}
     let len=filename.iter().position(|x|*x==0).unwrap_or(filename.len());Some(std::path::PathBuf::from(String::from_utf16_lossy(&filename[..len])))
