@@ -79,6 +79,7 @@ class NativeApi {
         void* task{},*awaiter{},*cancellation{},*resultClass{};
         ActorLease lease;ModelAssets requested;
         std::string displayName;
+        int headPermille{1000};
         std::vector<ActorIdentity> baseline;
         float position[3]{},rotation[4]{0,0,0,1};
         std::chrono::steady_clock::time_point started;

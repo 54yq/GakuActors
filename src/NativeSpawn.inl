@@ -210,6 +210,46 @@ bool ReleaseLease(const ActorLease& lease) {
         if(Int(a,"GetInstanceID")==lease.identity.instance)return false;
     Trace("Cleanup confirmed: owned instance already absent; no destruction invoked");return true;
 }
+// Scale the common neck joint once, before physics and renderer activation.
+bool ApplyHeadSize(void* actor,int permille) {
+    if(permille==1000)return true;
+    try {
+        std::vector<void*> nodes{Call(On(actor,"get_transform"),actor)};
+        void* joint=nullptr;
+        for(size_t i=0;i<nodes.size();++i){
+            if(nodes.size()>8192)return false;
+            auto* node=nodes[i];
+            if(Text(node,"get_name")=="Neck"){
+                if(auto* head=UniqueResourceChild(node,"Head")){
+                    if(joint)return false;
+                    joint=head;
+                }
+            }
+            auto children=Children(node);
+            nodes.insert(nodes.end(),children.begin(),children.end());
+        }
+        if(!joint)return false;
+        const auto setter=Method(objectClass_(joint),"set_localScale",1,false,{0x11});
+        uint32_t align{};
+        if(!setter||valueSize_(fromType_(param_(setter,0)),&align)!=12)return false;
+        auto read=[&](float (&v)[3]){
+            auto* box=Call(On(joint,"get_localScale"),joint);
+            if(!box||valueSize_(objectClass_(box),&align)!=12)return false;
+            std::memcpy(v,unbox_(box),12);return true;
+        };
+        float size[3],actual[3];
+        if(!read(size))return false;
+        for(auto& axis:size){
+            if(!std::isfinite(axis)||axis<=0)return false;
+            axis*=permille/1000.f;
+        }
+        void* args[]{size};Call(setter,joint,args);
+        if(!read(actual))return false;
+        for(int i=0;i<3;++i)if(!(std::fabs(actual[i]-size[i])<0.00001f))return false;
+        Trace(("Spawn Head localScale verified: permille="+std::to_string(permille)).c_str());
+        return true;
+    }catch(const std::exception& e){Trace(e.what());return false;}
+}
 bool StartSpawn(const Preset& p,int reference) {
     if(!MutationsEnabled())return RejectMutation("spawn");
     if(!Ready()){notice="游戏运行时尚未就绪";return false;}
@@ -249,7 +289,7 @@ bool StartSpawn(const Preset& p,int reference) {
         Pin existing(*this,Call(On(a,"get_descriptor"),a));
         if(existing.Get()&&existing.Get()==descriptor.Get()){Fault("描述工厂返回既有角色共享对象，拒绝修改身份");return false;}
     }
-    Pending next;next.active=true;next.started=std::chrono::steady_clock::now();next.resultClass=tupleClass;next.displayName=p.name;
+    Pending next;next.active=true;next.started=std::chrono::steady_clock::now();next.resultClass=tupleClass;next.displayName=p.name;next.headPermille=p.headPermille;
     next.lease.manager=Int(manager,"GetInstanceID");next.lease.identity.scene=scene;next.lease.identity.index=index;next.lease.preset=p.id;
     static uint64_t serial{};next.lease.identity.unique="gakuactors-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(++serial);
     Pin id(*this,stringNew_(next.lease.identity.unique.c_str()));void* idArgs[]{id.Get()};Call(setId,descriptor.Get(),idArgs);
@@ -375,6 +415,8 @@ void PollSpawn() {
         Trace(("Spawn initial pose: instance="+std::to_string(current.instance)+
                " build_displacement="+std::to_string(displacement)+
                " corrected_before_display="+std::to_string(correctPose)).c_str());
+        const bool sized=ApplyHeadSize(actor.Get(),pending_.headPermille);
+        if(!sized)Trace("Spawn Head scale unavailable or readback failed");
         PrepareSpawnPhysics(actor.Get(),current.instance);
         bool active=true;void* args[]{&active};Call(Method(objectClass_(actor.Get()),"SetRendererActive",1,false,{2}),actor.Get(),args);
         const auto evidence=InspectBuiltModel(actor.Get(),pending_.requested);std::string error;
@@ -382,7 +424,9 @@ void PollSpawn() {
         if(!BaselinePreserved(pending_.baseline,CaptureActors()))throw std::runtime_error("激活独立人物后既有角色状态发生变化");
         for(auto& o:owned_)if(o.identity.instance==current.instance){std::memcpy(o.spawnPosition,pending_.position,sizeof(o.spawnPosition));o.ready=true;}
         Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" existing_actors_preserved=1").c_str());
-        notice="独立人物已完成原生构建并显示在参考主角色位置；动作绑定仍需在动作插件中操作";DropPending();
+        notice="独立人物已完成原生构建并显示在参考主角色位置；动作绑定仍需在动作插件中操作";
+        if(!sized)notice="人物已加入，但未能确认头部大小，请查看日志";
+        DropPending();
     }catch(const std::exception& e) {
         if(complete) {
             bool released=false;try{released=ReleaseLease(pending_.lease);}catch(...){}

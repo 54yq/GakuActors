@@ -322,6 +322,33 @@ fn render_native_review_matrix() {
     state.render(&ui);
     assert_eq!(ui.get_page(), 4);
     capture(&window, output, "preset-edit", &SIZES, Some(&ui));
+    {
+        let (tx,rx)=mpsc::sync_channel(8);
+        let mut edit=State{tx:Some(tx),character:"a".into(),preset:"custom".into(),
+            snapshot:json!({"writable":true,"characters":[{"id":"a"},{"id":"b"}],
+            "bodies":[{"id":"a-cstm-0000","character":"a"}],
+            "heads":[{"id":"default","character":"a","face_resource":"mdl_chr_a-base-0000_face"},
+                     {"id":"other","character":"b","face_resource":"mdl_chr_b-base-0000_face"}],
+            "presets":[{"builtin":true,"body":"a-cstm-0000","head":"default"},
+                       {"id":"custom","body":"a-cstm-0000","head":"other","character":"a","headPermille":1075}]}),
+            ..Default::default()};
+        edit.act(&ui,"edit","");
+        edit.render(&ui);
+        assert!(ui.get_cross() && ui.get_save_ready());
+        assert_eq!(ui.get_head_size(),1075);
+        edit.act(&ui,"measure-head","");
+        let super::Work::Measure(ticket,sources)=rx.try_recv().unwrap() else{panic!()};
+        assert_eq!(sources,["mdl_chr_a-cstm-0000_body","mdl_chr_b-base-0000_face","mdl_chr_a-base-0000_face"]);
+        edit.act(&ui,"head","default");
+        assert_ne!(edit.measure_ticket,ticket);
+        assert_eq!(ui.get_head_size(),1000);
+        assert!(!ui.get_measuring());
+        ui.set_head_size(1055);
+        edit.act(&ui,"save","");
+        let super::Work::Command(request)=rx.try_recv().unwrap() else{panic!()};
+        assert_eq!(request["preset"]["headPermille"],1055);
+        edit.act(&ui,"new","");
+    }
     // Exercise the same gallery and preset submission used by a pre-release costume.
     if let Some(root)=std::env::var_os("GAKU_REVIEW_MODEL_FIXTURE") {
         let dir=PathBuf::from(root);

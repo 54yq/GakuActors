@@ -18,6 +18,7 @@ struct Preset {
     std::string id, name, character, body, head, factory;
     std::string bodyAsset, faceAsset, hairAsset;
     bool builtin{};
+    int headPermille{1000};
 };
 struct Catalog {
     std::vector<Character> characters;
@@ -100,6 +101,7 @@ inline bool ValidFactory(const std::string& factory) {
         factory=="CreateTeacherGlassHairDescriptor";
 }
 inline bool ValidatePreset(const Preset& p,std::string& error) {
+    if(p.headPermille<750||p.headPermille>1300){error="头部大小超出范围";return false;}
     if(!TextValid(p.id,96)||!TextValid(p.name,160)||!TextValid(p.character,128)) {
         error="预设名称或人物标识无效";return false;
     }
@@ -119,7 +121,7 @@ inline bool ValidatePreset(const Preset& p,std::string& error) {
     error.clear();return true;
 }
 inline Json PresetJson(const Preset& p) {
-    return Json{{"id",p.id},{"name",p.name},{"character",p.character},
+    return Json{{"headPermille",p.headPermille},{"id",p.id},{"name",p.name},{"character",p.character},
         {"body",p.body},{"head",p.head},{"factory",p.factory},
         {"bodyAsset",p.bodyAsset},{"faceAsset",p.faceAsset},{"hairAsset",p.hairAsset}};
 }
@@ -129,6 +131,11 @@ inline bool ReadPreset(const Json& j,Preset& p,std::string& error) {
         p={j.at("id").get<std::string>(),j.at("name").get<std::string>(),j.at("character").get<std::string>(),
             j.value("body",std::string{}),j.value("head",std::string{}),j.value("factory",std::string{}),
             j.value("bodyAsset",std::string{}),j.value("faceAsset",std::string{}),j.value("hairAsset",std::string{})};
+        if(j.contains("headPermille")){
+            const auto& value=j.at("headPermille");
+            if(!value.is_number_integer()||value<750||value>1300){error="头部大小无效";return false;}
+            p.headPermille=value.get<int>();
+        }
         return ValidatePreset(p,error);
     } catch(const Json::exception&){error="预设字段类型无效";return false;}
 }

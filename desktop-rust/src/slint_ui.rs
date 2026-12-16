@@ -327,6 +327,8 @@ export component Manager inherits Window {
     in property <bool> motion-present; in property <bool> can-scan-catalog; in property <bool> can-undo; in property <bool> actor-owned; in property <bool> pose-supported; in property <bool> save-ready; in property <bool> can-delete; in property <bool> can-hide;
     in property <bool> catalog-failed; in property <int> connection-state: 0; in property <string> connection-label: "正在检测游戏";
     in property <string> status: "等待游戏插件连接"; in property <string> notice; in property <string> detail; in property <string> selection;
+    in-out property <int> head-size:1000;
+    in-out property <bool> measuring:false;
     in-out property <string> search; in-out property <string> resource-search; in-out property <string> fixed-search; in-out property <string> moving-search; in-out property <string> preset-name;
     in-out property <float> x-pos; in-out property <float> y-pos; in-out property <float> z-pos; in-out property <float> yaw-pos;
     in property <brush> color-preview: #00ff00; in-out property <string> resource-note; in property <bool> note-writable;
@@ -654,13 +656,21 @@ export component Manager inherits Window {
                     Panel {width:root.width < 1100px ? 225px : 285px;clip:true;
                         VerticalLayout {padding:10px;spacing:7px;
                             if !root.short-window: Caption {text:"组合与保存";}
-                        HorizontalLayout {spacing:8px;Picture {source:root.selected-body;ready:root.selected-body-ready;placeholder:root.body-placeholder;height:root.short-window ? 58px : 112px;TouchArea {clicked=>{root.action("zoom","body");}}} Picture {source:root.selected-head;ready:root.selected-head-ready;placeholder:root.head-placeholder;height:root.short-window ? 58px : 112px;TouchArea {clicked=>{root.action("zoom","head");}}}}
+                        if root.height>=550px: HorizontalLayout {spacing:8px;Picture {source:root.selected-body;ready:root.selected-body-ready;placeholder:root.body-placeholder;height:root.short-window ? 58px : 112px;TouchArea {clicked=>{root.action("zoom","body");}}} Picture {source:root.selected-head;ready:root.selected-head-ready;placeholder:root.head-placeholder;height:root.short-window ? 58px : 112px;TouchArea {clicked=>{root.action("zoom","head");}}}}
                             ScrollView {min-height:0px; vertical-stretch:1; horizontal-scrollbar-policy:always-off; content-width:Math.max(1px,self.visible-width - 8px);
                                 VerticalLayout { alignment:start; Note {text:root.detail;wrap:char-wrap;} }
                             }
-                            if !root.short-window: Text {text:"预设名称";color:ActorsTheme.text;}
+                            HorizontalLayout { spacing:4px;
+                                Button {width:36px;height:28px;text:"−";enabled:!root.measuring && root.head-size>750;clicked=>{root.head-size=Math.max(750,root.head-size - 5);}}
+                                Text {text:"头部 "+(root.head-size / 10)+"%";font-size:13px;color:ActorsTheme.text;horizontal-alignment:center;vertical-alignment:center;}
+                                Button {width:36px;height:28px;text:"＋";enabled:!root.measuring && root.head-size<1300;clicked=>{root.head-size=Math.min(1300,root.head-size + 5);}}
+                            }
+                            HorizontalLayout { spacing:4px;
+                                Button {height:30px;horizontal-stretch:1;text:root.measuring?"测量中…":"匹配原头大小";enabled:!root.measuring;clicked=>{root.action("measure-head","");}}
+                                Button {height:30px;text:"恢复默认";enabled:!root.measuring;clicked=>{root.head-size=1000;}}
+                            }
                             LineEdit {text <=> root.preset-name;placeholder-text:"名称留空自动命名";height:32px;}
-                        Button {text:"保存预设";primary:true;enabled:root.save-ready;clicked=>{root.action("save","");}}
+                        Button {text:"保存预设";primary:true;enabled:root.save-ready && !root.measuring;clicked=>{root.action("save","");}}
                         }
                     }
                 }

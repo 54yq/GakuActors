@@ -4,6 +4,16 @@ use std::{collections::HashSet, io::Write, path::Path, process::Stdio};
 
 /// The isolated interpreter receives bundled sources, never executable text from a preset.
 pub fn scan(game: &Path, selected: &[String], progress:Option<&dyn Fn(String)>) -> Result<Value, String> {
+    invoke(game,selected,progress,false)
+}
+
+pub fn measure(game:&Path,selection:&[String;3])->Result<i32,String>{
+    let result=invoke(game,selection,None,true)?;
+    result["scale"].as_i64().filter(|n|(750..=1300).contains(n))
+        .map(|n|n as i32).ok_or_else(||"头部测量结果无效".into())
+}
+
+fn invoke(game:&Path,selected:&[String],progress:Option<&dyn Fn(String)>,measure:bool)->Result<Value,String>{
     let boot = r#"
 import json,sys,types
 from pathlib import Path
@@ -15,7 +25,9 @@ try:
         exec(sources[name],m.__dict__)
     def report(status):
         print(json.dumps({'progress':status}),flush=True)
-    print(json.dumps(m.run(Path(sys.argv[1]),sources['selected'],report if sources.get('full') else None)))
+    game=Path(sys.argv[1])
+    result=m.measure_head(game,sources['selected']) if sources['measure'] else m.run(game,sources['selected'],report if sources.get('full') else None)
+    print(json.dumps(result))
 except Exception as e:
     print(json.dumps({'error':str(e)}))
 "#;
@@ -24,7 +36,7 @@ except Exception as e:
         .spawn().map_err(|e| e.to_string())?;
     let input=json!({"music_catalog":legacy::music::SCRIPT,
         "model_icon_cache":include_str!("model_icon_cache.py"),
-        "model_parts":include_str!("model_parts.py"),"selected":selected,"full":progress.is_some()});
+        "model_parts":include_str!("model_parts.py"),"selected":selected,"measure":measure,"full":progress.is_some()});
     let write=child.stdin.take().unwrap().write_all(input.to_string().as_bytes());
     use std::io::{BufRead,BufReader};
     let mut result=Value::Null;
@@ -39,7 +51,7 @@ except Exception as e:
     write.map_err(|e|e.to_string())?;
     if !status.success(){return Err("模型清单读取失败".into());}
     if let Some(e)=result["error"].as_str(){return Err(e.into())}
-    if !result["parts"].is_object(){return Err("无效模型清单".into())}
+    if !measure && !result["parts"].is_object(){return Err("无效模型清单".into())}
     Ok(result)
 }
 

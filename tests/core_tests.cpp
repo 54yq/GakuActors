@@ -202,6 +202,17 @@ int main() {
     wire.resources[0].locked=true;
     check(!desktop_protocol::Decode(request({{"version",1},{"action","hide_resource"},{"kind",1},{"scene",-7},{"instance",-12},{"generation",9},{"hidden",true}}),wire,decoded));
     check(ValidatePreset(normal,error));
+    {
+        Preset copy;auto headWire=PresetJson(normal);headWire.erase("headPermille");
+        check(ReadPreset(headWire,copy,error)&&copy.headPermille==1000);
+        for(int n:{750,985,1127,1300}){
+            headWire["headPermille"]=n;
+            check(ReadPreset(headWire,copy,error)&&PresetJson(copy)==headWire);
+        }
+        for(const auto& bad:Json::array({749,1301,1000.1,"1100",nullptr,4294968296ULL})){
+            headWire["headPermille"]=bad;check(!ReadPreset(headWire,copy,error));
+        }
+    }
     Preset special{"user-2","老师","teacher",{}, {},"CreateTeacherDescriptor"};check(ValidatePreset(special,error));
     auto invalid=special;invalid.body="body";check(!ValidatePreset(invalid,error));
     invalid=special;invalid.factory="SomeArbitraryMethod";check(!ValidatePreset(invalid,error));

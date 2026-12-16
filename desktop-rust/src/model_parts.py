@@ -126,6 +126,72 @@ def prepare(game, stamp, rows, models, selected):
     return count, len(needed)
 
 
+def face_size(rows, models, name):
+    import math
+    import UnityPy
+    from music_catalog import unmask_bundle
+    UnityPy.config.FALLBACK_UNITY_VERSION = '6000.0.77f1'
+    if name not in models or not name.endswith('_face'):
+        raise ValueError('找不到脸部模型 ' + name)
+    # Costume wrappers often reference a shared base face. Prefer a mesh
+    # in the requested bundle and reject ambiguous fallback dependencies.
+    root = models[name]
+    deps = [i for i in closure(rows, [root]) if i != root
+            and rows[i]['name'] in models and rows[i]['name'].endswith('_face')]
+    if len(deps) > 32:
+        raise ValueError('脸部依赖数量异常')
+    sizes = []
+    for i in [root] + deps:
+        row = rows[i]
+        if not 0 < row['size'] <= 128 << 20:
+            raise ValueError('脸部资源大小异常')
+        for path in row['paths']:
+            if not path.is_file() or path.stat().st_size != row['size']:
+                continue
+            data = path.read_bytes()
+            if hashlib.md5(data).hexdigest() == row['md5']:
+                break
+        else:
+            raise ValueError('请先准备脸部模型及依赖 ' + row['name'])
+        env = UnityPy.load(unmask_bundle(data, row['name']))
+        for obj in env.objects:
+            if obj.type.name != 'Mesh':
+                continue
+            mesh = obj.read()
+            if mesh.m_Name != '_CombinedFaceMesh':
+                continue
+            # Rest mesh only. Width can include ears and earrings.
+            v = mesh.m_LocalAABB.m_Extent
+            if not (0 < v.y < 2 and 0 < v.z < 2):
+                raise ValueError('脸部网格尺寸异常')
+            sizes.append(math.sqrt(v.y * v.z))
+        if i == root and sizes:
+            break
+    if len(sizes) != 1:
+        raise ValueError('无法确认唯一脸部网格 ' + name)
+    return sizes[0]
+
+
+def measure_head(game, selection):
+    body, face, original = selection
+    stamp, rows, models, _ = inventory(game)
+    if not MODEL.fullmatch(body) or not body.endswith('_body'):
+        raise ValueError('无法确定身体模型')
+    if not original:
+        stem = body.removesuffix('_body')
+        original = stem + '_face'
+        if original not in models:
+            original = stem.split('-', 1)[0] + '-base-0000_face'
+    target = face_size(rows, models, original)
+    current = target if original == face else face_size(rows, models, face)
+    scale = round(1000 * target / current)
+    if not 750 <= scale <= 1300:
+        raise ValueError('测量结果超出安全范围，请手动调整')
+    if manifest_stamp(game) != stamp:
+        raise ValueError('资源清单已变更，请重新匹配')
+    return dict(scale=scale, original=original)
+
+
 def run(game, selected, progress=None):
     stamp, rows, models, icons = inventory(game)
     count, total = prepare(game, stamp, rows, models, selected)

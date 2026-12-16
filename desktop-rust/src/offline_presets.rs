@@ -5,6 +5,9 @@ const MAX_BYTES: usize = 1024 * 1024;
 const MAX_PRESETS: usize = 256;
 
 fn valid(preset: &Value) -> bool {
+    if preset.get("headPermille").is_some_and(|v| !v.as_i64().is_some_and(|n| (750..=1300).contains(&n))) {
+        return false;
+    }
     let required = |key: &str, max| preset[key].as_str().is_some_and(|s| {
         !s.is_empty() && s.len() <= max && !s.bytes().any(|byte| byte < 32)
     });
@@ -91,9 +94,17 @@ mod tests {
         update(&game, &json!({"action":"save_preset","preset":second})).unwrap();
         let mut edited = first;
         edited["name"] = "修改后".into();
+        edited["headPermille"] = 1055.into();
         update(&game, &json!({"action":"save_preset","preset":edited})).unwrap();
         let presets = load(&game).unwrap();
         assert_eq!(presets[0]["name"], "修改后");
+        assert_eq!(presets[0]["headPermille"], 1055);
+        assert!(presets[1].get("headPermille").is_none());
+        for invalid in [json!(749),json!(1301),json!(1100.5),json!("1100")] {
+            let mut bad=edited.clone();
+            bad["headPermille"]=invalid;
+            assert!(!valid(&bad));
+        }
         assert_eq!(presets[1]["id"], "b");
         let presets = update(&game, &json!({"action":"delete_preset","preset_id":"a"})).unwrap();
         assert_eq!(presets.len(), 1);
