@@ -133,4 +133,6 @@
 
 插件输出到 `build/GakuActors.dll`，桌面端输出到 `build/slint-desktop/`。两端共用 `desktop-rust/Cargo.toml` 中的版本号。参阅[桌面端依赖](docs/SLINT_DESKTOP.md)和[构建与打包说明](release/构建说明.md)。
 
-GakuActors 原有代码采用 [MIT 许可](LICENSE)。集成相机的插件与 Slint 桌面端包含 [GPL-3.0 组件](camera-core/LICENSE)。完整依赖信息见[第三方声明](THIRD_PARTY_NOTICES.md)。
+GakuActors 的项目代码采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0-only），另有许可声明的部分除外。游戏本体及游戏资源不在本授权范围内。
+
+此前按 MIT 发布的代码仍可按[原 MIT 许可](Original-MIT.txt)使用。相机和 Slint 组件保留 GPLv3 许可，组合分发说明见[第三方声明](THIRD_PARTY_NOTICES.md)。
