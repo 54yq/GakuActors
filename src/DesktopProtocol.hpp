@@ -28,7 +28,7 @@ inline Json Snapshot(const UiSnapshot& s) {
         {"creation_enabled",s.mutationsEnabled},{"resource_enabled",s.resourceControls},{"resource_enable_pending",s.resourceEnablePending},
         {"motion_conflict",s.motionConflict},{"motion_handoff_available",s.motionHandoffAvailable},{"motion_handoff_requested",s.motionHandoffRequested},{"motion_handoff_released",s.motionHandoffReleased},{"camera_enabled",s.cameraColorEnabled},
         {"camera_color",{s.cameraColor[0],s.cameraColor[1],s.cameraColor[2],s.cameraColor[3]}},
-        {"stage_available",s.stageAvailable},{"stage_choice",s.stageChoice},{"characters",Json::array()},{"presets",Json::array()},
+        {"stage_available",s.stageAvailable},{"stage_choice",s.stageChoice},{"pmx_status",s.pmxStatus},{"pmx_attachments",Json::array()},{"characters",Json::array()},{"presets",Json::array()},
         {"bodies",Json::array()},{"heads",Json::array()},{"resources",Json::array()},
         {"models",Json::array()},{"actors",Json::array()},{"scene_resources",Json::array()},{"live_models",Json::array()}};
     for(const auto& c:PreLiveCharacterChoices(s.catalog,s.presets))out["characters"].push_back({{"id",c.id},{"name",c.name},{"special",c.special}});
@@ -54,6 +54,7 @@ inline Json Snapshot(const UiSnapshot& s) {
     for(const auto& m:s.liveModels)out["live_models"].push_back({{"instance",m.instance},{"name",m.name},{"body",m.body},{"face",m.face},{"hair",m.hair},{"status",m.status}});
     for(const auto& a:s.actors)out["actors"].push_back({{"instance",a.instance},{"scene",a.scene},{"unique",a.uniqueId},{"name",a.name},{"preset",a.preset},{"owned",a.owned},{"pose_supported",a.identityValid},{"bodyAsset",a.bodyAsset},{"faceAsset",a.faceAsset},{"hairAsset",a.hairAsset},{"modelRestorable",a.modelRestorable},{"yaw",ActorYaw(a)},{"position",{a.position[0],a.position[1],a.position[2]}}});
     for(const auto& r:s.resources)out["scene_resources"].push_back({{"kind",static_cast<int>(r.kind)},{"instance",r.instance},{"owner",r.owner},{"scene",r.scene},{"generation",r.generation},{"name",r.name},{"hidden",r.hidden},{"parent",r.parent},{"depth",r.depth},{"locked",r.locked},{"active",r.active}});
+    for(const auto& a:s.pmxAttachments)out["pmx_attachments"].push_back({{"instance",a.instance},{"scene",a.scene},{"path",a.path},{"format",a.format},{"state",a.state},{"error",a.error},{"vertex_count",a.vertexCount},{"frame_count",a.frameCount},{"current_frame",a.currentFrame},{"elapsed",a.elapsed},{"paused",a.paused}});
     return out;
 }
 inline bool IntField(const Json& j,const char* key,int& value) {
@@ -133,6 +134,27 @@ inline bool Decode(const std::string& bytes,const UiSnapshot& snapshot,Command& 
             auto generation=j["generation"].get<uint64_t>();const SceneResource* match=nullptr;
             for(const auto& r:snapshot.resources)if(r.instance==instance&&r.scene==scene&&r.generation==generation&&static_cast<int>(r.kind)==kind){match=&r;break;}
             if(!match||match->locked)return false;command={Action::HideResource};command.resource=*match;command.hidden=hide;
+        } else if(action=="pmx_attach") {
+            int instance{};if(!IntField(j,"instance",instance)||!instance)return false;
+            if(!j.contains("path")||!j["path"].is_string())return false;
+            const auto path=j["path"].get<std::string>();
+            if(path.empty()||path.size()>1024||std::any_of(path.begin(),path.end(),[](unsigned char c){return c<0x20||c==0x7f;}))return false;
+            command={Action::PmxAttach,{},instance};command.pmxPath=path;
+            if(j.contains("paused")){bool paused{};if(!BoolField(j,"paused",paused))return false;command.pmxHasPaused=true;command.pmxPaused=paused;}
+        } else if(action=="pmx_detach") {
+            bool all=false;if(j.contains("all")&&!BoolField(j,"all",all))return false;
+            int instance=0;
+            if(all){if(j.contains("instance"))return false;}
+            else if(!IntField(j,"instance",instance)||!instance)return false;
+            command={Action::PmxDetach,{},instance};
+        } else if(action=="pmx_seek") {
+            int instance{};if(!IntField(j,"instance",instance)||!instance)return false;
+            const bool hasFrame=j.contains("frame"),hasSeconds=j.contains("seconds"),hasPaused=j.contains("paused");
+            if((hasFrame&&hasSeconds)||(!hasFrame&&!hasSeconds&&!hasPaused))return false;
+            command={Action::PmxSeek,{},instance};
+            if(hasFrame){int frame{};if(!IntField(j,"frame",frame)||frame<0)return false;command.pmxFrame=frame;}
+            if(hasSeconds){if(!j["seconds"].is_number())return false;const double seconds=j["seconds"].get<double>();if(!std::isfinite(seconds)||seconds<0.0||seconds>86400.0)return false;command.pmxSeconds=seconds;}
+            if(hasPaused){bool paused{};if(!BoolField(j,"paused",paused))return false;command.pmxHasPaused=true;command.pmxPaused=paused;}
         } else return false;
         return true;
     } catch(...) {return false;}

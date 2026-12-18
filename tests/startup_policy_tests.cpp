@@ -107,9 +107,18 @@ int main() {
     s.commands.push_back({Action::CameraColor});
     s.commands.push_back({Action::SelectStage,{},1});
     s.commands.push_back({Action::EnableCreation,{},1}); // unsupported pages cannot enable loading
+    {
+        Command attach{Action::PmxAttach,{},-77};attach.pmxPath="missing.arpmx";
+        s.commands.push_back(attach);
+        s.commands.push_back(Command{Action::PmxSeek,{},-77,{},0.f,{},false,{},0,"","",10});
+        s.commands.push_back(Command{Action::PmxDetach,{},-77});
+    }
     TickImpl(&s,.016f);
     assert(!s.sceneRequested&&!s.snapshot.admitted);
     assert(!s.snapshot.resourceControls&&s.snapshot.resources.empty());
+    assert(s.snapshot.pmxAttachments.empty());
+    reply=Json::parse(DesktopMessage(s,R"({"version":1,"action":"pmx_status"})"));
+    assert(reply["accepted"]==true&&reply["pmx"]["attachments"].is_array()&&reply["pmx"]["attachments"].empty());
     s.commands.push_back({Action::Spawn,Preset{"id","test","hski","body","head"},1});
     TickImpl(&s,.016f);
     assert(!s.snapshot.mutationsEnabled);

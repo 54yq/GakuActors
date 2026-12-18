@@ -138,6 +138,7 @@ public:
         return false;
     }
     std::string notice{"等待游戏运行时"};
+    void* Module()const noexcept{return module_;}
     bool Ready()const{return module_&&invoke_&&freeHandle_;}
     bool Resolve(void* module) {
         module_=static_cast<HMODULE>(module);if(!module_)return false;

@@ -131,7 +131,7 @@ set_source_files_properties(
 target_link_options(${LOCALIFY_TARGET} PRIVATE /INCREMENTAL:NO)
 target_link_libraries(${LOCALIFY_TARGET} PRIVATE
     ${CPPREST_TARGET} minizip::minizip ZLIB::ZLIB nlohmann_json::nlohmann_json fmt::fmt
-    d3d11 d3dcompiler dxgi winhttp advapi32 user32 comdlg32 ole32 windowscodecs crypt32)
+    d3d11 d3dcompiler dxgi winhttp advapi32 user32 comdlg32 ole32 windowscodecs crypt32 bcrypt)
 set_target_properties(${LOCALIFY_TARGET} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${LOCALIFY_OUTPUT_ROOT}/$<CONFIG>"
     PDB_OUTPUT_DIRECTORY "${LOCALIFY_OUTPUT_ROOT}/$<CONFIG>")
