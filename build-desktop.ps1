@@ -35,7 +35,7 @@ $docs=Join-Path $OutputRoot 'docs'
 New-Item -ItemType Directory -Path $docs -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $repo 'docs/SLINT_DESKTOP.md') -Destination $docs
 Copy-Item -LiteralPath (Join-Path $repo 'camera-core/LICENSE') -Destination (Join-Path $OutputRoot 'GakuActors.Desktop-GPL-3.0.txt') -Force
-Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $OutputRoot 'GakuActors-source-MIT.txt') -Force
+& (Join-Path $repo 'Copy-ReleaseLicenses.ps1') -OutputRoot $OutputRoot
 Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination $OutputRoot -Force
 $licenseRoot=Join-Path $OutputRoot 'GakuActors.Desktop.licenses'
 New-Item -ItemType Directory -Path $licenseRoot -Force | Out-Null

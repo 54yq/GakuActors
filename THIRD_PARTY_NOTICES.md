@@ -24,3 +24,8 @@
 模型实体问题的排查另参考了用户提供的 `https://github.com/chihya72/gakumas-modding` 文档及其链接的 `gakumas-mod-runtime` 项目，核对了实际资产加载、网格／材质／骨骼和初始化的边界。未复制该 GPL 项目的加载／替换源代码；本插件使用独立实现的元数据调用桥接与游戏原生角色加载入口，不将替换现有网格冒充新增完整角色。
 
 `compat/gakumotion-visual-handoff.patch` 针对 GakuMotion 基线 `1757f8e` 增加资源控制交接服务；补丁涉及的 GakuMotion 源码继续遵循其 MIT 许可，版权和许可文本见 `vendor/GakuMotion-LICENSE.txt`。
+
+## 独立包的许可文件
+
+项目代码采用 AGPL-3.0-only，旧 MIT 授权继续有效。GPLv3 组件按 GPLv3 与 AGPLv3 第 13 条组合。对应源码、构建脚本见 https://github.com/54yq/GakuActors/releases 的同版本标签。
+插件与桌面包均保留 GakuActors.licenses 目录，按仓库相对路径存放声明。资源后端来源见 resource-backend/THIRD_PARTY_NOTICES.md；相机依赖 UnityResolve、ImGui 和接口头文件见 camera-core/src 下各自许可。vendor 下保留 GakuMotion、ImGui、Localify、nlohmann/json、clhca 及实际使用的 ufbx 的原始文本。收录许可不代表每个程序均链接全部组件。

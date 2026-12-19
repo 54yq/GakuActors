@@ -136,3 +136,7 @@
 GakuActors 的项目代码采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0-only），另有许可声明的部分除外。游戏本体及游戏资源不在本授权范围内。
 
 此前按 MIT 发布的代码仍可按[原 MIT 许可](Original-MIT.txt)使用。相机和 Slint 组件保留 GPLv3 许可，组合分发说明见[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+### 打包与许可校验
+
+插件构建后运行 `./Package-Release.ps1 -Kind plugin -InputRoot ./build -OutputZip ./plugin.zip`。桌面端将 Kind 改为 `desktop`，InputRoot 指向 build-desktop.ps1 生成的干净发行目录，输出到目录外的新 ZIP。桌面包会包含该目录全部内容。脚本自动补齐许可并逐文件校验，禁止手动只打包 DLL。发布时同时提供与二进制对应的源码和构建说明。

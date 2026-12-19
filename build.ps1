@@ -81,6 +81,7 @@ try {
         & (Join-Path $repo 'build-camera-core.ps1') -Cmake $Cmake -ConanToolchain $ConanToolchain -VisualStudio $CmakeVisualStudio -OutputRoot $integratedBuild
         $binary=Join-Path $integratedBuild 'artifacts/hosted/Release/GakuActors.dll'
         Copy-Item -LiteralPath $binary -Destination (Join-Path $OutputRoot 'GakuActors.dll') -Force
+        & (Join-Path $repo 'Copy-ReleaseLicenses.ps1') -OutputRoot $OutputRoot
         Copy-Item -LiteralPath (Join-Path $repo 'camera-core/LICENSE') -Destination (Join-Path $OutputRoot 'GakuActors-GPL-3.0.txt') -Force
     }
     if($Target -in @('All','Tests') -and (Test-Path (Join-Path $OutputRoot 'GakuActors.dll'))){
