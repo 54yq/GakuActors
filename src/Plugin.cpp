@@ -18,6 +18,7 @@
 #include "DesktopProtocol.hpp"
 #include "DesktopListener.hpp"
 #include "FreeCamera.hpp"
+#include "PmxPreview.hpp"
 #include "GakuDiagnostics.hpp"
 #include "ResourceOwnership.hpp"
 #include <atomic>
@@ -37,7 +38,7 @@ struct State {
     GakuHostApi host{};GakuLogService log{};GakuRuntimeService runtime{};
     GakuDesktopUiService desktop{};GakuDesktopWindowService window{};GakuHotkeyService hotkeys{};
     GakuHookService hooks{};GakuMainThreadService mainThread{};StageLoadHook stageHook;PreLiveLoadHook preLiveHook;
-    GakuPathsV1 paths{};NativeApi native;PresetStore store;ActorUi ui;UiSnapshot snapshot;FreeCamera freeCamera;
+    GakuPathsV1 paths{};NativeApi native;PresetStore store;ActorUi ui;UiSnapshot snapshot;FreeCamera freeCamera;pmx_preview::PmxPreviewManager pmx;int pmxScene{};
     DesktopListener desktopListener,musicListener;
     std::string thumbnailId,thumbnailData,thumbnailStatus,thumbnailHeadData,thumbnailHeadStatus;
     std::string legacyThumbnailId,legacyThumbnailData,legacyThumbnailStatus,legacyHeadData,legacyHeadStatus;
@@ -260,7 +261,8 @@ static std::string DesktopMessage(State& s,const std::string& request) {
         s.desktopUiSeenMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),std::memory_order_release);
         UiSnapshot snapshot;Json motionAssets;std::string thumbnailId,thumbnailData,thumbnailStatus,thumbnailHeadData,thumbnailHeadStatus;
         const bool thumbnailRequest=payload["action"]=="thumbnail_status";
-        bool accepted=payload["action"]=="snapshot"||thumbnailRequest;
+        const bool pmxStatusRequest=payload["action"]=="pmx_status";
+        bool accepted=payload["action"]=="snapshot"||thumbnailRequest||pmxStatusRequest;
         {
             std::lock_guard<std::mutex> lock(s.mutex);
             if(!accepted&&!s.stopped&&s.commands.size()<128) {
@@ -277,6 +279,7 @@ static std::string DesktopMessage(State& s,const std::string& request) {
         Json result{{"version",desktop_protocol::kVersion},{"accepted",accepted},{"snapshot",desktop_protocol::Snapshot(snapshot)}};
         if(motionAssets.is_object())result["snapshot"]["motion_assets"]=std::move(motionAssets);
         if(thumbnailRequest)result["thumbnail"]={{"id",thumbnailId},{"status",thumbnailStatus},{"data",thumbnailData},{"head_status",thumbnailHeadStatus},{"head_data",thumbnailHeadData}};
+        if(pmxStatusRequest)result["pmx"]={{"status",snapshot.pmxStatus},{"attachments",result["snapshot"]["pmx_attachments"]}};
         return result.dump();
     } catch(...) {return {};}
 }
@@ -398,6 +401,9 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     s.stageHook.Configure(&s.native,&s.gate,s.hooks,s.mainThread);
     s.preLiveHook.Configure(&s.native,s.hooks,s.mainThread);
     s.freeCamera.Configure(&s.native,s.hooks,s.mainThread);
+    s.pmx.Configure(
+        [&s]{return s.mainThread.isMainThread&&s.mainThread.isMainThread(s.mainThread.context)!=0;},
+        [&s](const std::string& msg,bool warning){Log(s,msg,warning?GAKU_LOG_WARNING:GAKU_LOG_INFO);});
     s.freeCamera.PrewarmAuthority(s.host);
     s.native.trace=s.diagnostics?+[](const char* text){Log(state,text);}:nullptr;
     const auto root=ConfigRoot(s);if(!root.empty())s.store.SetFile(root/L"actor_presets.json");
@@ -503,6 +509,8 @@ static void TickImpl(void* context,float) {
             case Action::Reload:s.store.Load();break;
             case Action::Save:s.store.Save(command.preset);break;
             case Action::DeletePreset:s.store.Remove(command.preset.id);break;
+            case Action::PmxAttach:case Action::PmxDetach:case Action::PmxSeek:
+                next.notice="游戏尚未就绪，场景操作未执行";next.pmxStatus=next.notice;break;
             default:next.notice="游戏尚未就绪，场景操作未执行";break;
             }
         }
@@ -522,6 +530,10 @@ static void TickImpl(void* context,float) {
         next.freeCameraStatus=s.freeCamera.Active()&&!s.freeCamera.FrameReady()?"正在等待快捷键屏蔽就绪":
             providerActive&&!s.freeCamera.Active()&&!s.freeCameraPending?"自由视角已由相机组件开启":s.freeCamera.status;
         next.presets=s.store.presets;next.storeNotice=s.store.notice;next.writable=s.store.Writable();
+        next.pmxAttachments.clear();
+        for(const auto& item:s.pmx.Snapshots()) {
+            next.pmxAttachments.push_back({item.instance,item.scene,item.path,item.format,item.state,item.error,item.vertexCount,item.frameCount,item.currentFrame,item.elapsed,item.paused});
+        }
         std::lock_guard<std::mutex> lock(s.mutex);
         s.panelCameraProcessing=false;s.snapshot=std::move(next);
     };
@@ -612,6 +624,7 @@ static void TickImpl(void* context,float) {
             s.previewScene=0;next.resources.clear();next.activeSceneName.clear();next.resourceStatus.clear();
         }
         s.native.SetAdmittedScene(currentScene);
+        if(!next.admitted||currentScene!=s.pmxScene){s.pmx.DetachAll();s.pmxScene=currentScene;}
         if(!next.inLive||s.livePauseScene!=currentScene){s.ownsLivePause=false;s.livePauseOwner=0;s.livePauseScene=currentScene;next.livePauseAvailable=false;next.livePaused=false;next.livePauseOwned=false;s.nextLivePauseObserve={};}
         const auto desktopSeen=s.desktopUiSeenMs.load(std::memory_order_acquire),desktopNow=MonotonicMs();
         const bool observingDesktop=desktopSeen&&desktopNow>=desktopSeen&&desktopNow-desktopSeen<=3000;
@@ -870,6 +883,7 @@ static void TickImpl(void* context,float) {
             case Action::Remove:
                 if(!next.admitted)break;
                 if(next.playing){s.native.notice="请先在动作插件中停止播放";break;}
+                s.pmx.Detach(command.instance,currentScene);
                 if(!s.native.RestoreResources()){s.native.notice="资源状态未能恢复，已取消移除人物";break;}
                 s.native.RemoveActor(command.instance);s.nextScan={};break;
             case Action::Move:
@@ -1063,8 +1077,40 @@ static void TickImpl(void* context,float) {
                 if(s.thumbnailId==command.preset.id){s.thumbnailData=std::move(data);s.thumbnailStatus=std::move(status);s.thumbnailHeadData=std::move(headData);s.thumbnailHeadStatus=std::move(headStatus);}
                 break;
             }
+            case Action::PmxAttach: {
+                if(!next.admitted||s.native.Faulted()){next.pmxStatus="请先进入拍摄或 Live 场景";break;}
+                if(s.native.ResourceHidden(command.instance,SceneResourceKind::ActorModel)){next.pmxStatus="请先恢复该人物的模型显隐后再挂载 PMX";break;}
+                try {
+                    void* actor=s.native.FindActor(command.instance,currentScene);
+                    if(!actor||!s.native.Bool(actor,"get_IsBuildSuccess")){next.pmxStatus="未找到已构建的目标人物";break;}
+                    std::string err;
+                    const std::optional<bool> paused=command.pmxHasPaused?std::optional<bool>{command.pmxPaused}:std::nullopt;
+                    if(s.pmx.Attach(s.native.Module(),command.instance,currentScene,actor,pmx_preview::Utf8ToPath(command.pmxPath),paused,err))
+                        next.pmxStatus="PMX 预览已挂载";
+                    else next.pmxStatus=std::string("PMX 挂载失败：")+err;
+                }catch(const std::exception& e){next.pmxStatus=std::string("PMX 挂载失败：")+e.what();}
+                break;
+            }
+            case Action::PmxDetach: {
+                if(!next.admitted){next.pmxStatus="请先进入拍摄或 Live 场景";break;}
+                if(command.instance==0){s.pmx.DetachAll();next.pmxStatus="已卸载全部 PMX 预览";}
+                else if(s.pmx.Detach(command.instance,currentScene))next.pmxStatus="已卸载 PMX 预览并恢复人物";
+                else next.pmxStatus="该人物未挂载 PMX 预览";
+                break;
+            }
+            case Action::PmxSeek: {
+                if(!next.admitted){next.pmxStatus="请先进入拍摄或 Live 场景";break;}
+                std::string err;
+                const std::optional<int> frame=command.pmxFrame>=0?std::optional<int>{command.pmxFrame}:std::nullopt;
+                const std::optional<double> seconds=command.pmxSeconds>=0.0?std::optional<double>{command.pmxSeconds}:std::nullopt;
+                const std::optional<bool> paused=command.pmxHasPaused?std::optional<bool>{command.pmxPaused}:std::nullopt;
+                if(s.pmx.Seek(command.instance,currentScene,frame,seconds,paused,err))next.pmxStatus="PMX 播放状态已更新";
+                else next.pmxStatus=std::string("PMX 控制失败：")+err;
+                break;
+            }
             }
         }
+        if(next.admitted)s.pmx.Tick(currentScene,[&](int inst,int sc){return s.native.FindActor(inst,sc);});
         for(auto it=s.poseChecks.begin();it!=s.poseChecks.end();) {
             if(now<it->due||s.native.Busy()){++it;continue;}
             float position[3]{},rotation[4]{};const bool read=s.native.ReadScenePose(it->actor,position,rotation);
@@ -1298,6 +1344,7 @@ static void ShutdownImpl(void* context) {
     if(s.photoHandoff&&s.handoff.request)s.handoff.request(0);
     s.preLiveHook.Shutdown();
     if(s.hotkeys.unregisterHotkey)s.hotkeys.unregisterHotkey(s.hotkeys.context,"show-actors");
+    try{s.pmx.Shutdown();}catch(...){}
     try{s.native.Shutdown();}catch(...){}
 }
 static void BoundaryError(const char* message) noexcept {

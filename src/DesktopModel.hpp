@@ -8,9 +8,10 @@ namespace GakuActors {
 inline bool ShouldObservePreLive(bool admitted,uint64_t uiSeen,uint64_t now) {
     return !admitted&&uiSeen&&now>=uiSeen&&now-uiSeen<=3000;
 }
-enum class Action { Scan, ScanScene, Reload, Save, DeletePreset, Spawn, Remove, Move, ResetPosition, Turn, SetYaw, ResetYaw, SetLivePause, SetVisualHandoff, EnableCreation, ScanResources, HideResource, EnableResourceControls, CameraColor, SelectStage, LoadThumbnail, ApplyActorModel, RestoreActorModel, FreeCamera, InspectPreLive, ReadPreLiveCharacters, ReadDesktopCatalog, ArmPreLive, CancelPreLive };
-struct Command { Action action; Preset preset; int instance{}; float position[3]{}; float degrees{}; SceneResource resource{}; bool hidden{}; float color[4]{}; int actorScene{};std::string actorUnique; };
+enum class Action { Scan, ScanScene, Reload, Save, DeletePreset, Spawn, Remove, Move, ResetPosition, Turn, SetYaw, ResetYaw, SetLivePause, SetVisualHandoff, EnableCreation, ScanResources, HideResource, EnableResourceControls, CameraColor, SelectStage, LoadThumbnail, ApplyActorModel, RestoreActorModel, FreeCamera, InspectPreLive, ReadPreLiveCharacters, ReadDesktopCatalog, ArmPreLive, CancelPreLive, PmxAttach, PmxDetach, PmxSeek };
+struct Command { Action action; Preset preset; int instance{}; float position[3]{}; float degrees{}; SceneResource resource{}; bool hidden{}; float color[4]{}; int actorScene{};std::string actorUnique; std::string pmxPath; int pmxFrame{-1}; double pmxSeconds{-1.0}; bool pmxPaused{false}; bool pmxHasPaused{false}; };
 struct LiveModelObservation {int instance{};std::string name,body,face,hair,status;bool operator==(const LiveModelObservation&)const=default;};
+struct PmxAttachmentInfo {int instance{},scene{};std::string path,format,state,error;uint32_t vertexCount{},frameCount{},currentFrame{};double elapsed{};bool paused{};bool operator==(const PmxAttachmentInfo&)const=default;};
 struct UiSnapshot {
     Catalog catalog;std::vector<Preset> presets;std::vector<SceneActor> actors;
     bool catalogAutoPending{true};
@@ -24,6 +25,7 @@ struct UiSnapshot {
     uint64_t preLiveCatalogRevision{};bool preLiveDetected{};int preLiveScene{};std::string preLiveCharacter,preLiveBody,preLiveHead,preLiveStatus,preLiveCatalogStatus,preLiveApplyStatus,preLiveModelStatus;
     std::vector<PreLiveCostume> preLiveCostumes;
     std::vector<LiveModelObservation> liveModels;bool inLive{};
+    std::string pmxStatus;std::vector<PmxAttachmentInfo> pmxAttachments;
     bool admitted{},mutationsEnabled{},faulted{},resourceControls{},cameraColorEnabled{},motionConflict{},motionHandoffAvailable{},motionHandoffRequested{},motionHandoffReleased{},resourceEnablePending{};float cameraColor[4]{0,1,0,1};std::string admissionNotice{"仅在拍摄或 Live 场景启用"};
 };
 inline bool ActorModelChoiceAllowed(const Catalog& catalog,const SceneActor& actor,const Preset& preset) {

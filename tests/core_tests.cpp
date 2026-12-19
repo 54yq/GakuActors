@@ -15,6 +15,7 @@
 #include "DesktopTransport.hpp"
 #include "ActorModelAssets.hpp"
 #include "CatalogStartupRead.hpp"
+#include "PmxPreview.hpp"
 
 namespace GakuActors {
 struct StageLoadHookTestAccess {
@@ -567,6 +568,225 @@ int main() {
     }
     raw.character="hski";raw.bodyAsset="mdl_chr_nasr-casl-0000_body";
     check(ValidatePreset(raw,error)); // classification never restricts model identity
+
+    // PMX preview format, streaming archive, material style and DesktopProtocol checks
+    {
+        using namespace GakuActors::pmx_preview;
+        int texCalls = 0, floatCalls = 0, colorCalls = 0;
+        const auto styled = pmx_material_style::ApplyCampusBody(
+            "Campus/Actor/Default", reinterpret_cast<void*>(1), reinterpret_cast<void*>(2), true,
+            [&](const char*, void*) { ++texCalls; return true; },
+            [&](const char*, float) { ++floatCalls; return true; },
+            [&](const char*, const std::array<float, 4>&) { ++colorCalls; return true; });
+        check(styled.shadeMap && styled.neutralDefinition && styled.cullOverride);
+        check(texCalls == 2 && floatCalls == 2 && colorCalls == 2);
+        check(!pmx_material_style::ApplyCampusBody(
+            "Universal Render Pipeline/Lit", reinterpret_cast<void*>(1), reinterpret_cast<void*>(2), true,
+            [&](const char*, void*) { return true; },
+            [&](const char*, float) { return true; },
+            [&](const char*, const std::array<float, 4>&) { return true; }).shadeMap);
+
+        const auto arpmxPath = root / L"test_preview.arpmx";
+        {
+            std::ofstream out(arpmxPath, std::ios::binary | std::ios::trunc);
+            const std::array<uint32_t, 6> hdr{3, 3, 2, 30, 1, 1};
+            const std::array<int32_t, 3> idx{0, 1, 2};
+            const std::array<Position, 6> pos{{
+                {0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f},
+                {2.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 2.f, 0.f},
+            }};
+            const std::array<PreviewUv, 3> uv{{{0.f, 0.f}, {1.f, 0.f}, {0.f, 1.f}}};
+            const std::array<PreviewMaterial, 1> mat{{{3, 0, {1.f, 1.f, 1.f, 1.f}, PreviewMaterial::DoubleSided}}};
+            const auto& png = pmx_material_style::NeutralDefPng;
+            const uint32_t pngLen = static_cast<uint32_t>(png.size());
+            const uint32_t uvCount = 1;
+            const uint32_t uvIdx = 2;
+            const std::array<PreviewUv, 2> uvAnim{{{0.f, 1.f}, {0.5f, 0.5f}}};
+            out.write("ARPMX003", 8);
+            out.write(reinterpret_cast<const char*>(hdr.data()), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(idx.data()), sizeof(idx));
+            out.write(reinterpret_cast<const char*>(pos.data()), sizeof(pos));
+            out.write(reinterpret_cast<const char*>(uv.data()), sizeof(uv));
+            out.write(reinterpret_cast<const char*>(mat.data()), sizeof(mat));
+            out.write(reinterpret_cast<const char*>(&pngLen), sizeof(pngLen));
+            out.write(reinterpret_cast<const char*>(png.data()), png.size());
+            out.write(reinterpret_cast<const char*>(&uvCount), sizeof(uvCount));
+            out.write(reinterpret_cast<const char*>(&uvIdx), sizeof(uvIdx));
+            out.write(reinterpret_cast<const char*>(uvAnim.data()), sizeof(uvAnim));
+            check(bool(out));
+        }
+        std::string fmt, err;
+        check(InspectPackageFormat(arpmxPath, fmt, err) && fmt == "ARPMX003");
+        PreviewStream stream;
+        check(stream.Read(arpmxPath, err));
+        std::array<Position, 3> sampled{};
+        stream.Sample(0.5 / 30.0, sampled.data());
+        check(std::abs(sampled[0].x - 1.0f) < 1e-5f && std::abs(sampled[2].y - 1.5f) < 1e-5f);
+        const auto midUv = stream.SampleAnimatedUv(stream.TimeAt(0.5 / 30.0), 0);
+        check(std::abs(midUv.u - 0.25f) < 1e-5f && std::abs(midUv.v - 0.75f) < 1e-5f);
+        std::filesystem::remove(arpmxPath);
+
+        // Build a synthetic YYB4SOS1 streaming archive with dynamic dimensions (4 vertices, 5 frames, width 2, 1 animated UV).
+        const auto sosPath = root / L"test_stream.bin";
+        {
+            auto appendVal = [](std::vector<sos_stream::Byte>& dst, const auto& val) {
+                const auto* p = reinterpret_cast<const sos_stream::Byte*>(&val);
+                dst.insert(dst.end(), p, p + sizeof(val));
+            };
+            auto encodeLiteralsLz4 = [](std::span<const sos_stream::Byte> src) {
+                std::vector<sos_stream::Byte> out;
+                const size_t n = src.size();
+                if (n < 15) {
+                    out.push_back(static_cast<sos_stream::Byte>(n << 4));
+                } else {
+                    out.push_back(static_cast<sos_stream::Byte>(15 << 4));
+                    size_t rem = n - 15;
+                    while (rem >= 255) { out.push_back(255); rem -= 255; }
+                    out.push_back(static_cast<sos_stream::Byte>(rem));
+                }
+                out.insert(out.end(), src.begin(), src.end());
+                return out;
+            };
+            auto shuffleWords = [](std::span<const sos_stream::Byte> src, size_t rowBytes) {
+                const size_t words = src.size() / 4, rowWords = rowBytes / 4;
+                std::vector<sos_stream::Byte> diff(src.size());
+                for (size_t row = 0; row < words; row += rowWords) {
+                    for (size_t col = 0; col < rowWords; ++col) {
+                        const size_t i = row + col;
+                        uint32_t w{};
+                        std::memcpy(&w, src.data() + i * 4, 4);
+                        if (row) {
+                            uint32_t prev{};
+                            std::memcpy(&prev, src.data() + (i - rowWords) * 4, 4);
+                            w ^= prev;
+                        }
+                        std::memcpy(diff.data() + i * 4, &w, 4);
+                    }
+                }
+                std::vector<sos_stream::Byte> out(src.size());
+                for (size_t i = 0; i < words; ++i) {
+                    out[i] = diff[i * 4 + 0];
+                    out[words + i] = diff[i * 4 + 1];
+                    out[2 * words + i] = diff[i * 4 + 2];
+                    out[3 * words + i] = diff[i * 4 + 3];
+                }
+                return out;
+            };
+
+            const uint32_t verts = 4, idxCount = 6, frames = 5, width = 2, blocks = 3, mats = 1, texs = 1, ch = 1;
+            std::vector<sos_stream::Byte> staticBlob;
+            const char m8[] = "ARPMX003";
+            staticBlob.insert(staticBlob.end(), m8, m8 + 8);
+            for (uint32_t v : {verts, idxCount, frames, 30u, mats, texs}) appendVal(staticBlob, v);
+            for (int32_t t : {0, 1, 2, 0, 2, 3}) appendVal(staticBlob, t);
+            for (const PreviewUv u : {PreviewUv{0.f, 0.f}, PreviewUv{1.f, 0.f}, PreviewUv{1.f, 1.f}, PreviewUv{0.f, 1.f}})
+                appendVal(staticBlob, u);
+            const PreviewMaterial mat{6, 0, {1.f, 1.f, 1.f, 1.f}, 0};
+            appendVal(staticBlob, mat);
+            const uint32_t pngLen = static_cast<uint32_t>(pmx_material_style::NeutralDefPng.size());
+            appendVal(staticBlob, pngLen);
+            staticBlob.insert(staticBlob.end(), pmx_material_style::NeutralDefPng.begin(), pmx_material_style::NeutralDefPng.end());
+            appendVal(staticBlob, ch);
+            const uint32_t chIdx = 3;
+            appendVal(staticBlob, chIdx);
+
+            sos_stream::Sha256 sha;
+            const auto staticHash = sha.Of(staticBlob);
+
+            std::vector<sos_stream::Byte> bodyBytes;
+            std::vector<sos_stream::Entry> dirEntries;
+            uint64_t cursor = sos_stream::HeaderBytes + staticBlob.size();
+            for (uint32_t b = 0; b < blocks; ++b) {
+                const uint32_t rows = (std::min)(width, frames - b * width);
+                std::vector<Position> pos(rows * verts);
+                std::vector<PreviewUv> uvs(rows * ch);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t f = b * width + r;
+                    for (uint32_t v = 0; v < verts; ++v)
+                        pos[r * verts + v] = {float(f) + float(v) * 0.1f, float(v), 0.f};
+                    uvs[r] = {float(f) * 0.1f, 1.0f};
+                }
+                for (int lane = 0; lane < 2; ++lane) {
+                    const size_t rowBytes = lane == 0 ? verts * sizeof(Position) : ch * sizeof(PreviewUv);
+                    std::span<const sos_stream::Byte> rawSpan = lane == 0
+                        ? std::span<const sos_stream::Byte>(reinterpret_cast<const sos_stream::Byte*>(pos.data()), pos.size() * sizeof(Position))
+                        : std::span<const sos_stream::Byte>(reinterpret_cast<const sos_stream::Byte*>(uvs.data()), uvs.size() * sizeof(PreviewUv));
+                    const auto shuf = shuffleWords(rawSpan, rowBytes);
+                    const auto comp = encodeLiteralsLz4(shuf);
+                    sos_stream::Entry e{cursor, static_cast<uint32_t>(comp.size()), static_cast<uint32_t>(rawSpan.size()), sha.Of(rawSpan)};
+                    dirEntries.push_back(e);
+                    bodyBytes.insert(bodyBytes.end(), comp.begin(), comp.end());
+                    cursor += comp.size();
+                }
+            }
+            std::vector<sos_stream::Byte> dirBytes;
+            for (const auto& e : dirEntries) {
+                appendVal(dirBytes, e.offset);
+                appendVal(dirBytes, e.compressed);
+                appendVal(dirBytes, e.raw);
+                dirBytes.insert(dirBytes.end(), e.hash.begin(), e.hash.end());
+            }
+            const auto dirHash = sha.Of(dirBytes);
+
+            std::ofstream out(sosPath, std::ios::binary | std::ios::trunc);
+            out.write("YYB4SOS1", 8);
+            const uint32_t ver = 1, fps = 30;
+            const uint64_t staticSz = staticBlob.size();
+            out.write(reinterpret_cast<const char*>(&ver), 4);
+            out.write(reinterpret_cast<const char*>(&width), 4);
+            out.write(reinterpret_cast<const char*>(&fps), 4);
+            out.write(reinterpret_cast<const char*>(&frames), 4);
+            out.write(reinterpret_cast<const char*>(&blocks), 4);
+            out.write(reinterpret_cast<const char*>(&staticSz), 8);
+            out.write(reinterpret_cast<const char*>(&cursor), 8);
+            out.write(reinterpret_cast<const char*>(staticHash.data()), 32);
+            out.write(reinterpret_cast<const char*>(staticBlob.data()), staticBlob.size());
+            out.write(reinterpret_cast<const char*>(bodyBytes.data()), bodyBytes.size());
+            out.write(reinterpret_cast<const char*>(dirBytes.data()), dirBytes.size());
+            out.write(reinterpret_cast<const char*>(dirHash.data()), 32);
+            check(bool(out));
+        }
+
+        check(InspectPackageFormat(sosPath, fmt, err) && fmt == "YYB4SOS1");
+        {
+            sos_stream::Source source(sosPath);
+            const auto deadline = sos_stream::Clock::now() + std::chrono::seconds(5);
+            while (!source.Appearance() && sos_stream::Clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            check(source.Appearance() != nullptr && source.Appearance()->vertexCount == 4 && source.Appearance()->frameCount == 5);
+            sos_stream::Stamp stamped{};
+            sos_stream::Status st = sos_stream::Status::Pending;
+            while (st == sos_stream::Status::Pending && sos_stream::Clock::now() < deadline) {
+                st = source.Stage({{1, 2, 0.5f}, 1.5 / 30.0}, sos_stream::Clock::now(), stamped);
+                if (st == sos_stream::Status::Pending) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(st == sos_stream::Status::Ready);
+            check(std::abs(source.positions[0].x - 1.5f) < 1e-5f);
+            check(std::abs(source.uvs[0].u - 0.15f) < 1e-5f);
+            source.Stop();
+            source.Join();
+        }
+        std::filesystem::remove(sosPath);
+
+        // DesktopProtocol PMX command decoding and snapshot serialization
+        UiSnapshot pmxSnap;
+        pmxSnap.pmxStatus = "PMX 预览已挂载";
+        pmxSnap.pmxAttachments.push_back({-100, -200, "C:/models/test.arpmx", "ARPMX003", "playing", "", 1024, 90, 12, 0.4, false});
+        const auto pmxJson = desktop_protocol::Snapshot(pmxSnap);
+        check(pmxJson["pmx_status"] == "PMX 预览已挂载");
+        check(pmxJson["pmx_attachments"].size() == 1 && pmxJson["pmx_attachments"][0]["format"] == "ARPMX003");
+        Command pmxCmd{Action::Reload};
+        check(desktop_protocol::Decode(R"({"version":1,"action":"pmx_attach","instance":-100,"path":"C:\\models\\test.arpmx","paused":true})", pmxSnap, pmxCmd));
+        check(pmxCmd.action == Action::PmxAttach && pmxCmd.instance == -100 && pmxCmd.pmxHasPaused && pmxCmd.pmxPaused);
+        check(!desktop_protocol::Decode(R"({"version":1,"action":"pmx_attach","instance":0,"path":"a.arpmx"})", pmxSnap, pmxCmd));
+        check(!desktop_protocol::Decode(R"({"version":1,"action":"pmx_attach","instance":-100,"path":""})", pmxSnap, pmxCmd));
+        check(desktop_protocol::Decode(R"({"version":1,"action":"pmx_detach","all":true})", pmxSnap, pmxCmd) && pmxCmd.action == Action::PmxDetach && pmxCmd.instance == 0);
+        check(!desktop_protocol::Decode(R"({"version":1,"action":"pmx_detach","all":true,"instance":1})", pmxSnap, pmxCmd));
+        check(desktop_protocol::Decode(R"({"version":1,"action":"pmx_seek","instance":-100,"frame":45,"paused":false})", pmxSnap, pmxCmd));
+        check(pmxCmd.action == Action::PmxSeek && pmxCmd.pmxFrame == 45 && pmxCmd.pmxHasPaused && !pmxCmd.pmxPaused);
+        check(!desktop_protocol::Decode(R"({"version":1,"action":"pmx_seek","instance":-100,"frame":10,"seconds":1.0})", pmxSnap, pmxCmd));
+        check(!desktop_protocol::Decode(R"({"version":1,"action":"pmx_seek","instance":-100})", pmxSnap, pmxCmd));
+    }
+
     // This test owns exactly these files; no recursive deletion or user paths.
     std::filesystem::remove(file);auto lockFile=file;lockFile+=L".lock";std::filesystem::remove(lockFile);std::filesystem::remove(root/L"stage_choice.json");std::filesystem::remove(root/L"stage_bad.json");std::filesystem::remove(root);
     std::cout<<checks<<" preset validation, Unicode persistence, corruption and catalogue checks passed\n";
