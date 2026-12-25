@@ -8,16 +8,18 @@
 [![Release](https://img.shields.io/github/v/release/54yq/GakuActors)](https://github.com/54yq/GakuActors/releases)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-555555)](LICENSE)
 
-[下载最新版](https://github.com/54yq/GakuActors/releases/latest) · [造型拼装指南](docs/外部人物造型拼装.md) · [反馈问题](https://github.com/54yq/GakuActors/issues)
+[下载测试版](https://github.com/54yq/GakuActors/releases/latest) · [造型拼装指南](docs/外部人物造型拼装.md) · [反馈问题](https://github.com/54yq/GakuActors/issues/new)
 
 </div>
+
+> [!WARNING]
+> **GakuActors v1.1.0 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
+>
+> 遇到任何问题，请尽量[提交 Issue](https://github.com/54yq/GakuActors/issues/new)，我会根据反馈排查和修复。即使问题只出现过一次，也欢迎描述当时的操作和现象。
 
 ![摄影模式实机画面：舞台灯光下的人物近景与拍摄控件](docs/images/photography.png)
 
 ## 从服装库到舞台
-
-> [!IMPORTANT]
-> 外部人物和换衣间目前仍是**实验性测试版**，还有很多人物尚未完成匹配。遇到服饰错位、穿模或无法应用时，欢迎[提交 Issue](https://github.com/54yq/GakuActors/issues/new)，帮助我们复现和修复。
 
 **1. 选择人物和服装。** 打开「人物与舞台 → 外部人物」。首次使用时点「＋ 导入」。导入后，在左侧选择樋口圆香，在中间的服装库选中「服装 0024」，再点右侧的「进入换衣间」。
 
@@ -45,7 +47,7 @@
 ## 安装和升级
 
 1. 准备 Windows x64 版游戏和兼容的 [GakuLoader](https://github.com/Gaku-Mod-Tools/GakuLoader)。关闭游戏、桌面端和乐库。
-2. 从 [Releases](https://github.com/54yq/GakuActors/releases/latest) 下载 **GakuActors-v1.1.0-win-x64.zip**。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
+2. [下载测试版 GakuActors-v1.1.0-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
 3. 将压缩包里的两个文件夹解压到包含 `gakumas.exe` 的目录，合并同名目录。保留已有 Loader 和其他插件，确认没有多套一层文件夹。
 4. 双击 `GakuActors/GakuActors.Desktop.exe`。只想打开乐库时，可在该目录运行 `./GakuActors.Desktop.exe --music-only`。也可以在 PowerShell 中运行 `./Repair-Shortcuts.ps1 -Desktop` 创建两个快捷方式。
 
