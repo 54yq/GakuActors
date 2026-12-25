@@ -50,6 +50,16 @@ int main() {
         uint32_t required{};char tiny[1]{};
         assert(ActorsMcp<2>(&session,import.dump().c_str(),sizeof(tiny),tiny,&required)==GAKU_E_SIZE);
         assert(required>sizeof(tiny)&&session.commands.empty());
+        auto ext=import;ext["external_id"]="../bad";
+        assert(call(ActorsMcp<4>,ext)["error"]=="invalid_external_id");
+        assert(call(ActorsMcp<3>,Json::object())["rigs"].empty());
+        ext["external_id"]="01_SCSP";
+        assert(ActorsMcp<4>(&session,ext.dump().c_str(),sizeof(tiny),tiny,&required)==GAKU_E_SIZE);
+        assert(session.commands.empty());
+        assert(call(ActorsMcp<4>,ext)["state"]=="queued");
+        assert(session.commands.size()==1&&session.commands.front().externalId=="01_SCSP");
+        assert(call(ActorsMcp<4>,ext)["error"]=="import_busy");
+        session.commands.clear();
         assert(call(ActorsMcp<2>,import)["state"]=="queued");
         assert(session.commands.size()==1&&session.commands.front().actorScene==-9&&session.commands.front().actorUnique=="reference");
         assert(call(ActorsMcp<2>,import)["error"]=="import_busy");
@@ -82,16 +92,18 @@ int main() {
     auto reply=Json::parse(DesktopMessage(s,R"({"version":1,"action":"snapshot"})"));
     assert(reply["accepted"]==true&&reply["snapshot"]["admitted"]==false);
     // A settled desktop connection attempts the catalog outside Live once.
-    // The runtime is unavailable in this fixture, so a retry must be explicit.
+    // The unavailable runtime schedules a retry without blocking manual reads.
     assert(!s.catalogStartup.Due(true,false,MonotonicMs()-1000));
     TickImpl(&s,.016f);
     assert(s.snapshot.preLiveCatalogRevision==1&&!s.snapshot.admitted);
-    assert(!s.catalogStartup.Pending()&&!s.snapshot.catalogAutoPending);
+    assert(s.catalogStartup.Pending()&&s.snapshot.catalogAutoPending);
+    assert(s.snapshot.preLiveCatalogStatus.find("自动重试")!=std::string::npos);
     TickImpl(&s,.016f);assert(s.snapshot.preLiveCatalogRevision==1);
     reply=Json::parse(DesktopMessage(s,R"({"version":1,"action":"read_pre_live_catalog"})"));
     assert(reply["accepted"]==true&&s.commands.size()==1);
     TickImpl(&s,.016f);
     assert(s.snapshot.preLiveCatalogRevision==2&&!s.snapshot.admitted);
+    assert(s.catalogStartup.Pending()&&s.snapshot.catalogAutoPending);
     assert(s.snapshot.preLiveCatalogStatus.find("游戏运行时尚未就绪")!=std::string::npos);
     assert(s.snapshot.catalog.characters.empty()&&s.snapshot.resources.empty()&&!s.desktopResourceScan);
     reply=Json::parse(DesktopMessage(s,R"({"version":1,"action":"scan_resources"})"));
@@ -110,7 +122,8 @@ int main() {
     {
         Command attach{Action::PmxAttach,{},-77};attach.pmxPath="missing.arpmx";
         s.commands.push_back(attach);
-        s.commands.push_back(Command{Action::PmxSeek,{},-77,{},0.f,{},false,{},0,"","",10});
+        Command seek{Action::PmxSeek,{},-77};seek.pmxFrame=10;
+        s.commands.push_back(seek);
         s.commands.push_back(Command{Action::PmxDetach,{},-77});
     }
     TickImpl(&s,.016f);

@@ -5,7 +5,7 @@ $required = @(
     'LICENSE','Original-MIT.txt','THIRD_PARTY_NOTICES.md',
     'camera-core/LICENSE','camera-core/src/deps/UnityResolve/LICENSE',
     'camera-core/src/host/GakuPlugin.LICENSE.txt','camera-core/src/imgui/LICENSE.txt',
-    'vendor/GakuMotion-LICENSE.txt','vendor/clhca/COPYING','vendor/imgui/LICENSE.txt',
+    'vendor/ActorReplacement/LICENSE','vendor/GakuMotion-LICENSE.txt','vendor/clhca/COPYING','vendor/imgui/LICENSE.txt',
     'vendor/localify-camera/LICENSE','vendor/nlohmann/LICENSE.MIT',
     'resource-backend/LICENSE','resource-backend/THIRD_PARTY_NOTICES.md'
 )

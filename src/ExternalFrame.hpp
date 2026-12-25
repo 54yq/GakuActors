@@ -1,0 +1,36 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <cmath>
+
+namespace GakuActors {
+// Compare the early observation with the final carrier, never interpolate either.
+struct ExternalFrame {
+    using Matrix=std::array<float,16>;
+    Matrix early{},shown{};
+    int tick=-1,frame=-1;
+    uint64_t earlyPairs{},renderPairs{},earlyRepeats{},renderRepeats{},advancedLate{},changedAfterTick{},renders{},fallbacks{};
+    static bool same(const Matrix& a,const Matrix& b){
+        for(size_t i=0;i<a.size();++i)if(std::abs(a[i]-b[i])>0.000002f)return false;
+        return true;
+    }
+    void observe(int id,const Matrix& m){
+        if(id<0||tick==id)return;
+        if(tick>=0&&id-1==tick){++earlyPairs;earlyRepeats+=same(early,m);}
+        tick=id;early=m;
+    }
+    bool begin(int id,bool render){
+        if(id>=0&&frame==id)return false;
+        if(render)++renders;else ++fallbacks;
+        return true;
+    }
+    void commit(int id,const Matrix& m){
+        if(id>=0&&tick==id&&!same(early,m)){
+            ++changedAfterTick;
+            if(frame>=0&&id-1==frame&&same(early,shown))++advancedLate;
+        }
+        if(frame>=0&&id>=0&&id-1==frame){++renderPairs;renderRepeats+=same(shown,m);}
+        shown=m;frame=id;
+    }
+};
+}

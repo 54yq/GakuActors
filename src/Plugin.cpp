@@ -9,6 +9,7 @@
 #include <cstring>
 #include <GakuPaths.h>
 #include "PresetStore.hpp"
+#include "ExternalCarrier.hpp"
 #include "NativeApi.hpp"
 #include "ActorUi.hpp"
 #include "SceneGate.hpp"
@@ -33,13 +34,31 @@ extern "C" GakuStatus GakuActors_CameraCoreQuery(uint32_t,uint32_t,GakuPluginDes
 #endif
 
 #include "MotionAssetPanel.hpp"
+#include "MotionActorRelease.hpp"
 namespace GakuActors {
+// Optional Loader v1 interfaces, also usable with the older bundled SDK.
+struct PoseRenderService {
+    using Callback=void(*)(void*,int);
+    struct Binding {uint32_t version,size;const char* name;Callback before,after;void* user;};
+    uint32_t abiVersion,structSize;
+    void* context;
+    GakuStatus (*attach)(void*,const Binding*);
+    GakuStatus (*detach)(void*);
+};
+struct PoseRenderStatus {uint32_t abiVersion,structSize;uint32_t (*status)();};
 struct State {
+    PoseRenderService poseService{};
+    PoseRenderStatus poseStatus{};
+    bool poseBound{},inPose{};
+    bool LatePose()const{return poseBound&&poseStatus.status&&poseStatus.status()==1;}
     GakuHostApi host{};GakuLogService log{};GakuRuntimeService runtime{};
     GakuDesktopUiService desktop{};GakuDesktopWindowService window{};GakuHotkeyService hotkeys{};
     GakuHookService hooks{};GakuMainThreadService mainThread{};StageLoadHook stageHook;PreLiveLoadHook preLiveHook;
     GakuPathsV1 paths{};NativeApi native;PresetStore store;ActorUi ui;UiSnapshot snapshot;FreeCamera freeCamera;pmx_preview::PmxPreviewManager pmx;int pmxScene{};
     DesktopListener desktopListener,musicListener;
+    std::filesystem::path gripAudit;
+    std::chrono::steady_clock::time_point gripPoll{},gripDeadline{};
+    uint64_t gripToken{};
     std::string thumbnailId,thumbnailData,thumbnailStatus,thumbnailHeadData,thumbnailHeadStatus;
     std::string legacyThumbnailId,legacyThumbnailData,legacyThumbnailStatus,legacyHeadData,legacyHeadStatus;
     uint64_t legacyThumbnailRevision{};
@@ -63,6 +82,8 @@ struct State {
     std::atomic<bool> ready{},stopped{};bool sceneRequested{},wasAdmitted{},diagnostics{};
     SceneGate gate;
     GakuStageSceneOwnershipV1 stageOwner{};
+    int photoCastScene{};
+    uint64_t nextCastRetentionCheck{};
     GakuStageServiceV1 stage{};
     uint64_t nextCastProbe{};
     int livePauseScene{},livePauseOwner{};bool ownsLivePause{};std::chrono::steady_clock::time_point nextLivePauseObserve{};
@@ -95,6 +116,31 @@ struct State {
 #endif
 };
 static State state;
+// Public Material overloads with an integer property id. The Unity x64 ABI
+// passes each of Vector4, Matrix4x4 and Color by implicit reference.
+static void *uniformTargets[3]{},*uniformOriginals[3]{};
+static thread_local bool forwardingUniform=false;
+template<int K> static void LiveUniform(void* mat,int key,const float* value,const void* method){
+    using Fn=void(*)(void*,int,const float*,const void*);
+    reinterpret_cast<Fn>(uniformOriginals[K])(mat,key,value,method);
+    if(forwardingUniform||state.stopped||!state.ready||!state.mainThread.isMainThread||
+       !state.mainThread.isMainThread(state.mainThread.context))return;
+    forwardingUniform=true;
+    try{state.native.ForwardLiveUniform(K,mat,key,value);}catch(...){}
+    forwardingUniform=false;
+}
+static void EnsureLiveUniforms(State& s){
+    static bool attempted=false;
+    if(attempted||!s.native.HasExternalSurfaces()||!s.hooks.acquire||!s.hooks.release)return;
+    attempted=true;
+    void* detours[]={reinterpret_cast<void*>(LiveUniform<0>),reinterpret_cast<void*>(LiveUniform<1>),
+                     reinterpret_cast<void*>(LiveUniform<2>)};
+    for(int k=0;k<3;++k){
+        auto fn=s.native.LiveSetterAddress(k);
+        if(fn&&s.hooks.acquire(s.hooks.context,fn,detours[k],&uniformOriginals[k])==GAKU_OK)
+            uniformTargets[k]=fn;
+    }
+}
 template<class T> bool Query(State& s,const char* name,T& value) {
     T candidate{};if(s.host.queryService(s.host.hostContext,name,1,sizeof(candidate),&candidate)!=GAKU_OK||
         candidate.abiVersion!=1||candidate.structSize<sizeof(candidate))return false;
@@ -103,6 +149,33 @@ template<class T> bool Query(State& s,const char* name,T& value) {
 static void Log(State& s,const std::string& message,GakuLogLevel level=GAKU_LOG_INFO) {
     if(level==GAKU_LOG_INFO&&!s.diagnostics)return;
     if(s.log.write)s.log.write(s.log.context,level,("[GakuActors] "+message).c_str());
+}
+// Unity x64 passes the NativeArray<VisibleLight> value indirectly. The two
+// bool outputs are native references. Validate all five parameters first.
+static void* setupTarget{};
+static void* setupOriginal{};
+static void LightPass(void* self,void* pipeline,void* list,void* lights,bool* enable,bool* cookie,const void* method){
+    using Fn=decltype(&LightPass);
+    bool called=false;
+    auto run=[&](void* selected){
+        called=true;
+        reinterpret_cast<Fn>(setupOriginal)(self,pipeline,selected,lights,enable,cookie,method);
+    };
+    if(list&&!state.stopped&&state.ready&&state.mainThread.isMainThread&&
+       state.mainThread.isMainThread(state.mainThread.context)){
+        try{state.native.RunActorLights(list,run);}catch(...){}
+    }
+    if(!called)run(list);
+}
+static void EnsureActorLights(State& s){
+    static bool attempted=false;
+    if(attempted||!s.native.NeedsLightSlots()||!s.hooks.acquire||!s.hooks.release)return;
+    attempted=true;
+    auto fn=s.native.ActorLightingAddress();
+    if(fn&&s.hooks.acquire(s.hooks.context,fn,reinterpret_cast<void*>(&LightPass),&setupOriginal)==GAKU_OK){
+        setupTarget=fn;
+        Log(s,"External actor lighting slots active",GAKU_LOG_INFO);
+    }else Log(s,"Actor lighting slots unavailable, keeping native pass",GAKU_LOG_WARNING);
 }
 // Only adjacent placement or yaw updates for the same actor may coalesce. A reset,
 // actor change, or any other command remains an ordering barrier.
@@ -189,6 +262,40 @@ static GakuStatus ActorsMcp(void* ctx,const char* input,uint32_t capacity,char* 
             return reply(Json{{"ok",true},{"catalog_pending",snap.catalogAutoPending},{"total",total},
                 {"next_offset",offset<total&&total-offset>limit?Json(offset+limit):Json(nullptr)},
                 {"presets",std::move(rows)}});
+        } else if constexpr(Tool==5) {
+            int instance=0,scene=0;
+            if(args.size()!=3||!desktop_protocol::IntField(args,"instance",instance)||!instance||
+               !desktop_protocol::IntField(args,"scene",scene)||!scene||
+               !args.contains("external_id")||!args["external_id"].is_string())return fail("invalid_arguments");
+            auto id=args["external_id"].get<std::string>();
+            if(id.empty()||!TextValid(id,64))return fail("invalid_external_id");
+            if(!snap.admitted||!snap.runtime||!snap.mutationsEnabled||snap.playing||snap.faulted||
+               snap.busy||s.native.Busy()||!s.commands.empty())return fail("scene_not_ready_for_removal");
+            auto actor=std::find_if(snap.actors.begin(),snap.actors.end(),[&](const auto& a){
+                return a.instance==instance&&a.scene==scene&&a.identityValid&&a.owned;
+            });
+            if(actor==snap.actors.end()||!MatchesExternal(s.native.ExternalStatus(),instance,id))
+                return fail("external_instance_mismatch");
+            Command remove{Action::Remove,{},instance};
+            remove.actorScene=scene;remove.actorUnique=actor->uniqueId;remove.externalId=id;
+            auto result=reply(Json{{"ok",true},{"state","queued"},{"instance",instance},{"verify_with","actors.scene_status"}});
+            if(result==GAKU_OK&&output)QueueCommand(s,std::move(remove));
+            return result;
+        } else if constexpr(Tool==3) {
+            if(args.contains("inspect")){
+                for(auto& [key,value]:args.items()){
+                    if(key=="geometry"){if(!value.is_boolean())return fail("invalid_arguments");}
+                    else if((key!="inspect"&&key!="offset"&&key!="limit")||!value.is_number_integer()||
+                            value.get<double>()<-2147483648.||value.get<double>()>2147483647.)return fail("invalid_arguments");
+                }
+                int id=args.at("inspect").get<int>(),offset=args.value("offset",0),limit=args.value("limit",4);
+                if(!id||offset<0||offset>4096||limit<1||limit>8)return fail("invalid_range");
+                if(std::none_of(snap.actors.begin(),snap.actors.end(),[&](const auto& a){return a.instance==id;}))
+                    return fail("actor_not_in_scene");
+                return reply(Json{{"ok",true},{"inspection",s.native.InspectActorRender(id,offset,limit,args.value("geometry",false))}});
+            }
+            if(!args.empty())return fail("invalid_arguments");
+            return reply(Json{{"ok",true},{"rigs",s.native.ExternalStatus()}});
         } else if constexpr(Tool==1) {
             if(!args.empty())return fail("invalid_arguments");
             Json actors=Json::array();
@@ -196,12 +303,12 @@ static GakuStatus ActorsMcp(void* ctx,const char* input,uint32_t capacity,char* 
                 actors.push_back({{"instance",a.instance},{"scene",a.scene},{"name",a.name},
                     {"preset_id",a.preset},{"imported",a.owned},{"bodyAsset",a.bodyAsset},
                     {"faceAsset",a.faceAsset},{"hairAsset",a.hairAsset}});
-            const bool queued=std::any_of(s.commands.begin(),s.commands.end(),[](const auto& c){return c.action==Action::Spawn;});
+            const bool queued=std::any_of(s.commands.begin(),s.commands.end(),[](const auto& c){return c.action==Action::Spawn||c.action==Action::Remove;});
             return reply(Json{{"ok",true},{"admitted",snap.admitted},{"scene",snap.activeSceneName},
                 {"busy",snap.busy||queued},{"playing",snap.playing},{"creation_enabled",snap.mutationsEnabled},
                 {"notice",snap.notice},{"actors",std::move(actors)}});
         } else {
-            if(args.size()!=3||!args.contains("preset_id")||!args["preset_id"].is_string())return fail("invalid_arguments");
+            if(args.size()!=(Tool==4?4:3)||!args.contains("preset_id")||!args["preset_id"].is_string())return fail("invalid_arguments");
             const auto id=args["preset_id"].get<std::string>();
             int reference=0,scene=0;
             if(!TextValid(id,96)||!desktop_protocol::IntField(args,"reference_actor",reference)||!reference||
@@ -218,6 +325,11 @@ static GakuStatus ActorsMcp(void* ctx,const char* input,uint32_t capacity,char* 
             Command command{Action::Spawn};
             const Json request{{"version",desktop_protocol::kVersion},{"action","spawn"},{"preset_id",id},{"instance",reference}};
             if(!desktop_protocol::Decode(request.dump(),snap,command))return fail("preset_not_found");
+            if constexpr(Tool==4){
+                if(!args.contains("external_id")||!args["external_id"].is_string())return fail("invalid_external_id");
+                Json external=request;external["action"]="spawn_external";external["external_id"]=args["external_id"];
+                if(!desktop_protocol::Decode(external.dump(),snap,command))return fail("invalid_external_id");
+            }
             command.actorScene=scene;command.actorUnique=actor->uniqueId;
             // Registry may repeat the call with a larger buffer. Do not enqueue on a size probe.
             const Json accepted{{"ok",true},{"state","queued"},{"preset_id",id},{"reference_actor",reference},
@@ -246,6 +358,14 @@ static void RegisterActorsMcp(State& s) {
         {1,sizeof(GakuAutoToolsToolDescV1),"gakuactors","actors.import_preset","Queue one non-destructive GakuActors import in a supported paused scene. Read scene_status and verify a new imported instance with the matching preset and costume.",
          R"json({"type":"object","properties":{"preset_id":{"type":"string","maxLength":96},"reference_actor":{"type":"integer"},"reference_scene":{"type":"integer"}},"required":["preset_id","reference_actor","reference_scene"],"additionalProperties":false})json",
          GAKU_AUTOTOOLS_THREAD_MAIN,0,ActorsMcp<2>,&s},
+        {1,sizeof(GakuAutoToolsToolDescV1),"gakuactors","actors.external_status","Read imported skin and face diagnostics.",
+         R"json({"type":"object","properties":{"inspect":{"type":"integer"},"offset":{"type":"integer","minimum":0,"maximum":4096},"limit":{"type":"integer","minimum":1,"maximum":8},"geometry":{"type":"boolean"}},"additionalProperties":false})json",GAKU_AUTOTOOLS_THREAD_MAIN,0,ActorsMcp<3>,&s},
+        {1,sizeof(GakuAutoToolsToolDescV1),"gakuactors","actors.import_external","Import an indexed FBX using a specific preset and paused reference actor.",
+         R"json({"type":"object","properties":{"external_id":{"type":"string","maxLength":64},"preset_id":{"type":"string","maxLength":96},"reference_actor":{"type":"integer"},"reference_scene":{"type":"integer"}},"required":["external_id","preset_id","reference_actor","reference_scene"],"additionalProperties":false})json",
+         GAKU_AUTOTOOLS_THREAD_MAIN,0,ActorsMcp<4>,&s},
+        {1,sizeof(GakuAutoToolsToolDescV1),"gakuactors","actors.remove_external","After pausing Stage and unbinding the performer, queue removal of one owned external instance. Verify absence with actors.scene_status. Keeps files and presets.",
+         R"json({"type":"object","properties":{"instance":{"type":"integer"},"scene":{"type":"integer"},"external_id":{"type":"string","maxLength":64}},"required":["instance","scene","external_id"],"additionalProperties":false})json",
+         GAKU_AUTOTOOLS_THREAD_MAIN,0,ActorsMcp<5>,&s},
     };
     for(const auto& tool:tools)
         if(registry.registerTool(registry.context,&tool)!=GAKU_OK)
@@ -406,6 +526,35 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
         [&s](const std::string& msg,bool warning){Log(s,msg,warning?GAKU_LOG_WARNING:GAKU_LOG_INFO);});
     s.freeCamera.PrewarmAuthority(s.host);
     s.native.trace=s.diagnostics?+[](const char* text){Log(state,text);}:nullptr;
+    s.native.beforeDestroy=[](int scene,int instance,bool manual) {
+        auto& s=state;
+        const bool motion=MotionResourceDetected(s.playback.isPlaying!=nullptr,s.handoff.request!=nullptr,s.handoff.isReleased!=nullptr);
+        const auto result=ReleaseMotionActor(s.host,motion,scene,instance);
+        if(result!=GAKU_OK){
+            s.native.notice="Motion 未能释放人物绑定，已保留人物。请停止播放并检查配套版本";
+            Log(s,"Actor release refused, instance="+std::to_string(instance)+" status="+std::to_string(result),GAKU_LOG_WARNING);
+            return false;
+        }
+        if(manual){
+            s.pmx.Detach(instance,scene);
+            if(!s.native.RestoreResources()){s.native.notice="资源状态未能恢复，已取消移除人物";return false;}
+        }
+        return true;
+    };
+    if(s.runtime.gameRoot)s.native.externalBundle=std::filesystem::path(s.runtime.gameRoot)/L"GakuActors"/L"External"/L"actor.bundle";
+    if(s.runtime.gameRoot){
+        auto folder=s.native.externalBundle.parent_path()/"Audit"/"GripProbe";
+        std::error_code ec;
+        if(std::filesystem::is_regular_file(folder/"enable",ec)){
+            s.gripAudit=folder;
+            // Do not replay the last session's camera command.
+            std::ifstream input(folder/"request.json");
+            if(input){
+                auto j=Json::parse(input,nullptr,false);
+                if(j.is_object()&&j["token"].is_number_unsigned())s.gripToken=j["token"].get<uint64_t>();
+            }
+        }
+    }
     const auto root=ConfigRoot(s);if(!root.empty())s.store.SetFile(root/L"actor_presets.json");
     s.store.Load();s.snapshot.writable=s.store.Writable();s.snapshot.presets=s.store.presets;s.snapshot.storeNotice=s.store.notice;
     if(s.hotkeys.registerHotkey) {
@@ -432,6 +581,17 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     }
     *output=&s;Log(s,"独立人物插件已激活；不依赖 GakuMotion，不接管角色帧更新");return GAKU_OK;
 }
+static void BoundaryError(const char* message) noexcept;
+static void BeforeActorRender(void* context,int outer) noexcept {
+    auto& s=*static_cast<State*>(context);
+    if(!outer||s.stopped||!s.ready.load(std::memory_order_acquire)||s.inPose||!s.LatePose()||
+       !s.native.HasExternalSurfaces())return;
+    s.inPose=true;
+    try{s.native.TickExternalFaces(true,true);}
+    catch(...){BoundaryError("[GakuActors] external render pose failed");}
+    s.native.EndFrame();
+    s.inPose=false;
+}
 static void RuntimeReadyImpl(void* context) {
     auto& s=*static_cast<State*>(context);if(s.stopped)return;
 #ifdef GKMS_ACTORS_INTEGRATED
@@ -447,6 +607,13 @@ static void RuntimeReadyImpl(void* context) {
            api.apiVersion==kGakuStageApiVersion)s.stage=api;
     }
     const bool ready=s.native.Resolve(s.runtime.getGameAssembly());s.ready.store(ready,std::memory_order_release);
+    if(ready&&s.host.queryService&&!s.poseBound&&
+        Query(s,"gakuloader.render-frame",s.poseService)&&Query(s,"gakuloader.render-frame-status",s.poseStatus)&&
+        s.poseService.attach&&s.poseService.detach&&s.poseStatus.status){
+        const PoseRenderService::Binding binding{1,sizeof(PoseRenderService::Binding),"SCSP pose",BeforeActorRender,nullptr,&s};
+        s.poseBound=s.poseService.attach(s.poseService.context,&binding)==GAKU_OK;
+    }
+    Log(s,s.poseBound?"SCSP pre-render observer attached":"SCSP pose using tick fallback");
     RegisterActorsMcp(s);
     Log(s,ready?"IL2CPP exports resolved; catalog available on desktop connection":"IL2CPP exports unavailable",ready?GAKU_LOG_INFO:GAKU_LOG_WARNING);
 }
@@ -561,6 +728,53 @@ static void TickImpl(void* context,float) {
         if(next.admitted||!s.previewScene)next.activeSceneName=next.admitted?activeScene:std::string{};
         next.inLive=next.admitted&&s.gate.Mode()==PerformanceMode::Live;
         if(!next.inLive){next.liveModels.clear();next.preLiveModelStatus.clear();}
+        // Explicit local audit session. Never acquire another owner's lease
+        // by writing camera properties directly. Release on timeout or exit.
+        if(!s.gripAudit.empty()&&now>=s.gripPoll){
+            s.gripPoll=now+std::chrono::milliseconds(90);
+            auto& cam=s.freeCamera;
+            auto release=[&]{
+                if(cam.auditView)commands.push_back(Command{Action::FreeCamera,{},0});
+                cam.auditView=false;
+            };
+            std::error_code gripError;
+            if(!std::filesystem::is_regular_file(s.gripAudit/"enable",gripError)){
+                release();
+                s.gripAudit.clear();
+            }
+            if(cam.auditView&&(!next.admitted||now>s.gripDeadline))release();
+            try{
+                std::ifstream input;
+                if(!s.gripAudit.empty())input.open(s.gripAudit/"request.json");
+                if(input.is_open()){
+                    auto j=Json::parse(input);
+                    auto token=j.at("token").get<uint64_t>();
+                    if(token&&token!=s.gripToken){
+                        s.gripToken=token;
+                        Json reply={{"token",token},{"active",cam.Active()}};
+                        auto op=j.at("op").get<std::string>();
+                        if(op=="off")release();
+                        if(op=="inspect"&&next.admitted)reply["data"]=s.native.GripObjects();
+                        if(op=="memory"&&next.admitted)reply["data"]=s.native.MemorySample();
+                        if(op=="pose"&&next.admitted&&cam.HasAuthority(s.host)&&
+                           (cam.auditView||(!cam.Active()&&!s.freeCameraPending))){
+                            auto pose=j.at("pose").get<std::array<float,8>>();
+                            float norm=0;
+                            for(int i=3;i<7;++i)norm+=pose[i]*pose[i];
+                            if(std::abs(norm-1)<.001f&&pose[7]>=5&&pose[7]<=90&&
+                               std::all_of(pose.begin(),pose.end(),[](float v){return std::isfinite(v)&&std::abs(v)<1000;})){
+                                cam.auditPose=pose;cam.auditView=true;
+                                s.gripDeadline=now+std::chrono::seconds(45);
+                                if(!cam.Active()&&!s.freeCameraPending)commands.push_back(Command{Action::FreeCamera,{},1});
+                            }
+                        }
+                        reply["requested"]=cam.auditView;
+                        reply["message"]=cam.status;
+                        std::ofstream(s.gripAudit/"response.json")<<reply.dump();
+                    }
+                }
+            }catch(const std::exception& e){Log(s,std::string("Grip audit: ")+e.what(),GAKU_LOG_WARNING);}
+        }
         const bool cameraRequested=std::any_of(commands.begin(),commands.end(),[](const Command& command){
             return command.action==Action::FreeCamera;
         });
@@ -623,6 +837,17 @@ static void TickImpl(void* context,float) {
         if(s.previewScene&&s.native.ActiveSceneHandle()!=s.previewScene){
             s.previewScene=0;next.resources.clear();next.activeSceneName.clear();next.resourceStatus.clear();
         }
+        if(s.photoCastScene && currentScene!=s.photoCastScene &&
+           (currentScene || s.wasAdmitted || gateNow>=s.nextCastRetentionCheck)){
+            s.nextCastRetentionCheck=gateNow+250;
+            const bool keep=SceneGate::KeepCast(s.photoCastScene,currentScene,
+                !currentScene && s.native.HasReadyCast(s.photoCastScene) && s.native.CastSceneLoaded(s.photoCastScene));
+            if(!keep){
+                if(currentScene || !s.wasAdmitted)s.native.ReleaseReadyCast();
+                s.photoCastScene=0;
+            }else if(s.wasAdmitted)Log(s,"Photography background transition; retaining independent cast");
+        }
+        if(currentScene)s.photoCastScene=next.inLive?0:currentScene;
         s.native.SetAdmittedScene(currentScene);
         if(!next.admitted||currentScene!=s.pmxScene){s.pmx.DetachAll();s.pmxScene=currentScene;}
         if(!next.inLive||s.livePauseScene!=currentScene){s.ownsLivePause=false;s.livePauseOwner=0;s.livePauseScene=currentScene;next.livePauseAvailable=false;next.livePaused=false;next.livePauseOwned=false;s.nextLivePauseObserve={};}
@@ -639,7 +864,7 @@ static void TickImpl(void* context,float) {
             next.preLiveModelStatus.clear();
             s.sceneRequested=false;next.actors.clear();next.playing=false;
             s.resourceEnablePending=false;next.resourceEnablePending=false;s.poseChecks.clear();
-            if(s.wasAdmitted){s.native.SuspendScene(s.desktopResourceScan);Log(s,"Performance scene left; scene roster scanning suspended");}
+            if(s.wasAdmitted){s.native.SuspendScene(s.desktopResourceScan,s.photoCastScene!=0);Log(s,"Performance admission suspended; roster scanning paused");}
             s.wasAdmitted=false;
         } else {
             if(!s.wasAdmitted){s.sceneRequested=true;s.nextScan={};s.native.notice="场景已就绪";}
@@ -756,11 +981,11 @@ static void TickImpl(void* context,float) {
             s.catalogStartup.Begin();
             ++next.preLiveCatalogRevision;
             try {
-                if(!s.native.Ready())throw std::runtime_error("游戏运行时尚未就绪，请稍后手动更新");
+                if(!s.native.Ready())throw std::runtime_error("游戏运行时尚未就绪");
                 // Read Master data only. Optional descriptor factories and
                 // scene enumeration remain restricted to admitted scenes.
                 auto catalog=s.native.ScanCatalog(false);
-                if(catalog.characters.empty()||catalog.bodies.empty()||catalog.heads.empty())throw std::runtime_error("游戏人物或服装数据尚未就绪，请稍后手动更新");
+                if(catalog.characters.empty()||catalog.bodies.empty()||catalog.heads.empty())throw std::runtime_error("游戏人物或服装数据尚未就绪");
                 for(const auto& resource:next.catalog.resources)AddModelResource(catalog,resource);
                 for(const auto& model:next.catalog.models)catalog.models.push_back(model);
                 // Preserve previously verified special characters and
@@ -775,7 +1000,15 @@ static void TickImpl(void* context,float) {
                 // Read-only bounded Octo index; independent of photo/Live.
                 // No bundles are loaded and no actor is instantiated.
                 s.desktopResourceScan=s.native.StartResourceScan(next.catalog,true);
-            } catch(const std::exception& e){next.preLiveCatalogStatus=std::string("目录读取失败：")+e.what();Log(s,next.preLiveCatalogStatus,GAKU_LOG_WARNING);}
+            } catch(const std::exception& e){
+                if(CatalogStartupRead::NotReady(e.what())){
+                    s.catalogStartup.Retry(MonotonicMs());
+                    next.preLiveCatalogStatus=std::string(!s.native.Ready()?"游戏运行时尚未就绪":"人物和服装数据库尚未就绪")+"，将自动重试";
+                }else{
+                    next.preLiveCatalogStatus=std::string("目录读取失败：")+e.what();
+                    Log(s,next.preLiveCatalogStatus,GAKU_LOG_WARNING);
+                }
+            }
         };
         auto scanSceneResources=[&]{
             if(next.inLive)++s.motionAssetRequest;
@@ -878,13 +1111,32 @@ static void TickImpl(void* context,float) {
                 Log(s,"Spawn command: preset="+command.preset.id+" category="+command.preset.character+" body="+command.preset.bodyAsset+" face="+command.preset.faceAsset+" hair="+command.preset.hairAsset);
                 if(!next.admitted){s.native.notice="当前页面不支持加入人物";break;}
                 if(next.playing){s.native.notice="请先在动作插件中停止播放";break;}
-                if(!s.native.StartSpawn(command.preset,command.instance))Log(s,s.native.notice,GAKU_LOG_WARNING);
+                {
+                    auto carrier=command.wearMask?command.preset:ExternalCarrier(command.preset,command.externalId,s.native.externalBundle,next.presets);
+                    if(carrier.id!=command.preset.id)Log(s,"External native skirt carrier: "+carrier.body);
+                    if(!s.native.StartSpawn(carrier,command.instance))Log(s,s.native.notice,GAKU_LOG_WARNING);
+                    else s.native.SetExternalSelection(command.externalId,command.wearMask,command.faceCard,command.hairCard,command.accessoryCards);
+                }
                 s.nextScan={};break;
+            case Action::Wear:
+            case Action::TakeOff:{
+                auto actor=std::find_if(next.actors.begin(),next.actors.end(),[&](const SceneActor& a){
+                    return a.instance==command.instance&&a.scene==currentScene&&a.scene==command.actorScene&&a.uniqueId==command.actorUnique;
+                });
+                if(!next.admitted||next.playing||s.native.Busy()||actor==next.actors.end()){
+                    s.native.notice="请停止播放并确认当前场景人物";break;
+                }
+                s.native.WearOnActor(*actor,command.externalId,command.wearMask,command.faceCard,command.hairCard,command.headSize,command.accessoryCards);
+                s.nextScan={};break;
+            }
             case Action::Remove:
                 if(!next.admitted)break;
+                if(!command.externalId.empty()&&(command.actorScene!=currentScene||s.native.Busy()||
+                   !MatchesExternal(s.native.ExternalStatus(),command.instance,command.externalId)||
+                   std::none_of(next.actors.begin(),next.actors.end(),[&](const auto& a){
+                       return a.owned&&a.identityValid&&a.instance==command.instance&&a.scene==currentScene&&a.uniqueId==command.actorUnique;
+                   }))){s.native.notice="外置人物身份或场景已变化，取消移除";break;}
                 if(next.playing){s.native.notice="请先在动作插件中停止播放";break;}
-                s.pmx.Detach(command.instance,currentScene);
-                if(!s.native.RestoreResources()){s.native.notice="资源状态未能恢复，已取消移除人物";break;}
                 s.native.RemoveActor(command.instance);s.nextScan={};break;
             case Action::Move:
             case Action::ResetPosition:
@@ -1164,6 +1416,9 @@ static void TickImpl(void* context,float) {
         }
         s.native.PollSpawn(); // Only our own pending task; no cache or catalog load.
         s.native.PollModelEdit();
+        s.native.TickExternalFaces(s.LatePose());
+        EnsureLiveUniforms(s);
+        EnsureActorLights(s);
         if(s.catalogStartup.Due(observingDesktop||s.dialogOpen||next.admitted,s.native.Busy(),tickMs))readCatalog(false);
         if(next.inLive&&!s.liveResourceScanned&&!s.native.Busy()){
             s.liveResourceScanned=true;
@@ -1191,7 +1446,7 @@ static void TickImpl(void* context,float) {
                 if(next.catalog.resourceNotice.find("底层资源目录完成")==0)++next.catalog.revision;
             }
         }
-        if(next.admitted&&s.sceneRequested&&now>=s.nextScan){next.actors=s.native.ScanScene();s.nextScan=now+std::chrono::milliseconds(500);}
+        if(next.admitted&&s.sceneRequested&&now>=s.nextScan){next.actors=s.native.ScanScene();s.native.PruneWearables(next.actors);s.nextScan=now+std::chrono::milliseconds(500);}
     } catch(const std::exception& e){s.native.notice=e.what();Log(s,e.what(),GAKU_LOG_WARNING);}
     s.native.EndFrame();
     publish();
@@ -1333,6 +1588,7 @@ static void DesktopImpl(void* context) {
 }
 static void ShutdownImpl(void* context) {
     auto& s=*static_cast<State*>(context);s.stopped=true;
+    if(s.poseBound){s.poseService.detach(s.poseService.context);s.poseBound=false;}
     GakuAutoToolsRegistryV1 registry{};
     if(Query(s,GAKU_SERVICE_AUTOTOOLS_REGISTRY,registry)&&registry.unregisterOwner)
         registry.unregisterOwner(registry.context,"gakuactors");
@@ -1343,6 +1599,9 @@ static void ShutdownImpl(void* context) {
     s.stageHook.Shutdown();
     if(s.photoHandoff&&s.handoff.request)s.handoff.request(0);
     s.preLiveHook.Shutdown();
+    if(setupTarget&&s.hooks.release&&s.hooks.release(s.hooks.context,setupTarget)==GAKU_OK)setupTarget=nullptr;
+    for(auto& target:uniformTargets)if(target&&s.hooks.release&&s.hooks.release(s.hooks.context,target)==GAKU_OK)
+        target=nullptr;
     if(s.hotkeys.unregisterHotkey)s.hotkeys.unregisterHotkey(s.hotkeys.context,"show-actors");
     try{s.pmx.Shutdown();}catch(...){}
     try{s.native.Shutdown();}catch(...){}

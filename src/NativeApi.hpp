@@ -1,7 +1,9 @@
 #pragma once
+#include "ExternalFrame.hpp"
 #include "Catalog.hpp"
 #include "ModelReadiness.hpp"
 #include "ActorOwnership.hpp"
+#include "ExternalLightSlots.hpp"
 #include "ActorModelAssets.hpp"
 #include "ResourceCatalog.hpp"
 #include <windows.h>
@@ -11,6 +13,21 @@
 #include <cctype>
 #include <cmath>
 #include <unordered_map>
+#include <filesystem>
+#include "Outfit.hpp"
+#include "NeckFit.hpp"
+#include "HeadParts.hpp"
+#include "GripChannels.hpp"
+#include <optional>
+#include "ExternalPmx.hpp"
+#include "ExternalCloth.hpp"
+#include "ExternalFabric.hpp"
+#include "ExternalStrands.hpp"
+#include "ExternalPanelFit.hpp"
+#include "NativeSkirtSkin.hpp"
+#include "ExternalHair.hpp"
+#include "ExternalScsp.hpp"
+#include "TranslatorFit.hpp"
 
 #include "ScenePropScan.hpp"
 
@@ -75,6 +92,9 @@ class NativeApi {
     struct PoseBaseline {int instance{},scene{},index{};std::string unique;float position[3]{},rotation[4]{};};
     std::vector<PoseBaseline> poseBaselines_;
     struct Pending {
+        std::string externalId,faceCard,hairCard;
+        std::array<std::string,4> accessoryCards{};
+        int wearMask{};
         bool active{},cancelled{};
         void* task{},*awaiter{},*cancellation{},*resultClass{};
         ActorLease lease;ModelAssets requested;
@@ -114,6 +134,7 @@ class NativeApi {
     template<class T> bool Export(T& fn,const char* name){fn=reinterpret_cast<T>(GetProcAddress(module_,name));return fn!=nullptr;}
 public:
     void (*trace)(const char*){};
+    bool (*beforeDestroy)(int scene,int instance,bool manual){};
     void Trace(const char* message){if(trace)trace(message);}
     struct Pin {
         NativeApi* api{};void* handle{};
@@ -489,6 +510,7 @@ public:
         std::vector<Character> out;void* master=Class("Campus.Common.Master","MasterManager");
         Trace("Catalog phase: CharacterMaster getter BEGIN");
         Pin chars(*this,Call(Method(master,"get_CharacterMaster",0,true)));int ascending=0;void* sort[]{&ascending};
+        if(!chars.Get())throw std::runtime_error("游戏人物目录尚未就绪");
         Trace("Catalog phase: CharacterMaster getter END; sorted list BEGIN");
         Pin characters(*this,Call(Sorted(chars.Get()),chars.Get(),sort));
         Trace("Catalog phase: CharacterMaster sorted list END; enumerate BEGIN");
@@ -639,6 +661,11 @@ public:
         if(model.body.empty()||model.face.empty()||model.hair.empty())throw std::runtime_error("原生描述未提供完整身体、脸、头发资源");
         return model;
     }
+    #include "NativeExternalModel.inl"
+    #include "NativeExternalDriver.inl"
+    #include "NativeActorLighting.inl"
+    #include "NativeRenderInspector.inl"
+    #include "NativeStaticFbx.inl"
     #include "NativeSpawn.inl"
     #include "NativeModelEdit.inl"
     #include "NativeLiveBindingDiagnostics.inl"
@@ -769,22 +796,40 @@ public:
         }
         Trace(("Diagnostic actors END: inspected="+std::to_string((std::min)(count,size_t{64}))).c_str());return true;
     }
-    void SuspendScene(bool keepCatalogResourceScan=false) {
+    bool HasReadyCast(int scene)const {
+        return std::any_of(owned_.begin(),owned_.end(),[&](const auto& a){return a.ready&&a.identity.scene==scene;});
+    }
+    bool CastSceneLoaded(int scene) {
+        try {
+            void* args[]{&scene};
+            auto boxed=Call(Method(Class("UnityEngine.SceneManagement","Scene"),"GetIsLoadedInternal",1,true),nullptr,args);
+            if(boxed)return *static_cast<bool*>(unbox_(boxed));
+        }catch(const std::exception&){}
+        return PhotographyCastOwner()==scene;
+    }
+    void SuspendScene(bool keepCatalogResourceScan=false,bool retainCast=false) {
         if(!keepCatalogResourceScan)StopResourceScan();
         CancelModelEdit();
         creationEnabled_=false;CancelPending();
+        if(!retainCast)ReleaseReadyCast();
+        admittedScene_=0;
+        notice="当前页面休眠；进入拍摄或 Live 后可按需读取目录";
+    }
+    void ReleaseReadyCast() {
+        ClearWearables();
         for(auto it=owned_.begin();it!=owned_.end();) {
             if(!it->ready){++it;continue;}
             bool released=false;try{released=ReleaseLease(*it);}catch(...){}
             if(released)it=owned_.erase(it);else{Fault("离开场景时未确认独立实例释放，保留记录");++it;}
         }
-        admittedScene_=0;
-        notice="当前页面休眠；进入拍摄或 Live 后可按需读取目录";
     }
     void Shutdown() {
         // The host may shut down off the Unity thread. Do not invoke Unity or
         // destroy actors here; the process/owning scene handles destruction.
-        creationEnabled_=false;admittedScene_=0;StopMusicDownload();StopResourceScan(false);DropPending(false);DropModelEdit();ClearPreLivePending();owned_.clear();EndFrame();
+        creationEnabled_=false;admittedScene_=0;StopMusicDownload();StopResourceScan(false);DropPending(false);DropModelEdit();ClearPreLivePending();owned_.clear();
+        while(!externalDrivers_.empty())ForgetRig(externalDrivers_.begin()->first);
+        for(auto& [id,assets]:externalAssets_)for(auto handle:assets)freeHandle_(handle);
+        externalAssets_.clear();EndFrame();
     }
 };
 }

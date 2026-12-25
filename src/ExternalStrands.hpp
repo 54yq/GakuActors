@@ -1,0 +1,1163 @@
+#pragma once
+#include <cstdio>
+#include "ExternalCloth.hpp"
+#include "ExternalTorso.hpp"
+#include <map>
+
+namespace GakuActors {
+// Correct only deep intersections after native Swing. The carrier, bind pose
+// and authoring mesh remain untouched. No time integration or pose history.
+struct ExternalStrands : ExternalCloth {
+    ExternalTorso torso,sleeves,rollShell;
+    struct Arm {int a,b;P start,end;float radius;};
+    std::vector<Arm> arms,rollAxes;
+    std::vector<P> correction,sums;
+    std::vector<unsigned> degree;
+    std::vector<float> rearClearance;
+    struct SwingShare {int hair,spine;float weight;};
+    std::vector<SwingShare> transfer;
+    float shoulder{},scale{};
+    size_t rawDeep{},remainingDeep{},tested{},improved{};
+    static P closest(P p,P a,P b){
+        auto v=sub(b,a);
+        float t=std::clamp(dot(sub(p,a),v)/std::max(1.e-9f,dot(v,v)),0.f,1.f);
+        return add(a,mul(v,t));
+    }
+    static bool strand(const ExternalPart& p){
+        auto label=p.meshName;
+        for(auto& c:label)c=char(std::tolower(static_cast<unsigned char>(c)));
+        return p.attachment==ExternalPart::Attachment::None&&
+            (p.pmxSurface==ExternalPart::PmxSurface::Hair||label.find("hair")!=std::string::npos||label=="inback");
+    }
+    void prepare(const ExternalRig& rig,const RigPlan& plan){
+        if(rig.fixedHair)return;
+        auto find=[&](std::string key){
+            auto it=std::find(plan.targets.begin(),plan.targets.end(),key);
+            return it==plan.targets.end()?-1:int(it-plan.targets.begin());
+        };
+        auto pivot=[&](int i){auto& b=plan.bones.at(i).bind;return inverseVector(b,mul(col(b,12),-1));};
+        int l=find("LeftArm"),r=find("RightArm");
+        if(l<0||r<0)return;
+        auto a=pivot(l),b=pivot(r);
+        shoulder=(a[1]+b[1])*.5f;scale=std::abs(a[0]-b[0])/.224f;
+        if(!(scale>.6f&&scale<1.5f))return;
+        for(std::string side:{"Left","Right"}){
+            int joints[]={find(side+"Arm"),find(side+"ForeArm"),find(side+"Hand")};
+            for(int n=0;n<2;++n){
+                int u=joints[n],v=joints[n+1];
+                if(u<0||v<0)continue;
+                auto start=pivot(u),end=pivot(v),axis=sub(end,start);
+                float length=dot(axis,axis);
+                if(length<.01f)continue;
+                rollAxes.push_back({u,v,start,end,0});
+                std::vector<float> samples;
+                for(auto& p:rig.parts)if(!strand(p)&&p.skin.size()==p.vertices.size()){
+                    for(size_t i=0;i<p.vertices.size();++i){
+                        const auto& w=p.contactWeights(i);float arm=0;
+                        for(int k=0;k<4;++k)if(w.index[k]==u||w.index[k]==v)arm+=w.weight[k];
+                        if(arm<.65f)continue;
+                        auto x=sub(p.vertices[i],start);float t=dot(x,axis)/length;
+                        if(t<.15f||t>.85f)continue;
+                        auto radial=sub(x,mul(axis,t));
+                        float dist=std::sqrt(dot(radial,radial));
+                        if(dist>.009f*scale&&dist<.065f*scale)samples.push_back(dist);
+                    }
+                }
+                if(samples.size()<12)continue;
+                auto q=samples.begin()+samples.size()/4;
+                std::nth_element(samples.begin(),q,samples.end());
+                arms.push_back({u,v,start,end,std::min(*q,(n?.022f:.030f)*scale)});
+            }
+        }
+        if(arms.empty()&&rollAxes.empty())return;
+        parts.resize(rig.parts.size());
+        std::set<std::pair<size_t,size_t>> links;
+        for(size_t m=0;m<rig.parts.size();++m){
+            auto& src=rig.parts[m];auto& panel=parts[m];
+            if(!strand(src)||src.vertices.size()!=src.skin.size()||
+               std::none_of(src.vertices.begin(),src.vertices.end(),[&](auto p){return p[1]<shoulder-.018f*scale;}))continue;
+            std::map<P,size_t> unique;
+            panel.count=src.vertices.size();
+            std::vector<size_t> ids(panel.count,SIZE_MAX);
+            for(size_t i=0;i<panel.count;++i){
+                auto p=src.vertices[i];
+                // Raised arms cross long locks above the neck too. Keep
+                // their topology continuous up to the crown.
+                if(p[1]>shoulder+.300f*scale)continue;
+                auto [it,added]=unique.emplace(p,cloth.size());
+                if(added){
+                    auto w=src.skin[i];
+                    cloth.push_back({p,w});
+                    for(int k=0;k<4;++k)if(w.weight[k]>0)used.insert(w.index[k]);
+                }
+                ids[i]=it->second;panel.links.emplace_back(i,it->second);
+            }
+            for(size_t j=0;j+2<src.triangles.size();j+=3)for(int k=0;k<3;++k){
+                auto x=ids.at(src.triangles[j+k]),y=ids.at(src.triangles[j+(k+1)%3]);
+                if(k==0){
+                    auto z=ids.at(src.triangles[j+2]);
+                    if(x!=SIZE_MAX&&y!=SIZE_MAX&&z!=SIZE_MAX)torso.locks.push_back({x,y,z});
+                }
+                if(x!=SIZE_MAX&&y!=SIZE_MAX&&x!=y)links.emplace(std::min(x,y),std::max(x,y));
+            }
+        }
+        if(cloth.empty())return;
+        torso.prepare(rig,plan,*this,shoulder,scale);
+        sleeves.locks=torso.locks;
+        sleeves.prepare(rig,plan,*this,shoulder,scale,true);
+        // Keep the original capsule radii and centreline solve unchanged.
+        // Only the disjoint set of helper-weighted faces needs a second BVH.
+        rollShell.locks=torso.locks;
+        rollShell.prepare(rig,plan,*this,shoulder,scale,true,true);
+        if(arms.empty()&&rollShell.tree.empty()){used.clear();return;}
+        if(!rollShell.tree.empty())for(auto& arm:rollAxes){used.insert(arm.a);used.insert(arm.b);}
+        for(auto& arm:arms){used.insert(arm.a);used.insert(arm.b);}
+        // Reuse only native Swing transforms already bound by this import.
+        // A short carrier can have no corresponding rear chain.
+        int spine=find("Spine2"),head=find("Head");
+        if(spine>=0&&head>=0&&(!rollShell.tree.empty()||!sleeves.tree.empty())){
+            std::vector<std::pair<int,P>> rear;
+            auto crown=pivot(head);
+            for(int k:used){
+                auto& name=plan.targets[k];
+                if(!name.ends_with("_S")||name.find("Hair")==std::string::npos)continue;
+                auto p=pivot(k);
+                if(p[2]<crown[2]-.008f*scale)rear.emplace_back(k,p);
+            }
+            if(!rear.empty())transfer.reserve(cloth.size());
+            if(!rear.empty())for(const auto& node:cloth){
+                auto p=node.rest;
+                float weight=0;
+                for(int j=0;j<4;++j)if(node.w.index[j]==spine)weight+=node.w.weight[j];
+                weight*=std::clamp((shoulder+.055f*scale-p[1])/(.095f*scale),0.f,1.f);
+                int bone=-1;float best=1.e6f;
+                if(weight>0&&p[2]<crown[2])for(auto [k,q]:rear){
+                    if(p[0]*q[0]<-.0002f*scale*scale)continue;
+                    auto delta=sub(q,p);delta[1]*=.55f;
+                    float dist=dot(delta,delta);
+                    if(dist<best){best=dist;bone=k;}
+                }
+                transfer.push_back({bone,spine,weight});
+            }
+        }
+        edges.assign(links.begin(),links.end());
+        degree.resize(cloth.size());
+        for(auto [x,y]:edges){++degree[x];++degree[y];}
+        // Test only back-facing locks that already intersect the fitted
+        // torso in bind pose. Spread the correction over their neighbours.
+        if(!torso.tree.empty()){
+            rearClearance.assign(cloth.size(),0);
+            for(size_t i=0;i<cloth.size();++i)torso.moved[i]=cloth[i].rest;
+            for(auto& t:torso.locks){
+                if(!torso.hit(0,t,torso.bounds(torso.moved,t),14,scale))continue;
+                for(auto i:t){
+                    auto v=cloth[i].rest;
+                    if(rearClearance[i]>0||v[2]>-.05f*scale||v[1]>shoulder-.055f*scale)continue;
+                    float depth=0;
+                    for(auto q:torso.points){
+                        float x=v[0]-q[0],y=v[1]-q[1];
+                        depth=std::max(depth,v[2]-q[2]-.5f*std::sqrt(x*x+y*y));
+                    }
+                    torso.splitPatches=true;
+                    rearClearance[i]=std::min(.046f*scale,depth+.012f*scale);
+                }
+            }
+            for(int pass=0;pass<4;++pass)for(auto [a,b]:edges){
+                auto v=sub(cloth[a].rest,cloth[b].rest);
+                float d=.18f*std::sqrt(dot(v,v))+.001f*scale;
+                rearClearance[a]=std::max(rearClearance[a],rearClearance[b]-d);
+                rearClearance[b]=std::max(rearClearance[b],rearClearance[a]-d);
+            }
+        }
+        skin.resize(plan.bones.size());handles.resize(skin.size());bind.resize(skin.size());
+        blend.resize(cloth.size());offset.resize(cloth.size());posed.resize(cloth.size());
+        correction.resize(cloth.size());sums.resize(cloth.size());
+    }
+    // Try a coherent displacement only for residual, verified triangle
+    // crossings. Include the entire transition to the unmodified locks in
+    // the acceptance test. Native motion and the uncorrected pose stay fixed.
+    // A tight sleeve can saturate the first correction. For residual
+    // crossings only, retry from the skin pose supplied by native Swing.
+    // Keep the original patch travel and protect the roll panel surface.
+    template<bool FromPose=false,class Project>
+    void relaxResidual(size_t initialTorso,size_t initialSleeve,Project project){
+        if(sleeves.tree.empty()||torso.locks.empty())return;
+        using Tri=ExternalTorso::Tri;
+        const auto& lockFaces=sleeves.locks;auto& final=sleeves.moved;
+        auto hits=[&](ExternalTorso& m,const Tri& t){
+            return !m.tree.empty()&&m.hit(0,t,m.bounds(final,t),14,scale);
+        };
+        // Rollback of an earlier patch can leave the BVH query positions stale.
+        for(size_t i=0;i<cloth.size();++i)final[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+        torso.moved=final;
+        if constexpr(FromPose)rollShell.moved=final;
+        constexpr int span=FromPose?6:5;
+        std::vector<unsigned char> ring(cloth.size(),span),visited(lockFaces.size());
+        std::vector<size_t> patch,affected;
+        const auto startS=sleeves.remainingHits,startT=torso.remainingHits;
+        size_t needS=sleeves.remainingHits-initialSleeve,needT=torso.remainingHits-initialTorso;
+        for(auto& t:lockFaces){
+            bool a=needS&&hits(sleeves,t),b=needT&&hits(torso,t);
+            if(a||b)for(auto i:t)if(ring[i]){ring[i]=0;patch.push_back(i);}
+            needS-=a;needT-=b;
+            if(!needS&&!needT)break;
+        }
+        if(needS||needT||patch.empty())return;
+        // Fade over the outer rings. Solve disconnected regions independently.
+        for(size_t j=0;j<patch.size();++j){
+            auto i=patch[j];
+            if(ring[i]+1<span)for(auto f:sleeves.adjacent[i])for(auto v:lockFaces[f])
+                if(ring[v]==span){ring[v]=ring[i]+1;patch.push_back(v);}
+        }
+        std::vector<std::pair<size_t,size_t>> around;
+        for(auto [i,j]:edges)if(ring[i]<span||ring[j]<span)around.emplace_back(i,j);
+        std::vector<unsigned char> taken(cloth.size());
+        std::vector<size_t> island;
+        size_t budget=FromPose?820:384,checks=FromPose?6500:3072;
+        correction=offset;
+        for(auto seed:patch){
+            if(taken[seed])continue;
+            taken[seed]=1;island.clear();island.push_back(seed);affected.clear();
+            size_t countS=0,countT=0;
+            for(size_t j=0;j<island.size();++j){
+                for(auto f:sleeves.adjacent[island[j]])if(!visited[f]){
+                    visited[f]=1;affected.push_back(f);
+                    countS+=hits(sleeves,lockFaces[f]);countT+=hits(torso,lockFaces[f]);
+                    for(auto v:lockFaces[f])if(ring[v]<span&&!taken[v]){taken[v]=1;island.push_back(v);}
+                }
+            }
+            if(!countS&&!countT){for(auto i:island)taken[i]=2;continue;}
+            if constexpr(FromPose){
+                bool active=false;
+                for(auto f:affected)if(hits(rollShell,lockFaces[f])){active=true;break;}
+                if(active){for(auto i:island)taken[i]=2;continue;}
+            }
+            if(affected.size()>budget||affected.size()>checks)break;
+            if(countS>sleeves.remainingHits-initialSleeve||countT>torso.remainingHits-initialTorso)break;
+            budget-=affected.size();
+            // Use the same edge thresholds as the independent strand replay.
+            // Compare uncorrected and corrected triangle winding in posed space.
+            struct Quality {size_t flips{},stretch{};float excess{},travel{};};
+            auto measure=[&](){
+                Quality q{};
+                for(auto f:affected){
+                    auto& t=lockFaces[f];
+                    auto normal=[&](const auto& pts){return cross(sub(pts[t[1]],pts[t[0]]),sub(pts[t[2]],pts[t[0]]));};
+                    auto n=normal(posed);
+                    q.flips+=dot(n,n)>1.e-12f&&dot(n,normal(final))<0;
+                }
+                for(auto [i,j]:around){
+                    auto d=sub(posed[i],posed[j]);float len=std::sqrt(dot(d,d));if(len<.010f)continue;
+                    auto v=sub(final[i],final[j]);float now=std::sqrt(dot(v,v));
+                    q.stretch+=now>1.2f*len;q.excess=std::max(q.excess,now-len);
+                }
+                for(auto i:island)q.travel=std::max(q.travel,dot(offset[i],offset[i]));
+                return q;
+            };
+            std::vector<std::pair<size_t,size_t>> local;
+            if constexpr(FromPose)for(auto [i,j]:around)
+                if(taken[i]==1||taken[j]==1)local.emplace_back(i,j);
+            auto before=measure();
+            // The capsule and body solvers have finished using their scratch buffers.
+            auto& saved=correction;auto& accepted=sums;
+            for(auto i:island)accepted[i]=offset[i];
+            auto& delta=torso.shift;
+            for(auto i:island)delta[i]=sub(final[i],posed[i]);
+            if constexpr(!FromPose)for(int pass=0;pass<3;++pass){
+                for(auto i:island){
+                    P sum{};int count=0;
+                    for(auto f:sleeves.adjacent[i])for(auto v:lockFaces[f])if(i!=v&&ring[v]<span){
+                        sum=add(sum,delta[v]);++count;
+                    }
+                    if(count)delta[i]=add(mul(delta[i],.45f),mul(sum,.55f/count));
+                }
+            }
+            if constexpr(!FromPose)for(auto i:island)delta[i]=sub(delta[i],sub(final[i],posed[i]));
+            // Sample directions in the moving arm frame, independent of stage rotation.
+            P radial{},along{},tangent{};
+            if constexpr(FromPose){
+                P contactCenter{};size_t n=0;
+                for(auto i:island)if(!ring[i]){contactCenter=add(contactCenter,posed[i]);++n;}
+                contactCenter=mul(contactCenter,1.f/std::max<size_t>(1,n));
+                float bestDist=1.e10f;
+                for(auto& arm:arms){
+                    auto a=point(skin[arm.a],arm.start),b=point(skin[arm.b],arm.end);
+                    auto r=sub(contactCenter,closest(contactCenter,a,b));
+                    if(dot(r,r)>=bestDist)continue;
+                    bestDist=dot(r,r);along=unit(sub(b,a));tangent=unit(cross(along,r));radial=cross(tangent,along);
+                }
+            }
+            size_t bestS=countS,bestT=countT;
+            // Smooth first, then probe axis, corner and diagonal directions.
+            // Budget both shape rejections and actual BVH queries.
+            constexpr int order[]{13,12,14,10,16,4,22,0,2,6,8,18,20,24,26,1,3,5,7,9,11,15,17,19,21,23,25};
+            constexpr float steps[]{.002f,.004f,.008f,.012f};
+            constexpr size_t levels=FromPose?2:4;
+            size_t cost=(affected.size()+3)/4;
+            for(size_t attempt=0;attempt<std::size(order)*levels&&bestS+bestT;++attempt){
+                if(checks<affected.size()+cost)break;
+                checks-=cost;
+                int k=order[attempt/levels];
+                if constexpr(FromPose)if(attempt==1)continue; // zero direction has no second radius
+                auto axis=unit({float(k%3-1),float(k/3%3-1),float(k/9-1)});
+                if constexpr(FromPose)if(dot(radial,radial)>.95f)
+                    axis=add(add(mul(radial,axis[0]),mul(along,axis[1])),mul(tangent,axis[2]));
+                auto step=attempt%levels;
+                float w=steps[step]*scale;
+                for(auto i:island){
+                    offset[i]=saved[i];
+                    if constexpr(FromPose){
+                        float radius=std::sqrt(before.travel)*(step?.55f:.95f);
+                        auto movement=sub(mul(axis,radius),delta[i]);
+                        final[i]=add(add(posed[i],delta[i]),mul(movement,1-float(ring[i])/span));
+                    }else{
+                        auto dir=add(mul(axis,w),mul(delta[i],step?.7f:0.f));
+                        float n=std::sqrt(dot(dir,dir));
+                        if(n>.012f*scale)dir=mul(dir,.012f*scale/n);
+                        torso.moved[i]=final[i]=project(i,mul(dir,1-.2f*ring[i]));
+                    }
+                }
+                if constexpr(FromPose){
+                    // Project excessive edge extension before applying the original
+                    // capsule constraints, including the transition to pinned hair.
+                    for(int pass=0;pass<3;++pass)for(auto [i,j]:local){
+                        auto from=sub(posed[j],posed[i]);float cap=std::sqrt(dot(from,from))*1.09f+.0005f*scale;
+                        auto to=sub(final[i],final[j]);float len=std::sqrt(dot(to,to));
+                        if(len<=cap)continue;
+                        auto diff=mul(to,(len-cap)/len);
+                        if(ring[i]<span)final[i]=add(final[i],mul(diff,ring[j]<span?-.5f:-1.f));
+                        if(ring[j]<span)final[j]=add(final[j],mul(diff,ring[i]<span?.5f:1.f));
+                    }
+                    for(auto i:island){
+                        auto dir=sub(sub(final[i],posed[i]),delta[i]);
+                        rollShell.moved[i]=torso.moved[i]=final[i]=project(i,dir);
+                    }
+                }
+                auto q=measure();
+                if(q.flips>before.flips||q.stretch>before.stretch||q.excess>before.excess||q.travel>before.travel+1.e-9f)continue;
+                size_t a=0,b=0;
+                for(size_t j=0;j<affected.size();++j){
+                    --checks;
+                    auto f=affected[j];
+                    size_t prior=a+b;
+                    a+=hits(sleeves,lockFaces[f]);b+=hits(torso,lockFaces[f]);
+                    // Test blocking faces first on the next attempt.
+                    if(a+b>prior&&prior<j)std::swap(affected[prior],affected[j]);
+                    if(a>bestS||b>bestT||a+b>=bestS+bestT)break;
+                }
+                if(a>bestS||b>bestT||a+b>=bestS+bestT)continue;
+                if constexpr(FromPose){
+                    bool blocked=false;
+                    for(auto f:affected)if(hits(rollShell,lockFaces[f])){blocked=true;break;}
+                    if(blocked)continue;
+                }
+                bestS=a;bestT=b;
+                for(auto i:island)accepted[i]=offset[i];
+            }
+            for(auto i:island){
+                taken[i]=2;offset[i]=accepted[i];torso.moved[i]=final[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+            }
+            if constexpr(FromPose)for(auto i:island)rollShell.moved[i]=final[i];
+            sleeves.remainingHits-=countS-bestS;
+            torso.remainingHits-=countT-bestT;
+        }
+        // Avoid moving hair for marginal gains. Verify the entire pose,
+        // including any contacts on neighbouring islands left unchanged.
+        const size_t total=startS-initialSleeve+startT-initialTorso;
+        const size_t removed=startS-sleeves.remainingHits+startT-torso.remainingHits;
+        if(removed*3<total){
+            sleeves.remainingHits=startS;torso.remainingHits=startT;
+            offset.swap(correction);
+            for(auto i:patch)torso.moved[i]=final[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+            if constexpr(FromPose)for(auto i:patch)rollShell.moved[i]=final[i];
+        }
+    }
+
+
+    // Swing supplies the limb pose. Sleeve panels on the roll and bend
+    // helpers may never enter either main-bone capsule. Only move a lock
+    // that crosses their actual surface, keeping the sleeve on its driver.
+    void refitRoll(){
+        auto& h=rollShell;
+        if(h.tree.empty())return;
+        for(size_t i=0;i<h.samples.size();++i)h.points[i]=point(matrix(h.samples[i].w),h.samples[i].rest);
+        for(size_t i=h.tree.size();i-->0;)h.refit(i);
+    }
+    // Small changes on crowded frames can merely uncover a neighbouring
+    // crossing. Require a local majority and at least half the overall contacts
+    // before moving hair on a densely layered sleeve.
+    static bool acceptRoll(size_t initial,size_t remaining){
+        if(remaining>=initial)return false;
+        auto removed=initial-remaining;
+        return !remaining||(removed>=6&&removed>=remaining);
+    }
+    static bool samePanel(const ExternalTorso::Tri& a,const ExternalTorso::Tri& b){
+        for(auto i:a)for(auto j:b)if(i==j)return true;
+        return false;
+    }
+    // First run the small native correction unchanged. When contacts remain,
+    // solve in the current bent arm frame. Only the first pass updates rawHits.
+    // Follow-up passes operate only on verified residual patches,
+    // using the two native arm segments and the posed sheet as a frame.
+    template<bool Wrap=false,bool Local=false,bool Swing=false,class Project>
+    void releaseRoll(Project project,bool checked,size_t mainContacts=0,bool primary=false,bool rescue=false){
+        static_assert((!Local||Wrap)&&(!Swing||Local));
+        if constexpr(Swing){
+            if(transfer.size()!=cloth.size())return;
+        }else if(primary)return;
+        auto& h=primary?sleeves:rollShell;
+        auto& other=primary?rollShell:sleeves;
+        if(h.tree.empty())return;
+        if constexpr(!Wrap)refitRoll();
+        auto& x=h.moved;
+        for(size_t i=0;i<x.size();++i)x[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+        auto hit=[&](ExternalTorso& m,const ExternalTorso::Tri& f){
+            return !m.tree.empty()&&m.hit(0,f,h.bounds(x,f),14,scale);
+        };
+        std::vector<size_t> seeds;
+        for(size_t j=0;j<h.locks.size();++j)if(hit(h,h.locks[j]))seeds.push_back(j);
+        if constexpr(!Wrap){h.rawHits+=seeds.size();h.remainingHits+=seeds.size();}
+        if(seeds.size()>h.remainingHits)return;
+        const size_t prior=h.remainingHits-seeds.size();
+        if(seeds.empty()||(!rescue&&seeds.size()>180))return;
+        if(!checked&&!sleeves.tree.empty()){
+            for(size_t j=0;j<sleeves.samples.size();++j)
+                sleeves.points[j]=point(matrix(sleeves.samples[j].w),sleeves.samples[j].rest);
+            for(size_t j=sleeves.tree.size();j-->0;)sleeves.refit(j);
+        }
+        other.moved=torso.moved=x;
+        // Establish the outward direction from the live arm axes. Fade
+        // across adjacent triangles to avoid a kink at a fixed lock.
+        std::vector<std::pair<P,P>> axes;
+        for(auto& a:rollAxes)axes.push_back({point(skin[a.a],a.start),point(skin[a.b],a.end)});
+        const int width=rescue?4:primary?7:Swing?4:Local?6:5;
+        std::vector<unsigned char> ring(x.size(),width),seen(h.locks.size());
+        std::vector<size_t> patch,facesToCheck;
+        for(auto f:seeds)for(auto i:h.locks[f])if(ring[i]){
+            ring[i]=0;patch.push_back(i);
+        }
+        for(size_t j=0;j<patch.size();++j){
+            auto i=patch[j];
+            if(ring[i]+1<width)for(auto f:h.adjacent[i])for(auto v:h.locks[f])if(ring[v]==width){
+                ring[v]=ring[i]+1;patch.push_back(v);
+            }
+        }
+        float bound=0;
+        for(auto v:offset)bound=std::max(bound,dot(v,v));
+        for(auto i:patch)correction[i]=offset[i];
+        // The two follow-up passes can use a larger local motion budget for
+        // partial clearance. The normal projection and peak guards still apply.
+        const float allowance=(Swing?.044f:Local?.036f:Wrap?.032f:.008f)*scale;
+        const float targetBound=std::max(bound,allowance*allowance);
+        const float appliedLimit=(Swing?.038f:Wrap?.032f:.0135f)*scale;
+        std::vector<std::pair<size_t,size_t>> around;
+        for(auto e:edges)if(ring[e.first]<width||ring[e.second]<width)around.push_back(e);
+        std::vector<unsigned char> taken(x.size());
+        std::vector<size_t> island;
+        size_t budget=1600,released=0;
+        for(auto seed:patch){
+            if(taken[seed])continue;
+            island.clear();island.push_back(seed);taken[seed]=1;facesToCheck.clear();
+            std::vector<size_t> originalFaces;
+            size_t before=0,deep=0;float span=0;P axis{};
+            for(size_t j=0;j<island.size();++j){
+                auto i=island[j];
+                if(!ring[i]){
+                    float best=1e6f;P normal{};
+                    for(auto& [a,b]:axes){
+                        auto dir=sub(x[i],closest(x[i],a,b));auto d=dot(dir,dir);
+                        if(d<best){best=d;normal=dir;}
+                    }
+                    axis=add(axis,unit(normal));
+                }
+                for(auto f:h.adjacent[i])if(!seen[f]){
+                    seen[f]=1;facesToCheck.push_back(f);
+                    auto& tri=h.locks[f];float depth=0;
+                    size_t face=SIZE_MAX;
+                    if(h.hit(0,tri,h.bounds(x,tri),14,scale,&depth,&face)){
+                        ++before;deep+=depth>=.005f*scale;span+=depth;
+                    }
+                    if constexpr(Wrap)originalFaces.push_back(face);
+                    for(auto v:h.locks[f])if(ring[v]<width&&!taken[v]){taken[v]=1;island.push_back(v);}
+                }
+            }
+            if(!before||facesToCheck.size()>budget){for(auto i:island)taken[i]=2;continue;}
+            budget-=facesToCheck.size();
+            struct Limits {size_t flips{},stretch{},arms{},body{};float excess{};};
+            auto quality=[&]{
+                Limits q{};
+                for(auto f:facesToCheck){
+                    auto t=h.locks[f];
+                    auto n=[&](const auto& v){return cross(sub(v[t[1]],v[t[0]]),sub(v[t[2]],v[t[0]]));};
+                    auto orig=n(posed);
+                    q.flips+=dot(orig,orig)>1.e-12f&&dot(orig,n(x))<0;
+                    q.arms+=hit(other,t);q.body+=hit(torso,t);
+                }
+                for(auto [i,j]:around){
+                    if(rescue&&taken[i]!=1&&taken[j]!=1)continue;
+                    auto a=sub(posed[i],posed[j]),b=sub(x[i],x[j]);
+                    float length=std::sqrt(dot(a,a));if(length<.01f)continue;
+                    float now=std::sqrt(dot(b,b));
+                    q.stretch+=now>1.2f*length;q.excess=std::max(q.excess,now-length);
+                }
+                return q;
+            };
+            std::vector<unsigned char> connected;
+            if constexpr(Local){
+                // Reject an apparent improvement that jumps to a disconnected garment layer.
+                connected.resize(h.points.size());
+                for(auto f:originalFaces)if(f!=SIZE_MAX)for(auto k:h.shell[f])connected[k]=1;
+            }
+            auto base=quality();
+            // Main sleeve contacts may only be removed together with the roll
+            // contacts. Never accept a new main hit or an unaccounted overlap.
+            if(base.body||released>mainContacts||(base.arms&&(!Local||base.arms>mainContacts-released))){
+                for(auto i:island)taken[i]=2;
+                continue;
+            }
+            for(auto i:island)sums[i]=offset[i];
+            size_t least=before;
+            auto direction=unit(axis);
+            // Diffuse only the difference from the native pose. No frame
+            // history is carried across cuts, seeks or a change of cast.
+            if constexpr(!Wrap)for(auto i:island)x[i]=sub(point(blend[i],add(cloth[i].rest,correction[i])),posed[i]);
+            if constexpr(!Wrap)for(int iter=0;iter<3;++iter){
+                for(auto i:island){
+                    auto mean=P{};int total=0;
+                    for(auto f:h.adjacent[i])for(auto v:h.locks[f])if(v!=i){
+                        if(ring[v]<width)mean=add(mean,x[v]);
+                        ++total;
+                    }
+                    h.shift[i]=add(mul(x[i],.35f),mul(mean,.65f/std::max(1,total)));
+                }
+                for(auto i:island)x[i]=h.shift[i];
+            }
+            std::vector<std::pair<size_t,size_t>> local;
+            for(auto [i,j]:around)if(taken[i]==1||taken[j]==1)local.emplace_back(i,j);
+            // Each point uses its own closest segment. When the elbow bends,
+            // a single translation of an entire lock can miss the second arm segment.
+            struct Arc{P radial;float radius;};
+            std::vector<Arc> arc;
+            std::vector<P> starts,restored;
+            if constexpr(Swing)restored.resize(island.size());
+            if constexpr(Wrap){
+                arc.resize(island.size());
+                if constexpr(Local)starts.resize(island.size());
+                for(size_t j=0;j<island.size();++j){
+                    auto i=island[j];
+                    auto p=point(blend[i],add(cloth[i].rest,correction[i]));
+                    if constexpr(Local)starts[j]=p;
+                    if constexpr(Swing){
+                        // A temporary transfer of chest weight to the nearest native
+                        // rear chain. Both matrices include inverse bind. The delta
+                        // vanishes in the rest pose and never edits the skin buffer.
+                        auto w=transfer[i];auto rest=cloth[i].rest;
+                        if(w.hair>=0)restored[j]=mul(sub(point(skin[w.hair],rest),point(skin[w.spine],rest)),w.weight);
+                    }
+                    float best=1e6f;
+                    for(auto& [a,b]:axes){
+                        auto dir=sub(p,closest(p,a,b));auto d=dot(dir,dir);
+                        if(d<best){best=d;arc[j]={unit(dir),std::sqrt(d)};}
+                    }
+                }
+            }
+            if constexpr(Swing){
+                if(!primary&&std::none_of(restored.begin(),restored.end(),[](P p){return dot(p,p)>1.e-10f;})){
+                    for(auto i:island)taken[i]=2;
+                    continue;
+                }
+            }
+            P tangent{},back{},sheet{},crease{},side{};
+            bool bent=false;
+            if constexpr(Wrap){
+                P mid{};size_t total=0;
+                for(auto i:island)if(!ring[i]){back=add(back,col(blend[i],8));mid=add(mid,posed[i]);++total;}
+                mid=mul(mid,1.f/std::max<size_t>(1,total));
+                back=mul(unit(back),-1.f);
+                if constexpr(Local){
+                    // Estimate the dominant sheet normal from the actual skinned contacts.
+                    // Projecting twice avoids cancellation between opposite windings.
+                    P p=back;
+                    for(int iter=0;iter<2;++iter){
+                        P c{};
+                        for(size_t e=0;e<originalFaces.size();++e){
+                            if(originalFaces[e]==SIZE_MAX)continue;
+                            auto& f=h.locks[facesToCheck[e]];
+                            auto a=unit(cross(sub(x[f[1]],x[f[0]]),sub(x[f[2]],x[f[0]])));
+                            c=add(c,mul(a,dot(a,p)));
+                        }
+                        p=unit(c);
+                    }
+                    sheet=p;
+                    // Build a crease frame at the closest flexed native elbow.
+                    float best=.26f*.26f*scale*scale;
+                    for(size_t j=1;j<axes.size();++j){
+                        if(rollAxes[j-1].b!=rollAxes[j].a)continue;
+                        auto [a,e]=axes[j-1];auto [b,c]=axes[j];
+                        auto diff=sub(mid,e);auto dist=dot(diff,diff);
+                        if(dist>=best)continue;
+                        auto up=unit(sub(e,a)),down=unit(sub(c,b));
+                        if(dot(up,down)>.5f)continue;
+                        best=dist;bent=true;
+                        crease=unit(sub(up,down));side=unit(cross(up,down));
+                        if(dot(side,back)<0)side=mul(side,-1.f);
+                    }
+                }
+                float nearest=1.e9f;
+                for(auto& [a,b]:axes){
+                    auto v=sub(mid,closest(mid,a,b));
+                    if(dot(v,v)>=nearest)continue;
+                    nearest=dot(v,v);tangent=unit(cross(direction,sub(b,a)));
+                }
+            }
+            std::vector<float> edgeLimits;
+            std::vector<P> poseNormals;
+            if constexpr(Wrap){
+                edgeLimits.reserve(local.size());poseNormals.reserve(facesToCheck.size());
+                for(auto [i,j]:local){
+                    auto v=sub(posed[i],posed[j]);
+                    edgeLimits.push_back(std::sqrt(dot(v,v))+.00015f*scale);
+                }
+                for(auto f:facesToCheck){
+                    auto& t=h.locks[f];poseNormals.push_back(cross(sub(posed[t[1]],posed[t[0]]),sub(posed[t[2]],posed[t[0]])));
+                }
+            }
+            // Probe radial clearances first, then the tangent plane shared by
+            // the strand. A coherent slide can free a wide curl at the elbow.
+            constexpr float radii[]{.035f,.040f,.045f,.050f,.055f};
+            constexpr float planes[]{.035f,.045f,.050f};
+            constexpr std::array<std::pair<float,float>,10> steps{{
+                    {0.f,1.f},{0.f,0.f},{.006f,.5f},{.012f,.5f},{-.006f,.5f},{-.012f,.5f},
+                    {.005f,1.f},{.012f,1.f},{-.005f,1.f},{-.012f,1.f}}};
+            constexpr size_t limit=std::size(radii)+std::size(planes);
+            constexpr int lateral[]{-2,-2,-1,-1,0,1,1,2,2};
+            constexpr size_t trials=Swing?8:Local?32:Wrap?limit+std::size(lateral)+2:std::size(steps);
+            // A narrower patch separates nearby locks at crowded elbows.
+            // Keep the same face budget and try a short lift first.
+            for(size_t trial=0;trial<(rescue?14:primary?28:trials)&&least;++trial){
+                // Keep earlier successful moves. Only unresolved broad contacts
+                // near a flexed joint need additional directions in the crease frame.
+                if constexpr(Local&&!Swing)if(trial==22&&(!bent||least<before||before<10))break;
+                bool valid=true,extends=false;
+                P slide{};
+                if constexpr(Wrap&&!Local)if(trial>=limit){
+                    // Prefer a shorter move when both clear the same faces.
+                    constexpr float extent[]{.014f,.026f,.014f,.026f,.026f,.014f,.026f,.014f,.026f};
+                    auto probe=trial-limit;
+                    if(probe<std::size(lateral))slide=mul(unit(add(direction,mul(tangent,.65f*lateral[probe]))),extent[probe]*scale);
+                    // Back locks can be weighted to the spine, far outside the arm axis.
+                    else slide=mul(probe==std::size(lateral)?back:unit(add(back,direction)),.027f*scale);
+                }
+                for(size_t j=0;j<island.size();++j){
+                    auto i=island[j];offset[i]=correction[i];
+                    auto startPoint=Local?starts[j]:point(blend[i],add(cloth[i].rest,offset[i]));
+                    P delta{};
+                    if constexpr(!Wrap){
+                        auto [step,pull]=steps[trial];
+                        auto drift=sub(posed[i],startPoint);
+                        delta=add(mul(direction,step*scale),add(drift,mul(h.shift[i],pull)));
+                        auto size=std::sqrt(dot(delta,delta));
+                        delta=mul(delta,(1.f-.19f*ring[i])*std::min(1.f,.012f*scale/std::max(size,1.e-7f)));
+                    }else{
+                        auto [radial,radius]=arc[j];
+                        if constexpr(Swing){
+                            // Each axis gets both signs and two fractions of the
+                            // transferable weight. Use a wider fan on the main sleeve.
+                            P axisHint{};
+                            switch(trial/4){
+                                case 0:axisHint=sheet;break;
+                                case 1:axisHint=direction;break;
+                                case 2:axisHint=back;break;
+                                case 3:axisHint=tangent;break;
+                                case 4:axisHint=radial;break;
+                                case 5:axisHint=unit(add(back,direction));break;
+                                default:axisHint=unit(sub(direction,tangent));break;
+                            }
+                            float sign=trial%4<2?1.f:-1.f;
+                            float length=primary?(trial%2?.025f:.044f):.036f;
+                            auto native=mul(restored[j],trial%2?.16f:.06f);
+                            delta=add(native,mul(axisHint,sign*length*scale));
+                        }else if constexpr(Local){
+                            constexpr float lifts[]={.016f,.029f};
+                            constexpr float shortLifts[]={.008f,.027f};
+                            auto step=(rescue?shortLifts:lifts)[trial%2]*scale;
+                            P dir{};
+                            switch(trial/2){
+                                case 0:dir=sheet;break;
+                                case 1:dir=mul(sheet,-1.f);break;
+                                case 2:dir=back;break;
+                                case 3:dir=radial;break;
+                                case 4:dir=direction;break;
+                                case 5:dir=unit(add(radial,mul(direction,2.f)));break;
+                                case 6:dir=unit(add(direction,tangent));break;
+                                case 7:dir=unit(sub(direction,tangent));break;
+                                case 8:dir=tangent;break;
+                                case 9:dir=mul(tangent,-1.f);break;
+                                case 10:dir=unit(add(back,direction));break;
+                                case 11:dir=crease;break;
+                                case 12:dir=side;break;
+                                case 13:dir=unit(add(side,crease));break;
+                                case 14:dir=unit(sub(side,crease));break;
+                                default:dir=unit(add(back,crease));break;
+                            }
+                            delta=mul(dir,step);
+                        }else if(trial>=limit)delta=slide;
+                        else{
+                            bool curved=trial<std::size(radii);
+                            auto dir=curved?radial:direction;
+                            float projection=dot(radial,dir)*radius;
+                            float target=(curved?radii[trial]:planes[trial-std::size(radii)])*scale;
+                            if(curved){
+                                auto side=std::max(0.f,radius*radius-projection*projection);
+                                target=std::sqrt(std::max(0.f,target*target-side));
+                            }
+                            delta=mul(dir,std::clamp(target-projection,0.f,.030f*scale));
+                        }
+                        delta=mul(delta,1.f-(rescue?.24f:primary?.125f:Swing?.185f:Local?.145f:.19f)*ring[i]);
+                    }
+                    x[i]=add(startPoint,delta);
+                }
+                for(int pass=0;pass<(Local?10:Wrap?6:2);++pass)for(size_t e=0;e<local.size();++e){
+                    auto [i,j]=local[e];
+                    float cap;
+                    if constexpr(Wrap)cap=edgeLimits[e];
+                    else{auto from=sub(posed[j],posed[i]);cap=std::sqrt(dot(from,from))*1.08f+.0004f*scale;}
+                    auto to=sub(x[i],x[j]);float len=std::sqrt(dot(to,to));
+                    if(len<=cap)continue;
+                    auto diff=mul(to,(len-cap)/len);
+                    if(taken[i]==1)x[i]=sub(x[i],mul(diff,taken[j]==1?.5f:1.f));
+                    if(taken[j]==1)x[j]=add(x[j],mul(diff,taken[i]==1?.5f:1.f));
+                }
+                // Restore a small positive signed area on folded triangles by
+                // projecting along the gradient at each unpinned vertex.
+                if constexpr(Wrap)for(int pass=0;pass<2;++pass)for(size_t e=0;e<facesToCheck.size();++e){
+                    auto f=facesToCheck[e];
+                    auto& t=h.locks[f];auto a=t[0],b=t[1],c=t[2];
+                    auto n=poseNormals[e];
+                    float area=dot(n,n);if(area<1.e-12f)continue;
+                    float amount=.15f*area-dot(n,cross(sub(x[b],x[a]),sub(x[c],x[a])));
+                    if(amount<=0)continue;
+                    P grads[]{cross(sub(x[b],x[c]),n),cross(sub(x[c],x[a]),n),cross(sub(x[a],x[b]),n)};
+                    float denom=0;for(int corner=0;corner<3;++corner)if(taken[t[corner]]==1)denom+=dot(grads[corner],grads[corner]);
+                    if(denom<1.e-19f)continue;
+                    for(int corner=0;corner<3;++corner)if(taken[t[corner]]==1)x[t[corner]]=add(x[t[corner]],mul(grads[corner],amount/denom));
+                }
+                for(size_t idx=0;idx<island.size();++idx){
+                    auto i=island[idx];
+                    auto delta=sub(x[i],Local?starts[idx]:point(blend[i],add(cloth[i].rest,offset[i])));
+                    auto size=std::sqrt(dot(delta,delta));
+                    const float cap=(Swing?.037f:Wrap?.031f:.013f)*scale;
+                    if(size>cap)delta=mul(delta,cap/size);
+                    other.moved[i]=torso.moved[i]=x[i]=project(i,delta);
+                    auto applied=sub(offset[i],correction[i]);
+                    extends|=dot(offset[i],offset[i])>bound+1.e-9f;
+                    valid&=dot(offset[i],offset[i])<=targetBound+1.e-9f&&dot(applied,applied)<=appliedLimit*appliedLimit;
+                }
+                if(!valid)continue;
+                // A small reduction can still drag a shallow crossing
+                // into a deep one. Reject both kinds of trade.
+                size_t count=0,nextDeep=0,retained=0;
+                float nextSpan=0;
+                auto reject=[&]{
+                    if(count>=least||nextDeep>deep||nextSpan>span)return true;
+                    if constexpr(Swing){
+                        if(primary)return 5*count>3*before;
+                        // A large lock sliding across layers can expose more of
+                        // the original crossing even if the total count drops.
+                        return before>=24?5*count>2*before:2*count>before;
+                    }else if constexpr(Local){
+                        // A bent elbow can trap one broad sheet on two arm segments.
+                        // Allow partial clearance there only with the same depth,
+                        // connected surface and deformation guards as a full release.
+                        if(rescue)return 4*count>3*before;
+                        if(bent&&before>=10)return 5*count>3*before;
+                        return before>=24?20*count>9*before:2*count>before;
+                    }else return Wrap?5*count>2*before:2*count>=before;
+                };
+                for(size_t trialFace=0;trialFace<facesToCheck.size();++trialFace){
+                    auto f=facesToCheck[trialFace];size_t face=SIZE_MAX;
+                    auto& tri=h.locks[f];float depth=0;
+                    if(!h.hit(0,tri,h.bounds(x,tri),14,scale,&depth,&face))continue;
+                    if constexpr(Local){
+                        auto receiver=h.shell[face];
+                        if(!connected[receiver[0]]&&!connected[receiver[1]]&&!connected[receiver[2]]){count=least;break;}
+                    }
+                    if constexpr(Wrap){
+                        size_t old=originalFaces[trialFace];
+                        if(old!=SIZE_MAX)retained+=samePanel(h.shell[old],h.shell[face]);
+                    }
+                    nextDeep+=depth>=.005f*scale;nextSpan+=depth;
+                    ++count;
+                    if(reject())break;
+                }
+                // A partial slide can simply move the crossing to the outer
+                // layer of a coat. Require continuity on the sleeve surface.
+                if(reject()||(Local?(count*3>before&&!retained):Wrap?3*retained<count:count&&extends))continue;
+                auto q=quality();
+                if(q.arms||q.body||q.flips>base.flips||q.stretch>base.stretch||q.excess>std::max(base.excess,.0006f*scale))continue;
+                least=count;
+                for(auto i:island)sums[i]=offset[i];
+                if(!least)break;
+            }
+            for(auto i:island){
+                taken[i]=2;offset[i]=least<before?sums[i]:correction[i];
+                other.moved[i]=torso.moved[i]=x[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+            }
+            h.remainingHits-=before-least;
+            if constexpr(Local)if(least<before)released+=base.arms;
+        }
+        const size_t remaining=h.remainingHits-prior;
+        // Each rescue island already passed the local reduction, depth,
+        // continuity and deformation tests. An unrelated blocked island
+        // must not undo those improvements.
+        const bool accept=rescue||(Swing?remaining*3<=2*seeds.size():Wrap?remaining*4<=3*seeds.size():acceptRoll(seeds.size(),remaining));
+        // Commit both counters together. A failed patch restores its original offsets.
+        if constexpr(Local)if(accept)other.remainingHits-=released;
+        if(!accept){
+            h.remainingHits=prior+seeds.size();
+            for(auto i:patch){
+                offset[i]=correction[i];
+                other.moved[i]=torso.moved[i]=x[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+            }
+        }
+    }
+
+    // Solve against the posed twist and elbow surfaces, then constrain
+    // the displacement field to the topology of the original Swing pose.
+    template<class Project>
+    void separateSurface(size_t baseline,Project project){
+        auto& h=rollShell;
+        if(h.tree.empty()||h.remainingHits<=baseline)return;
+        // This is a second proposal for the same frame. Count the original
+        // intersections once, and report only the verified final geometry.
+        const auto raw=h.rawHits,remaining=h.remainingHits,contactsBefore=h.contacts;
+        auto saved=offset;
+        h.solve(*this,scale,project);
+        h.rawHits=raw;h.remainingHits=remaining;h.contacts=contactsBefore;
+        auto& x=h.moved;
+        std::vector<P> initial(x.size());
+        for(size_t i=0;i<x.size();++i)initial[i]=point(blend[i],add(cloth[i].rest,saved[i]));
+        auto normal=[](const auto& v,const ExternalTorso::Tri& t){
+            return cross(sub(v[t[1]],v[t[0]]),sub(v[t[2]],v[t[0]]));
+        };
+        struct Link {size_t a,b;float cap;};
+        struct Face {size_t index;P n;float area;};
+        std::vector<Link> links;
+        std::vector<Face> faces;
+        std::vector<unsigned char> ring(x.size(),5);
+        std::vector<size_t> patch;
+        for(size_t i=0;i<x.size();++i)if(offset[i]!=saved[i]){ring[i]=0;patch.push_back(i);}
+        for(size_t j=0;j<patch.size();++j){
+            auto i=patch[j];
+            if(ring[i]<4)for(auto f:h.adjacent[i])for(auto k:h.locks[f])
+                if(ring[k]==5){ring[k]=ring[i]+1;patch.push_back(k);}
+        }
+        if(patch.empty())return;
+        // Constrain both the contact and the transition to stationary hair.
+        for(auto [a,b]:edges)if(ring[a]<5||ring[b]<5){
+            auto u=sub(posed[a],posed[b]),v=sub(initial[a],initial[b]);
+            float len=std::sqrt(dot(u,u));
+            links.push_back({a,b,std::max(std::sqrt(dot(v,v)),len+std::min(.12f*len+.00015f*scale,.0015f*scale))});
+        }
+        for(size_t f=0;f<h.locks.size();++f){
+            auto& t=h.locks[f];
+            if(ring[t[0]]==5&&ring[t[1]]==5&&ring[t[2]]==5)continue;
+            auto n=normal(posed,t);
+            faces.push_back({f,n,std::min(.25f*dot(n,n),dot(n,normal(initial,t)))});
+        }
+        std::vector<unsigned char> pinned(x.size());
+        auto freeVertex=[&](size_t i){return ring[i]<5&&!pinned[i];};
+        auto relax=[&](int passes){
+            for(int pass=0;pass<passes;++pass){
+                for(auto [i,j,cap]:links){
+                    auto v=sub(x[i],x[j]);float l=dot(v,v);
+                    if(l<=cap*cap)continue;
+                    auto diff=mul(v,1.f-cap/std::sqrt(l));
+                    if(freeVertex(i))x[i]=sub(x[i],mul(diff,freeVertex(j)?.5f:1.f));
+                    if(freeVertex(j))x[j]=add(x[j],mul(diff,freeVertex(i)?.5f:1.f));
+                }
+                for(auto& [f,n,area]:faces){
+                    auto& t=h.locks[f];auto [a,b,c]=t;
+                    float amount=area-dot(n,normal(x,t));
+                    if(amount<=0)continue;
+                    P g[]{cross(sub(x[b],x[c]),n),cross(sub(x[c],x[a]),n),cross(sub(x[a],x[b]),n)};
+                    float d=0;for(int k=0;k<3;++k)if(freeVertex(t[k]))d+=dot(g[k],g[k]);
+                    if(d>1.e-20f)for(int k=0;k<3;++k)if(freeVertex(t[k]))x[t[k]]=add(x[t[k]],mul(g[k],amount/d));
+                }
+            }
+            for(auto i:patch){
+                offset[i]=saved[i];if(freeVertex(i))x[i]=project(i,sub(x[i],initial[i]));
+            }
+        };
+        relax(16);
+        // Only the helper surface may gain clearance. Back off locally
+        // at seams against the torso and the main sleeve, then recheck
+        // the transition back to the unchanged part of the lock.
+        torso.moved=sleeves.moved=x;
+        std::vector<unsigned char> backoff(x.size());
+        for(int pass=0;;++pass){
+            bool clean=true;
+            auto mark=[&](size_t i){
+                if(offset[i]!=saved[i]){backoff[i]=1;clean=false;}
+            };
+            for(auto [i,j,cap]:links){
+                auto v=sub(x[i],x[j]);auto u=sub(posed[i],posed[j]);
+                float len=std::sqrt(dot(u,u));float limit=std::max(cap,len>.01f?len*1.195f:len*1.3f+.0006f*scale);
+                if(dot(v,v)>limit*limit+1.e-9f){mark(i);mark(j);}
+            }
+            for(auto& [f,n,area]:faces){
+                auto& t=h.locks[f];
+                if(offset[t[0]]==saved[t[0]]&&offset[t[1]]==saved[t[1]]&&offset[t[2]]==saved[t[2]])continue;
+                auto b=h.bounds(x,t);
+                if(dot(n,normal(x,t))<std::min(area,.05f*dot(n,n))||
+                   (!torso.tree.empty()&&torso.hit(0,t,b,14,scale))||
+                   (!sleeves.tree.empty()&&sleeves.hit(0,t,b,14,scale)))
+                    for(auto i:t)mark(i);
+            }
+            if(clean)break;
+            if(pass==8){
+                // Roll back the connected moving region if the boundary
+                // cannot be reconciled. Disjoint corrections remain valid.
+                std::vector<size_t> blocked;
+                for(auto i:patch)if(backoff[i])blocked.push_back(i);
+                for(size_t j=0;j<blocked.size();++j)
+                    for(auto f:h.adjacent[blocked[j]])for(auto i:h.locks[f])
+                        if(!backoff[i]&&offset[i]!=saved[i]){backoff[i]=1;blocked.push_back(i);}
+                for(auto i:blocked)offset[i]=saved[i];
+                break;
+            }
+            for(auto i:patch)if(backoff[i]){
+                backoff[i]=0;
+                offset[i]=saved[i];pinned[i]=1;
+                x[i]=torso.moved[i]=sleeves.moved[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+            }
+            relax(10);torso.moved=sleeves.moved=x;
+        }
+        // Verify both count and penetration depth on the changed faces.
+        auto measure=[&]{
+            size_t count=0,deep=0;float depth=0;
+            for(const auto& face:faces){
+                const auto& t=h.locks[face.index];float d=0;
+                if(h.hit(0,t,h.bounds(x,t),14,scale,&d)){
+                    ++count;deep+=d>=.005f*scale;depth+=d;
+                }
+            }
+            return std::tuple{count,deep,depth};
+        };
+        for(auto i:patch)x[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+        auto [after,deep,depth]=measure();
+        x.swap(initial);
+        auto [before,oldDeep,oldDepth]=measure();
+        if(after<before&&before<=remaining-baseline&&deep<=oldDeep&&depth<=oldDepth){
+            x.swap(initial);h.remainingHits-=before-after;
+        }else offset.swap(saved);
+        torso.moved=sleeves.moved=x;
+    }
+
+    void solve(){
+        ++ticks;contacts=0;
+        auto initialDeep=remainingDeep;
+        auto initialRaw=rawDeep;
+        bool nearSleeve=false,checkedSleeve=false;
+        std::array<std::pair<P,P>,4> segments{};
+        for(size_t j=0;j<arms.size();++j){
+            auto& a=arms[j];segments[j]={point(skin[a.a],a.start),point(skin[a.b],a.end)};
+        }
+        auto contact=[&](P rest,P p,P& direction,bool checkSleeve=false){
+            float depth=0;
+            for(size_t j=0;j<arms.size();++j){
+                auto& a=arms[j];auto& [u,v]=segments[j];
+                auto radial=sub(p,closest(p,u,v));
+                float r2=dot(radial,radial);
+                // A loose sleeve reaches beyond the inner arm capsule.
+                // Use the existing closest-point sample as a broad phase.
+                // Only a real triangle crossing can move a lock.
+                if(checkSleeve&&!nearSleeve){
+                    float reach=rest[1]>shoulder+.255f*scale ? .16f*scale : a.radius+.045f*scale;
+                    nearSleeve=r2<reach*reach;
+                }
+                if(r2>=a.radius*a.radius)continue;
+                auto initial=sub(rest,closest(rest,a.start,a.end));
+                float radius=std::min(a.radius,std::sqrt(dot(initial,initial)));
+                float dist=std::sqrt(r2);
+                if(radius-dist>depth){
+                    depth=radius-dist;
+                    // Avoid flipping a vertex sharply as the bone crosses it.
+                    direction=mul(radial,1/std::max(dist,.006f*scale));
+                }
+            }
+            return depth;
+        };
+        for(size_t i=0;i<cloth.size();++i){
+            auto& v=cloth[i];blend[i]=matrix(v.w);posed[i]=point(blend[i],v.rest);
+            P dir{};float depth=contact(v.rest,posed[i],dir,true);
+            rawDeep+=depth>.005f*scale;
+            correction[i]=mul(dir,std::min(.020f*scale,depth));
+        }
+        // Distribute displacement over neighboring triangles, including UV seams.
+        for(int pass=0;pass<2;++pass){
+            std::fill(sums.begin(),sums.end(),P{});
+            for(auto [x,y]:edges){sums[x]=add(sums[x],correction[y]);sums[y]=add(sums[y],correction[x]);}
+            for(size_t i=0;i<cloth.size();++i)if(degree[i])
+                correction[i]=add(mul(correction[i],.64f),mul(sums[i],.36f/degree[i]));
+        }
+        for(size_t i=0;i<cloth.size();++i){
+            auto& v=cloth[i];P dir{};
+            // Diffusion must not pull the interior of a lock back through
+            // an arm. Project residual depth with a soft core near the axis.
+            auto displacement=correction[i];
+            float residual=contact(v.rest,add(posed[i],displacement),dir);
+            if(residual>.002f*scale)
+                displacement=add(displacement,mul(dir,.86f*(residual-.002f*scale)));
+            correction[i]=displacement;
+        }
+        // Relax only newly stretched edges. Prefer moving the free endpoint,
+        // keeping the contact on the outside of the arm where possible.
+        for(int pass=0;pass<3;++pass)for(auto [x,y]:edges){
+            if(correction[x]==correction[y])continue;
+            auto edge=sub(posed[y],posed[x]);
+            auto moved=add(edge,sub(correction[y],correction[x]));
+            float length=std::sqrt(dot(moved,moved));
+            float limit=1.095f*std::sqrt(dot(edge,edge))+.0007f*scale;
+            if(length<=limit)continue;
+            auto diff=mul(moved,(length-limit)/length);
+            float l=dot(correction[x],correction[x]),r=dot(correction[y],correction[y]);
+            float share=.15f+.7f*r/(l+r+1.e-12f);
+            correction[x]=add(correction[x],mul(diff,share));
+            correction[y]=sub(correction[y],mul(diff,1-share));
+        }
+        for(size_t i=0;i<cloth.size();++i){
+            auto& v=cloth[i];P dir{};
+            auto displacement=correction[i];
+            float residual=contact(v.rest,add(posed[i],displacement),dir);
+            for(int step=0;step<3&&residual>.003f*scale;++step){
+                displacement=add(displacement,mul(dir,.92f*(residual-.0025f*scale)));
+                residual=contact(v.rest,add(posed[i],displacement),dir);
+            }
+            auto delta=inverseVector(blend[i],displacement);
+            float length=std::sqrt(dot(delta,delta));
+            float bound=.032f*scale*std::clamp((shoulder+.300f*scale-v.rest[1])/(.045f*scale),0.f,1.f);
+            if(length>bound){delta=mul(delta,bound/length);++limited;}
+            auto before=contact(v.rest,posed[i],dir);
+            auto after=contact(v.rest,point(blend[i],add(v.rest,delta)),dir);
+            if(!std::isfinite(length)||after>before+.0001f){delta={};after=before;}
+            if(after>.005f*scale){
+                auto candidate=delta;
+                for(int j=0;j<12&&after>.004f*scale;++j){
+                    P n{};
+                    auto& m=blend[i];
+                    float gap=contact(v.rest,point(m,add(v.rest,candidate)),n);
+                    if(gap<=.003f*scale)break;
+                    P grad{dot(col(m,0),n),dot(col(m,4),n),dot(col(m,8),n)};
+                    candidate=add(candidate,mul(grad,(gap-.003f*scale)/std::max(1.e-6f,dot(grad,grad))));
+                    float size=std::sqrt(dot(candidate,candidate));
+                    if(!std::isfinite(size))break;
+                    if(size>bound)candidate=mul(candidate,bound/size);
+                    float d=contact(v.rest,point(m,add(v.rest,candidate)),n);
+                    if(d<after){delta=candidate;after=d;}
+                }
+                // Near a capsule axis the gradient is ill-conditioned.
+                // Keep the same bind-space radius and try other directions.
+                if(after>.005f*scale){
+                    for(int j=0;j<27;++j){
+                        if(j==13)continue;
+                        auto axis=unit({float(j%3-1),float(j/3%3-1),float(j/9-1)});
+                        candidate=mul(axis,bound);
+                        float d=contact(v.rest,point(blend[i],add(v.rest,candidate)),dir);
+                        if(d<after){delta=candidate;after=d;}
+                    }
+                }
+            }
+            offset[i]=delta;
+            if(dot(delta,delta)>1.e-12f){++contacts;peak=std::max(peak,std::sqrt(dot(delta,delta)));}
+            remainingDeep+=after>.005f*scale;
+            improved+=before>after+.001f;
+            ++tested;
+        }
+        auto project=[&](size_t i,P correction){
+            auto& v=cloth[i];auto& m=blend[i];
+            auto p=point(m,add(v.rest,offset[i]));
+            auto delta=add(offset[i],inverseVector(m,correction));
+            float size=std::sqrt(dot(delta,delta));
+            if(!std::isfinite(size))return p;
+            // A thick coat can already consume most of the normal motion
+            // budget in bind pose. Only a verified overlap earns more room.
+            float limit=ExternalTorso::patchLimit*scale+(rearClearance.empty()?0.f:rearClearance[i]*.75f);
+            if(size>limit)delta=mul(delta,limit/size);
+            auto q=point(m,add(v.rest,delta));P dir{};
+            float allowed=std::max(.003f*scale,contact(v.rest,p,dir));
+            float intrusion=contact(v.rest,q,dir);
+            if(intrusion>allowed){
+                delta=add(delta,inverseVector(m,mul(dir,intrusion-allowed+.0001f*scale)));
+                size=std::sqrt(dot(delta,delta));
+                if(!std::isfinite(size)||size>limit)return p;
+                q=point(m,add(v.rest,delta));
+                if(contact(v.rest,q,dir)>allowed)return p;
+            }
+            offset[i]=delta;
+            return q;
+        };
+        for(size_t i=0;i<rearClearance.size();++i)if(rearClearance[i]>0)project(i,mul(col(blend[i],8),-rearClearance[i]));
+        auto previous=torso.remainingHits,initialSleeve=sleeves.remainingHits;
+        torso.solve(*this,scale,project);
+        // A raised arm can reach the crown where the capsule correction
+        // fades. Also check near misses along the lifted arm. Never
+        // trade an arm contact for a new torso intersection.
+        if((nearSleeve||rawDeep>initialRaw||remainingDeep>initialDeep)&&!sleeves.tree.empty()){
+            auto saved=offset;
+            auto raw=sleeves.rawHits,left=sleeves.remainingHits;
+            checkedSleeve=true;
+            sleeves.solve(*this,scale,project);
+            auto count=torso.crossings(*this,scale);
+            if(count>torso.remainingHits-previous){
+                // A sleeve pressing one lock into the body must not cancel
+                // a valid release elsewhere. Back off only the offending
+                // neighbourhood, then verify both surfaces before accepting.
+                size_t initial=sleeves.rawHits-raw;
+                size_t best=initial;
+                auto original=torso.remainingHits-previous;
+                auto remaining=original;
+                for(int step=0;step<6&&count>original;++step){
+                    for(auto& t:torso.locks){
+                        if(!torso.hit(0,t,torso.bounds(torso.moved,t),14,scale))continue;
+                        for(auto id:t)offset[id]=saved[id];
+                    }
+                    count=torso.crossings(*this,scale);
+                }
+                if(count<=original){
+                    auto hits=sleeves.crossings(*this,scale);
+                    if(hits<best){best=hits;remaining=count;saved=offset;}
+                }
+                offset=std::move(saved);
+                torso.remainingHits=previous+remaining;
+                sleeves.remainingHits=left+best;
+            }else torso.remainingHits=previous+count;
+            remainingDeep=initialDeep;
+            for(size_t i=0;i<cloth.size();++i){
+                P dir{};
+                auto x=point(blend[i],add(cloth[i].rest,offset[i]));
+                remainingDeep+=contact(cloth[i].rest,x,dir)>.005f*scale;
+            }
+        }
+        if(checkedSleeve&&(torso.remainingHits>previous||sleeves.remainingHits>initialSleeve))
+            relaxResidual(previous,initialSleeve,project);
+        auto baseline=rollShell.remainingHits;
+        releaseRoll(project,checkedSleeve);
+        auto residual=[&]{return rollShell.remainingHits>baseline&&rollShell.remainingHits-baseline<=180;};
+        auto mainHits=[&]{return checkedSleeve?sleeves.remainingHits-initialSleeve:0;};
+        if(residual())releaseRoll<true>(project,true);
+        if(residual())releaseRoll<true,true>(project,true,mainHits());
+        if(!transfer.empty()&&residual())releaseRoll<true,true,true>(project,true,mainHits());
+        if(rollShell.remainingHits>baseline)
+            releaseRoll<true,true>(project,checkedSleeve,mainHits(),false,true);
+        if(checkedSleeve&&sleeves.remainingHits>initialSleeve)
+            relaxResidual<true>(previous,initialSleeve,project);
+        // Retry residual main-sleeve patches using the same guarded transfer.
+        if(checkedSleeve&&!transfer.empty()&&sleeves.remainingHits>initialSleeve&&
+           sleeves.remainingHits-initialSleeve<=180)
+            releaseRoll<true,true,true>(project,true,0,true);
+        separateSurface(baseline,project);
+        for(auto d:offset)peak=std::max(peak,std::sqrt(dot(d,d)));
+    }
+};
+}

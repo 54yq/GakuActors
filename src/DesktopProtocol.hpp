@@ -69,6 +69,30 @@ inline bool Vector(const Json& j,const char* key,float* values,int count,float l
     if(!j.contains(key)||!j[key].is_array()||j[key].size()!=static_cast<size_t>(count))return false;
     for(int i=0;i<count;++i){if(!j[key][i].is_number())return false;double v=j[key][i].get<double>();if(!std::isfinite(v)||v<low||v>high)return false;values[i]=static_cast<float>(v);}return true;
 }
+inline bool WearFields(const Json& j,Command& command,bool outfit=false){
+    if(!IntField(j,"wear_mask",command.wearMask)||command.wearMask<(outfit?16:1)||command.wearMask>(outfit?223:15)||(command.wearMask&32)||
+       !j.contains("external_id")||!j["external_id"].is_string())return false;
+    auto section=[&](const char* field,int bit,std::string& id){
+        id=j.value(field,std::string{});
+        return (command.wearMask&bit)?!id.empty()&&id.size()<=64&&
+            id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==id.npos:id.empty();
+    };
+    if(!section("face_card",64,command.faceCard)||!section("hair_card",128,command.hairCard))return false;
+    if(j.contains("accessory_cards")&&!j["accessory_cards"].is_null()){
+        auto& cards=j["accessory_cards"];
+        if(!cards.is_array()||cards.size()!=4)return false;
+        for(int i=0;i<4;i++){
+            if(!cards[i].is_string())return false;
+            auto& id=command.accessoryCards[i]=cards[i].get<std::string>();
+            if(bool(command.wearMask&(1<<i))!=!id.empty()||id.size()>64||
+               id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=id.npos)return false;
+        }
+    }
+    if(j.contains("headPermille")&&(!IntField(j,"headPermille",command.headSize)||command.headSize<750||command.headSize>1300))return false;
+    command.externalId=j["external_id"].get<std::string>();
+    return !command.externalId.empty()&&command.externalId.size()<=64&&
+        command.externalId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==std::string::npos;
+}
 inline bool Decode(const std::string& bytes,const UiSnapshot& snapshot,Command& command) noexcept {
     try {
         if(bytes.empty()||bytes.size()>kMaxRequestBytes)return false;
@@ -100,7 +124,37 @@ inline bool Decode(const std::string& bytes,const UiSnapshot& snapshot,Command& 
             Preset p;p.id="part:"+kind+":"+id;p.character=part->character;
             if(kind=="body")p.body=id;else p.head=id;
             command={Action::LoadThumbnail,std::move(p)};
-        } else if(action=="spawn"||action=="delete_preset"||action=="load_thumbnail") {
+        } else if(action=="wear"||action=="wear_outfit"||action=="take_off"){
+            command={action=="take_off"?Action::TakeOff:Action::Wear,{}};
+            if(!IntField(j,"instance",command.instance)||!command.instance||
+               !IntField(j,"scene",command.actorScene)||!command.actorScene||
+               !j.contains("unique")||!j["unique"].is_string())return false;
+            command.actorUnique=j["unique"].get<std::string>();
+            if(command.actorUnique.empty()||!TextValid(command.actorUnique,256))return false;
+            if(action!="take_off"&&!WearFields(j,command,action=="wear_outfit"))return false;
+        } else if(action=="spawn_outfit"){
+            int reference{};
+            if(!IntField(j,"instance",reference)||!reference)return false;
+            auto id=j.at("preset_id").get<std::string>();
+            Preset p;
+            if(id=="catalog-outfit"){
+                auto body=FindPart(snapshot.catalog.bodies,j.at("body").get<std::string>());
+                auto head=FindPart(snapshot.catalog.heads,j.at("head").get<std::string>());
+                if(!body||!head||body->character!=head->character)return false;
+                p.id=id;p.name=body->name;p.body=body->id;p.head=head->id;p.character=body->character;
+                std::string error;if(!ValidatePreset(p,error))return false;
+            }else{
+                for(auto& existing:snapshot.presets)if(existing.id==id)p=existing;
+                if(p.id.empty())for(auto& existing:snapshot.catalog.defaults)if(existing.id==id)p=existing;
+                if(p.id.empty())return false;
+            }
+            if(j.contains("headPermille")&&(!IntField(j,"headPermille",p.headPermille)||p.headPermille<750||p.headPermille>1300))return false;
+            command={Action::Spawn,p,reference};
+            int mask{};
+            if(!IntField(j,"wear_mask",mask))return false;
+            if(mask&&!WearFields(j,command,mask>=16))return false;
+            if(!mask&&!j.value("external_id","").empty())return false;
+        } else if(action=="spawn"||action=="spawn_wearing"||action=="spawn_external"||action=="delete_preset"||action=="load_thumbnail") {
             if(!j.contains("preset_id")||!j["preset_id"].is_string())return false;
             const auto id=j["preset_id"].get<std::string>();if(!TextValid(id,96))return false;
             const Preset* match=nullptr;
@@ -110,6 +164,13 @@ inline bool Decode(const std::string& bytes,const UiSnapshot& snapshot,Command& 
             if(action=="delete_preset")command={Action::DeletePreset,*match};
             else if(action=="load_thumbnail")command={Action::LoadThumbnail,*match};
             else {int reference{};if(!IntField(j,"instance",reference)||!reference)return false;command={Action::Spawn,*match,reference};}
+            if(action=="spawn_wearing"&&!WearFields(j,command))return false;
+            if(action=="spawn_external"){
+                if(!j.contains("external_id")||!j["external_id"].is_string())return false;
+                auto externalKey=j["external_id"].get<std::string>();
+                if(externalKey.empty()||externalKey.size()>64||externalKey.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)return false;
+                command.externalId=externalKey;
+            }
         } else if(action=="remove"||action=="move") {
             int instance{};if(!IntField(j,"instance",instance)||!instance)return false;
             command={action=="remove"?Action::Remove:Action::Move,{},instance};

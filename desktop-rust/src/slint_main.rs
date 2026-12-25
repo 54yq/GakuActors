@@ -2,6 +2,11 @@
 #[rustfmt::skip]
 #[path="main.rs"] #[allow(dead_code)] mod legacy;
 mod slint_ui;
+mod external;
+mod wardrobe;
+mod outfit;
+mod inline_preview;
+mod single_instance;
 #[cfg(test)]
 mod desktop_visual_checks;
 mod offline_catalog;
@@ -17,7 +22,7 @@ mod music_window;
 mod resource_library;
 mod version_check;
 use slint_ui::*;
-use slint::{ComponentHandle,ModelRc,VecModel,SharedString,Image,SharedPixelBuffer,Rgba8Pixel};
+use slint::{ComponentHandle,Model,ModelRc,VecModel,SharedString,Image,SharedPixelBuffer,Rgba8Pixel};
 use serde_json::{json,Value};
 use std::{rc::Rc,cell::RefCell,collections::{BTreeMap,HashMap,HashSet,VecDeque},sync::{mpsc,Arc,Mutex},time::{Duration,Instant}};
 
@@ -30,6 +35,86 @@ fn rows(v:&Value,k:&str)->Vec<Value>{v[k].as_array().cloned().unwrap_or_default(
 fn flag(v:&Value,k:&str)->bool{v[k].as_bool().unwrap_or(false)}
 // Canonical display is [-180, 180); the plugin accepts equivalent 0–360°.
 fn signed_yaw(value:f64)->f64 {(value+180.0).rem_euclid(360.0)-180.0}
+#[cfg(test)] mod actor_identity_tests {
+    use super::{reference_labels, resolve_actor_identity, ActorIdentity};
+    use serde_json::json;
+
+    #[test]
+    fn resolves_live_controller_prefix_asset_and_preset_names() {
+        let chars = vec![
+            json!({"id": "ssmk", "name": "紫云清夏"}),
+            json!({"id": "hski", "name": "花海咲季"}),
+            json!({"id": "hkne", "name": "冰渡香名江"}),
+            json!({"id": "fktn", "name": "藤田琴音"}),
+        ];
+        let presets = vec![
+            json!({"id": "custom-1", "character": "ssmk", "name": "紫云清夏 · 自定义"}),
+        ];
+
+        assert_eq!(
+            resolve_actor_identity(&json!({"name": "ssmk | CampusActorController(Clone)"}), &chars, &presets),
+            ActorIdentity {
+                char_id: "ssmk".into(),
+                display_name: "紫云清夏".into(),
+                object_name: "ssmk | CampusActorController(Clone)".into(),
+            }
+        );
+        assert_eq!(
+            resolve_actor_identity(&json!({"name": "hkne | CampusActorController"}), &chars, &presets),
+            ActorIdentity {
+                char_id: "hkne".into(),
+                display_name: "冰渡香名江".into(),
+                object_name: "hkne | CampusActorController".into(),
+            }
+        );
+        assert_eq!(
+            resolve_actor_identity(&json!({"name": "CampusActorController(Clone)", "bodyAsset": "mdl_chr_hski-cstm-0001_body"}), &chars, &presets),
+            ActorIdentity {
+                char_id: "hski".into(),
+                display_name: "花海咲季".into(),
+                object_name: "CampusActorController(Clone)".into(),
+            }
+        );
+        assert_eq!(
+            resolve_actor_identity(&json!({"name": "Actor_01", "preset": "custom-1"}), &chars, &presets),
+            ActorIdentity {
+                char_id: "ssmk".into(),
+                display_name: "紫云清夏".into(),
+                object_name: "Actor_01".into(),
+            }
+        );
+        assert_eq!(
+            resolve_actor_identity(&json!({"name": "藤田琴音"}), &chars, &presets),
+            ActorIdentity {
+                char_id: "fktn".into(),
+                display_name: "藤田琴音".into(),
+                object_name: String::new(),
+            }
+        );
+        assert_eq!(
+            resolve_actor_identity(&json!({"name": "星夜歌姬 PMX"}), &chars, &presets),
+            ActorIdentity {
+                char_id: String::new(),
+                display_name: "星夜歌姬 PMX".into(),
+                object_name: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn disambiguates_duplicate_actor_reference_labels_only_when_needed() {
+        let ids = vec![
+            ActorIdentity { char_id: "hski".into(), display_name: "花海咲季".into(), object_name: "hski | A".into() },
+            ActorIdentity { char_id: "ssmk".into(), display_name: "紫云清夏".into(), object_name: "ssmk | B".into() },
+            ActorIdentity { char_id: "hski".into(), display_name: "花海咲季".into(), object_name: "hski | C".into() },
+        ];
+        assert_eq!(
+            reference_labels(&ids),
+            vec!["与 #01 花海咲季 同位置", "与 紫云清夏 同位置", "与 #03 花海咲季 同位置"]
+        );
+    }
+}
+
 #[cfg(test)] mod yaw_tests {
     #[test] fn signed_yaw_wraps_and_preserves_equivalent_rotations(){
         for (input,expected) in [(0.0,0.0),(90.0,90.0),(270.0,-90.0),(180.0,-180.0),(-181.0,179.0),(360.0,0.0),(540.0,-180.0)] {assert!((super::signed_yaw(input)-expected).abs()<1e-9);}
@@ -39,7 +124,88 @@ fn catalog_notice(value:&str)->String{if value.contains("not found master db fil
 fn actor_visibility<'a>(resources: &'a [Value], actor: &Value) -> Option<&'a Value> {
     resources.iter().find(|resource| resource["kind"] == 0 && resource["owner"] == actor["instance"])
 }
-fn stage_markers(actors: &[Value], selection: &str) -> Vec<StageMarker> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActorIdentity {
+    char_id: String,
+    display_name: String,
+    object_name: String,
+}
+
+fn asset_character_id(asset: &str) -> Option<&str> {
+    let trimmed = asset.trim();
+    if trimmed.is_empty() { return None; }
+    let stripped = trimmed
+        .strip_prefix("mdl_chr_")
+        .or_else(|| trimmed.strip_prefix("chr_"))
+        .unwrap_or(trimmed);
+    let candidate = stripped.split(['-', '_', '|', ' ']).next().unwrap_or("").trim();
+    if candidate.is_empty() { None } else { Some(candidate) }
+}
+
+fn find_character<'a>(chars: &'a [Value], token: &str) -> Option<&'a Value> {
+    let t = token.trim();
+    if t.is_empty() { return None; }
+    chars.iter().find(|c| s(c, "id").eq_ignore_ascii_case(t) || s(c, "name") == t)
+}
+
+fn resolve_actor_identity(actor: &Value, chars: &[Value], presets: &[Value]) -> ActorIdentity {
+    let raw_name = s(actor, "name").trim();
+    let mut matched: Option<&Value> = None;
+    let explicit = s(actor, "character");
+    if !explicit.is_empty() {
+        matched = find_character(chars, explicit);
+    }
+    if matched.is_none() {
+        let preset_id = s(actor, "preset");
+        if !preset_id.is_empty() {
+            if let Some(p) = presets.iter().find(|p| s(p, "id") == preset_id) {
+                matched = find_character(chars, s(p, "character"));
+            }
+        }
+    }
+    if matched.is_none() && !raw_name.is_empty() {
+        matched = find_character(chars, raw_name);
+    }
+    if matched.is_none() {
+        if let Some((prefix, _)) = raw_name.split_once('|') {
+            matched = find_character(chars, prefix)
+                .or_else(|| asset_character_id(prefix).and_then(|id| find_character(chars, id)));
+        }
+    }
+    if matched.is_none() {
+        for field in ["bodyAsset", "faceAsset", "hairAsset"] {
+            if let Some(c) = asset_character_id(s(actor, field)).and_then(|id| find_character(chars, id)) {
+                matched = Some(c);
+                break;
+            }
+        }
+    }
+    if let Some(c) = matched {
+        let char_id = s(c, "id").to_owned();
+        let char_name = s(c, "name").trim();
+        let display_name = if !char_name.is_empty() { char_name.to_owned() } else { raw_name.to_owned() };
+        let object_name = if !raw_name.is_empty() && raw_name != display_name { raw_name.to_owned() } else { String::new() };
+        ActorIdentity { char_id, display_name, object_name }
+    } else {
+        ActorIdentity { char_id: String::new(), display_name: raw_name.to_owned(), object_name: String::new() }
+    }
+}
+
+fn reference_labels(identities: &[ActorIdentity]) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for id in identities {
+        *counts.entry(id.display_name.as_str()).or_insert(0) += 1;
+    }
+    identities.iter().enumerate().map(|(i, id)| {
+        if counts.get(id.display_name.as_str()).copied().unwrap_or(0) > 1 {
+            format!("与 #{:02} {} 同位置", i + 1, id.display_name)
+        } else {
+            format!("与 {} 同位置", id.display_name)
+        }
+    }).collect()
+}
+
+fn stage_markers(actors: &[Value], identities: &[ActorIdentity], selection: &str) -> Vec<StageMarker> {
     fn coordinate(actor: &Value, axis: usize) -> Option<f64> {
         actor["position"][axis].as_f64().filter(|v| v.is_finite())
     }
@@ -47,7 +213,7 @@ fn stage_markers(actors: &[Value], selection: &str) -> Vec<StageMarker> {
     let limit = positioned.iter().fold(2.5_f64, |limit, (_,x,z)| limit.max(x.abs()).max(z.abs()));
     positioned.into_iter().map(|((i,actor),x,z)| {
         let id=key(actor);
-        let name=s(actor,"name");
+        let name=identities.get(i).map(|x| x.display_name.as_str()).unwrap_or_else(|| s(actor,"name"));
         StageMarker {
             key:id.clone().into(), name:name.into(),
             label:format!("{:02}", i+1).into(),
@@ -353,6 +519,7 @@ struct State {
     tree_rows:Vec<scene_tree::TreeRow>,collapsed:HashSet<String>,notes:BTreeMap<String,String>,notes_path:Option<std::path::PathBuf>,notes_error:bool,yaw_dirty:bool,
     part_people:Vec<(String,String)>,part_filter:[String;2],
     scan_progress:String,
+    cards:external::CardHistory,
     pages:[usize;3],catalog_scan:bool,game_configured:bool,reference:i64,confirm:Option<Value>,undo:Option<Value>,save:Option<(Value,Instant)>,message:String,pose_dirty:bool,reset:Option<(i64,u64)>,reset_yaw:Option<(i64,u64)>,
     version_tx:Option<mpsc::Sender<(bool,version_check::VersionOutcome)>>,version_checking:bool,release_url:String,
 }
@@ -432,7 +599,7 @@ impl State {
         let id=s(v,"id");let k=if kind=="preset"{format!("preset:{id}")}else{format!("part:{kind}:{id}")};
         let request=if kind=="preset"{json!({"version":1,"action":"load_thumbnail","preset_id":id})}else{json!({"version":1,"action":"load_part_thumbnail","kind":kind,"part_id":id})};let k=self.image_key(&k,&request);self.request(k.clone(),request);
         let p=self.cache.get(&k).cloned().unwrap_or_default();let body=if kind=="head"{p.head.clone()}else{p.body.clone()};
-        Entry{key:id.into(),label:s(v,"name").into(),detail:if kind=="preset"{if flag(v,"builtin"){"系统预设".into()}else{"自定义预设".into()}}else{
+        Entry{key:id.into(),label:s(v,"name").into(),tags:if kind=="preset"{if flag(v,"builtin"){"内置".into()}else{"自定义".into()}}else{"".into()},detail:if kind=="preset"{if flag(v,"builtin"){"系统预设".into()}else{"自定义预设".into()}}else{
             let tag=if flag(v,"missing_model"){"缺少模型"}else if v["downloaded"]==true{"已下载"}else if v["downloaded"]==false{"未下载"}else{""};
             format!("{} {}",s(v,"id"),tag).into()
         },selected:id==selected,body_ready:body.size().width>0,head_ready:p.head.size().width>0,body,head:p.head,..Default::default()}
@@ -530,21 +697,34 @@ impl State {
         ui.set_character_count(chars.len().min(i32::MAX as usize) as i32);
         ui.set_character_name(chars.iter().find(|v| s(v,"id")==self.character).map(|v| s(v,"name")).unwrap_or_default().into());
         ui.set_scene_name(s(&self.snapshot,"active_scene_name").into());
-        let counts=people_catalog::counts(&self.snapshot);let query=ui.get_search().to_lowercase();let presets:Vec<_>=rows(&self.snapshot,"presets").into_iter().filter(|v|s(v,"character")==self.character).collect();
+        let counts=people_catalog::counts(&self.snapshot);let query=ui.get_search().to_lowercase();let all_presets:Vec<_>=rows(&self.snapshot,"presets").into_iter().filter(|v|s(v,"character")==self.character).collect();
         ui.set_portrait_only(chars.iter().any(|v|s(v,"id")==self.character&&v["portrait_only"]==true));
         let portraits = self.portraits.as_ref().unwrap();
         let directory:Vec<Entry>=chars.iter().filter(|v|s(v,"name").to_lowercase().contains(&query)||s(v,"id").contains(&query)).map(|v|Entry{head:portraits.get(s(v,"id")).cloned().unwrap_or_default(),head_ready:portraits.contains_key(s(v,"id")),key:s(v,"id").into(),label:s(v,"name").into(),detail:{let empty=people_catalog::Counts::default();let c=counts.get(s(v,"id")).unwrap_or(&empty);format!("身体 {} · 头部组合 {}\n脸部 {} · 发型 {}",c.bodies,c.heads,c.faces,c.hairs).into()},body_count:counts.get(s(v,"id")).map_or(0,|c|c.bodies.min(i32::MAX as usize) as i32),head_count:counts.get(s(v,"id")).map_or(0,|c|c.heads.min(i32::MAX as usize) as i32),face_count:counts.get(s(v,"id")).map_or(0,|c|c.faces.min(i32::MAX as usize) as i32),hair_count:counts.get(s(v,"id")).map_or(0,|c|c.hairs.min(i32::MAX as usize) as i32),selected:s(v,"id")==self.character,..Default::default()}).collect();
         let index=directory.iter().position(|e|e.selected);
         ui.set_directory_index(index.map_or(-1,|i|i as i32));
         ui.set_characters(model(directory));
+        let page=ui.get_page();
+        let preset_filter=if page==0 {ui.get_preset_filter()} else {0};
+        let preset_query=if page==0 {ui.get_preset_search().trim().to_lowercase()} else {String::new()};
+        let presets:Vec<_>=all_presets.iter().filter(|v|{
+            let kind_ok=match preset_filter {1=>flag(v,"builtin"),2=>!flag(v,"builtin"),_=>true};
+            let text_ok=preset_query.is_empty()
+                || s(v,"name").to_lowercase().contains(&preset_query)
+                || s(v,"id").to_lowercase().contains(&preset_query)
+                || s(v,"body").to_lowercase().contains(&preset_query)
+                || s(v,"head").to_lowercase().contains(&preset_query);
+            kind_ok && text_ok
+        }).cloned().collect();
         if !presets.iter().any(|v|s(v,"id")==self.preset){self.preset=presets.first().map(|v|s(v,"id").to_owned()).unwrap_or_default();}
-        ui.set_body_placeholder("暂无图片".into());ui.set_head_placeholder("暂无图片".into());let page=ui.get_page();let current=presets.iter().find(|v|s(v,"id")==self.preset).cloned();let mut pictures=Pictures::default();
+        ui.set_body_placeholder("暂无图片".into());ui.set_head_placeholder("暂无图片".into());let current=presets.iter().find(|v|s(v,"id")==self.preset).cloned();let mut pictures=Pictures::default();
         ui.set_can_undo(self.undo.as_ref().is_some_and(|p|!rows(&self.snapshot,"presets").iter().any(|v|s(v,"id")==s(p,"id")))&&flag(&self.snapshot,"writable"));
-        ui.set_selection("".into());ui.set_detail("".into());ui.set_can_delete(false);ui.set_can_hide(false);ui.set_actor_owned(false);ui.set_pose_supported(false);
-        if page==0 {
+        ui.set_selection("".into());ui.set_actor_selection("".into());ui.set_actor_object_name("".into());ui.set_detail("".into());ui.set_can_delete(false);ui.set_can_hide(false);ui.set_actor_owned(false);ui.set_pose_supported(false);
+        if page==0 || page==5 {
             let xs=self.paged(&presets,0);let selected=self.preset.clone();ui.set_presets(model(xs.iter().map(|v|self.entry(v,"preset",&selected)).collect()));
             ui.set_preset_pager(self.pager(presets.len(),0).into());
             ui.set_preset_count(presets.len() as i32);
+            ui.set_preset_total(all_presets.len() as i32);
             ui.set_builtin_preset(current.as_ref().is_some_and(|p|flag(p,"builtin")));
             ui.set_preset_paged(presets.len()>PAGE);
             if let Some(p)=current {let req=json!({"version":1,"action":"load_thumbnail","preset_id":self.preset});let k=self.image_key(&format!("preset:{}",self.preset),&req);self.request(k.clone(),req);pictures=self.cache.get(&k).cloned().unwrap_or_default();ui.set_selection(s(&p,"name").into());let detail=if !s(&p,"bodyAsset").is_empty(){format!("身体：{}\n脸部：{}\n头发：{}",s(&p,"bodyAsset"),s(&p,"faceAsset"),s(&p,"hairAsset"))}else if !s(&p,"factory").is_empty(){format!("人物模型：{}",s(&p,"name"))}else{format!("{}\n{}",
@@ -552,7 +732,27 @@ impl State {
                     preset_part_detail(&self.snapshot,"heads","头部",s(&p,"head")))};let size=p["headPermille"].as_i64().unwrap_or(1000);
                 ui.set_detail(if size==1000{detail}else{format!("{detail}\n头部大小 {:.1}%",size as f32/10.0)}.into());ui.set_can_delete(!flag(&p,"builtin")&&flag(&self.snapshot,"writable"));}
         }
-        let actors=rows(&self.snapshot,"actors");ui.set_references(strings(actors.iter().map(|v|format!("与 {} 同位置",s(v,"name"))).collect()));let ri=actors.iter().position(|a|a["instance"].as_i64()==Some(self.reference)).or(if actors.is_empty(){None}else{Some(0)});self.reference=ri.and_then(|i|actors[i]["instance"].as_i64()).unwrap_or(0);ui.set_reference_index(ri.map(|i|i as i32).unwrap_or(-1));
+        let all_snapshot_presets=rows(&self.snapshot,"presets");
+        let actors=rows(&self.snapshot,"actors");
+        let actor_identities:Vec<ActorIdentity>=actors.iter().map(|a| resolve_actor_identity(a,&chars,&all_snapshot_presets)).collect();
+        ui.set_references(strings(reference_labels(&actor_identities)));let ri=actors.iter().position(|a|a["instance"].as_i64()==Some(self.reference)).or(if actors.is_empty(){None}else{Some(0)});self.reference=ri.and_then(|i|actors[i]["instance"].as_i64()).unwrap_or(0);ui.set_reference_index(ri.map(|i|i as i32).unwrap_or(-1));
+        if page==5 {
+            ui.set_ext_presets(strings(all_snapshot_presets.iter().map(|p|s(p,"name").to_owned()).collect()));
+            let carrier_idx=all_snapshot_presets.iter().position(|p|s(p,"id")==self.preset)
+                .or_else(||(!all_snapshot_presets.is_empty()).then_some(0));
+            if let Some(i)=carrier_idx {
+                if self.preset.is_empty() {
+                    self.preset=s(&all_snapshot_presets[i],"id").to_owned();
+                    self.character=s(&all_snapshot_presets[i],"character").to_owned();
+                }
+                ui.set_ext_preset(i as i32);
+                ui.set_ext_carrier_name(s(&all_snapshot_presets[i],"name").into());
+            } else {
+                ui.set_ext_preset(-1);
+                ui.set_ext_carrier_name("".into());
+            }
+        }
+
         if page==4 {
             if ui.get_raw_mode(){self.raw_choices(ui);}
             let bodies=self.part_rows(ui,"bodies");let heads=self.part_rows(ui,"heads");
@@ -594,23 +794,35 @@ impl State {
                 }
                 ui.set_detail(details.into());valid};ui.set_save_ready(self.tx.is_some()&&flag(&self.snapshot,"writable")&&valid&&self.save.is_none());
         }
-        if (1..=2).contains(&page){let query=ui.get_resource_search().to_lowercase();
+        if matches!(page, 0 | 1 | 2 | 5) {
+            let query=ui.get_resource_search().to_lowercase();
             let resources=rows(&self.snapshot,"scene_resources");
+            if !actors.iter().any(|v|key(v)==self.actor){self.actor=actors.first().map(key).unwrap_or_default();}
             ui.set_actor_count(actors.len().min(i32::MAX as usize) as i32);
             let actor_no=actors.iter().position(|v|key(v)==self.actor);
             ui.set_actor_number(actor_no.map(|i|format!("{:02}",i+1)).unwrap_or_default().into());
-            ui.set_actors(model(actors.iter().enumerate().filter(|(_,v)|s(v,"name").to_lowercase().contains(&query)).map(|(i,v)| {
-                let name=s(v,"name");
+            ui.set_actors(model(actors.iter().enumerate().filter(|(i,_)| {
+                let id=&actor_identities[*i];
+                query.is_empty()
+                    || id.display_name.to_lowercase().contains(&query)
+                    || id.object_name.to_lowercase().contains(&query)
+                    || id.char_id.to_lowercase().contains(&query)
+            }).map(|(i,v)| {
+                let id=&actor_identities[i];
                 let visibility=actor_visibility(&resources,v);
-                let who=s(v,"character");
-                let who=if who.is_empty() {chars.iter().find(|c|s(c,"name")==name).map_or("",|c|s(c,"id"))} else {who};
-                let portrait=self.portraits.as_ref().and_then(|images|images.get(who));
+                let portrait=self.portraits.as_ref().and_then(|images|images.get(id.char_id.as_str()));
+                let origin=if flag(v,"owned"){"新增"}else{"原有"};
+                let detail=if id.object_name.is_empty() {
+                    if flag(v,"owned"){"本插件新增".to_owned()}else{"场景原有人物".to_owned()}
+                } else {
+                    format!("{origin} · {}", id.object_name)
+                };
                 Entry {
                     key:key(v).into(),
-                    label:name.into(),
+                    label:id.display_name.clone().into(),
                     avatar:format!("{:02}",i+1).into(),
                     head:portrait.cloned().unwrap_or_default(),head_ready:portrait.is_some(),
-                    detail:if flag(v,"owned"){"本插件新增".into()}else{"场景原有人物".into()},
+                    detail:detail.into(),
                     selected:key(v)==self.actor,
                     hidden:visibility.is_some_and(|resource|flag(resource,"hidden")),
                     hidden_known:visibility.is_some(),
@@ -642,9 +854,41 @@ impl State {
                 ui.set_note_writable(!self.notes_error&&self.notes_path.is_some()&&workspace.detail.note_writable);
                 self.tree_rows=workspace.rows;
             }
-            if page == 1 {ui.set_stage_markers(model(stage_markers(&actors,&self.actor)));}
-            if page==1 {if let Some(a)=self.actor_value(){ui.set_selection(s(&a,"name").into());ui.set_actor_owned(flag(&a,"owned"));ui.set_pose_supported(flag(&a,"pose_supported"));ui.set_actor_body(s(&a,"bodyAsset").into());ui.set_actor_face(s(&a,"faceAsset").into());ui.set_actor_hair(s(&a,"hairAsset").into());let visibility=actor_visibility(&resources,&a);ui.set_actor_hidden(visibility.is_some_and(|resource|flag(resource,"hidden")));ui.set_can_hide(ready&&flag(&self.snapshot,"resource_enabled")&&visibility.is_some_and(|resource|!flag(resource,"locked")));if self.pose_dirty {let p=&a["position"];let target=[ui.get_x_value().parse::<f32>().unwrap_or(0.0),ui.get_y_value().parse::<f32>().unwrap_or(0.0),ui.get_z_value().parse::<f32>().unwrap_or(0.0)];if (0..3).all(|i|p[i].as_f64().is_some_and(|v|(v-target[i] as f64).abs()<0.02)){self.pose_dirty=false;}}if !self.pose_dirty{self.position(ui,&a);}if let Some((id,rev))=self.reset_yaw {if self.snapshot["pose_reset_yaw_actor"].as_i64()==Some(id)&&self.snapshot["pose_reset_yaw_revision"].as_u64().unwrap_or(0)>rev {if let Some(y)=self.snapshot["pose_reset_yaw"].as_f64(){let y=signed_yaw(y);ui.set_yaw_pos(y as f32);ui.set_yaw_value(format!("{y:.1}").into());self.yaw_dirty=true;}self.reset_yaw=None;}}if let Some(y)=a["yaw"].as_f64(){if self.yaw_dirty&&signed_yaw(y-ui.get_yaw_pos() as f64).abs()<0.25{self.yaw_dirty=false;}if !self.yaw_dirty{let y=signed_yaw(y);ui.set_yaw_pos(y as f32);ui.set_yaw_value(format!("{y:.1}").into());}}if let Some((id,rev))=self.reset{if self.snapshot["pose_reset_actor"].as_i64()==Some(id)&&self.snapshot["pose_reset_revision"].as_u64().unwrap_or(0)>rev {self.position(ui,&a);self.pose_dirty=false;self.reset=None;}}}}
-
+            if matches!(page, 0 | 1 | 5) {
+                ui.set_stage_markers(model(stage_markers(&actors,&actor_identities,&self.actor)));
+                if let Some((idx,a))=actors.iter().enumerate().find(|(_,v)|key(v)==self.actor){
+                    let id=&actor_identities[idx];
+                    ui.set_actor_selection(id.display_name.clone().into());
+                    ui.set_actor_object_name(id.object_name.clone().into());
+                    ui.set_actor_owned(flag(a,"owned"));
+                    ui.set_pose_supported(flag(a,"pose_supported"));
+                    ui.set_actor_body(s(a,"bodyAsset").into());
+                    ui.set_actor_face(s(a,"faceAsset").into());
+                    ui.set_actor_hair(s(a,"hairAsset").into());
+                    let visibility=actor_visibility(&resources,a);
+                    ui.set_actor_hidden(visibility.is_some_and(|resource|flag(resource,"hidden")));
+                    ui.set_can_hide(ready&&flag(&self.snapshot,"resource_enabled")&&visibility.is_some_and(|resource|!flag(resource,"locked")));
+                    if self.pose_dirty {
+                        let p=&a["position"];
+                        let target=[ui.get_x_value().parse::<f32>().unwrap_or(0.0),ui.get_y_value().parse::<f32>().unwrap_or(0.0),ui.get_z_value().parse::<f32>().unwrap_or(0.0)];
+                        if (0..3).all(|i|p[i].as_f64().is_some_and(|v|(v-target[i] as f64).abs()<0.02)){self.pose_dirty=false;}
+                    }
+                    if !self.pose_dirty{self.position(ui,a);}
+                    if let Some((id,rev))=self.reset_yaw {
+                        if self.snapshot["pose_reset_yaw_actor"].as_i64()==Some(id)&&self.snapshot["pose_reset_yaw_revision"].as_u64().unwrap_or(0)>rev {
+                            if let Some(y)=self.snapshot["pose_reset_yaw"].as_f64(){let y=signed_yaw(y);ui.set_yaw_pos(y as f32);ui.set_yaw_value(format!("{y:.1}").into());self.yaw_dirty=true;}
+                            self.reset_yaw=None;
+                        }
+                    }
+                    if let Some(y)=a["yaw"].as_f64(){
+                        if self.yaw_dirty&&signed_yaw(y-ui.get_yaw_pos() as f64).abs()<0.25{self.yaw_dirty=false;}
+                        if !self.yaw_dirty{let y=signed_yaw(y);ui.set_yaw_pos(y as f32);ui.set_yaw_value(format!("{y:.1}").into());}
+                    }
+                    if let Some((id,rev))=self.reset{
+                        if self.snapshot["pose_reset_actor"].as_i64()==Some(id)&&self.snapshot["pose_reset_revision"].as_u64().unwrap_or(0)>rev {self.position(ui,a);self.pose_dirty=false;self.reset=None;}
+                    }
+                }
+            }
         }
         ui.set_selected_body_ready(pictures.body.size().width>0);ui.set_selected_head_ready(pictures.head.size().width>0);ui.set_selected_body(pictures.body);ui.set_selected_head(pictures.head);
         // Replace queued work in one step so previous pages cannot delay this page.
@@ -702,8 +946,24 @@ impl State {
             self.reset_head(ui);
         }
         self.message.clear();match action {
-            "nav"=>{let page=arg.parse().unwrap_or(0);let page=match page{0..=2|4=>page,3=>2,_=>0};ui.set_page(page);self.pose_dirty=false;},
-            "character"=>{self.character=arg.into();self.preset.clear();self.pages=[0;3];},"preset"=>self.preset=arg.into(),
+            "nav"=>{
+                ui.set_tools_menu(false);
+                let requested=arg.parse().unwrap_or(0);
+                if requested==1 {
+                    ui.set_page(0);
+                    ui.set_scene_dock_open(true);
+                    ui.set_inspector_tab(1);
+                } else {
+                    let page=match requested{0|2|4=>requested,3=>2,_=>0};
+                    ui.set_page(page);
+                    if page==0 { ui.set_map_large(false); ui.set_inspector_tab(0); }
+                }
+                self.pose_dirty=false;
+            },
+            "character"=>{self.character=arg.into();self.preset.clear();self.pages=[0;3];ui.set_preset_filter(0);ui.set_preset_search("".into());ui.set_inspector_tab(0);ui.set_map_large(false);},
+            "preset"=>{self.preset=arg.into();ui.set_inspector_tab(0);},
+            "preset-filter"=>{self.pages[0]=0;},
+            "clear-preset-filter"=>{ui.set_preset_filter(0);ui.set_preset_search("".into());self.pages[0]=0;},
             "body-person" | "head-person" => {
                 let (index, selected) = if action == "body-person" {
                     (0, ui.get_body_person_index())
@@ -744,7 +1004,7 @@ impl State {
                     }
                 }
                 self.body=arg.into();
-            },"head"=>self.head=arg.into(),"actor"=>{self.actor=arg.into();self.pose_dirty=false;self.yaw_dirty=false;ui.set_yaw_value("未读取".into());ui.set_yaw_pos(0.0);},"resource"=>{self.resource=arg.into();let note=self.tree_rows.iter().find(|r|r.key==self.resource).map(|r|r.note.clone()).unwrap_or_default();ui.set_resource_note(note.into());},
+            },"head"=>self.head=arg.into(),"actor"=>{self.actor=arg.into();self.pose_dirty=false;self.yaw_dirty=false;ui.set_yaw_value("未读取".into());ui.set_yaw_pos(0.0);ui.set_inspector_tab(1);ui.set_scene_dock_open(true);},"use-as-reference"=>{if let Some(a)=self.actor_value(){self.reference=a["instance"].as_i64().unwrap_or(0);ui.set_inspector_tab(0);let id=resolve_actor_identity(&a,&rows(&self.snapshot,"characters"),&rows(&self.snapshot,"presets"));self.message=format!("已将“{}”设为入场参考位置",id.display_name);}},"resource"=>{self.resource=arg.into();let note=self.tree_rows.iter().find(|r|r.key==self.resource).map(|r|r.note.clone()).unwrap_or_default();ui.set_resource_note(note.into());},
             "tree-toggle"=>{let group=matches!(arg,"fixed-structure"|"fixed-background"|"fixed-lighting");let collapse=if group{Some(arg.to_owned())}else{self.tree_rows.iter().find(|r|r.key==arg).map(|r|r.collapse_key.clone())};if let Some(k)=collapse{if !self.collapsed.remove(&k){self.collapsed.insert(k);}}},
             "save-note"=>{if !self.notes_error {if let (Some(path),Some(note_key),Some(tx))=(self.notes_path.clone(),self.tree_rows.iter().find(|r|r.key==self.resource).and_then(|r|r.note_key.clone()),self.tx.as_ref()){let note=ui.get_resource_note().trim().to_owned();if !scene_tree::valid_note(&note){self.message="备注过长或包含控制字符。".into();}else{let mut updated=self.notes.clone();if note.is_empty(){updated.remove(&note_key);}else{updated.insert(note_key,note);}if tx.try_send(Work::SaveNotes(path,updated.clone())).is_ok(){self.notes=updated;self.message="正在保存备注…".into();}else{self.message="操作队列忙，请稍后重试。".into();}}}}},
             "new"|"edit"=>{self.pages=[0;3];self.part_filter=Default::default();self.edit_id.clear();self.body.clear();self.head.clear();ui.set_preset_name("".into());ui.set_raw_mode(false);ui.set_cross(false);ui.set_body_index(-1);ui.set_face_index(-1);ui.set_hair_index(-1);self.raw_choices(ui);
@@ -774,7 +1034,142 @@ impl State {
             "live-pause"=>self.send(json!({"action":"live_pause","enabled":!flag(&self.snapshot,"live_pause_owned")})),
             "reference"=>{self.reference=rows(&self.snapshot,"actors").get(ui.get_reference_index().max(0) as usize).and_then(|a|a["instance"].as_i64()).unwrap_or(0);},
             "zoom"=>{let i=if arg=="head"{ui.get_selected_head()}else{ui.get_selected_body()};if i.size().width>0{ui.set_zoom_image(i);ui.set_zoom_title(if arg=="head"{"头部模型系统预览".into()}else{"身体服装系统预览".into()});ui.set_zoom_open(true);}},
-            "spawn"=>{if let Some(a)=rows(&self.snapshot,"actors").get(ui.get_reference_index().max(0) as usize){self.send(json!({"action":"spawn","preset_id":self.preset,"instance":a["instance"]}));}},
+            "external"=>{ui.set_page(5);ui.set_ext_import_menu(false);ui.set_ext_carrier_open(false);self.pose_dirty=false;},
+            "ext-source"=>{
+                let src=arg.parse::<i32>().unwrap_or(0).clamp(0,2);
+                ui.set_ext_source(src);
+                ui.set_pmx_view(src==2);
+                ui.set_ext_group(0);
+                ui.set_ext_query("".into());
+                ui.set_ext_feedback("".into());
+                external::load(ui,"");
+            },
+            "ext-person"=>{
+                ui.set_ext_person_key(arg.into());
+                ui.set_ext_index(0);
+                ui.set_ext_feedback("".into());
+                external::load(ui,"");
+            },
+            "ext-card"=>{
+                let idx=arg.parse::<usize>().unwrap_or(0);
+                let items=ui.get_external_models();
+                if idx<items.row_count(){
+                    for i in 0..items.row_count(){
+                        if let Some(mut row)=items.row_data(i){
+                            let want=i==idx;
+                            if row.selected!=want{row.selected=want;items.set_row_data(i,row);}
+                        }
+                    }
+                    ui.set_ext_index(idx as i32);
+                    ui.set_ext_face(false);
+                    ui.set_ext_more(false);
+                    if let Some(row)=items.row_data(idx){ui.set_pmx_view(row.is_pmx);}
+                }
+            },
+            "ext-mode"|"ext-refresh"|"ext-filter"|"ext-page"=>{
+                if action=="ext-mode" {
+                    let src=if arg=="pmx"{2}else if arg=="fbx"{1}else{0};
+                    ui.set_ext_source(src);ui.set_pmx_view(src==2);ui.set_ext_group(0);ui.set_ext_query("".into());
+                }
+                ui.set_ext_feedback("".into());
+                ui.set_ext_start(if action=="ext-page"{(ui.get_ext_start()+arg.parse::<i32>().unwrap_or(0)).max(0)}else{0});
+                external::load(ui,"");
+            },
+            "ext-preset"=>if let Some(p)=rows(&self.snapshot,"presets").get(ui.get_ext_preset() as usize) {
+                self.character=s(p,"character").into();self.preset=s(p,"id").into();self.pages=[0;3];
+                ui.set_ext_carrier_open(false);
+            },
+            "external-import"=>external::import(ui),
+            "ext-import-fbx"=>{ui.set_ext_import_menu(false);external::import_kind(ui,false);},
+            "ext-import-pmx"=>{ui.set_ext_import_menu(false);external::import_kind(ui,true);},
+            "card-delete"|"card-confirm"|"card-cancel"|"card-undo"=>self.cards.action(ui,action),
+            "wear-changed"=>wardrobe::update_wear(ui),
+            "outfit-zoom"|"wear-zoom"=>{
+                let img=if action=="wear-zoom"{ui.get_wear_picture()}else{ui.get_tryon_picture()};
+                if img.size().width>0{
+                    ui.set_zoom_image(img);
+                    ui.set_zoom_title(if action=="wear-zoom"{"来源模型 · 配饰示例"}else if ui.get_tryon_frames().row_count()==16{"拼装预览"}else{"来源造型示例"}.into());
+                    ui.set_zoom_open(true);
+                }
+            },
+            "outfit-complete"|"outfit-original"|"outfit-sync"=>wardrobe::action(ui,action,arg),
+            "outfit-open"=>{
+                ui.set_ext_import_menu(false);
+                ui.set_inline_head(false);
+                ui.set_mix_data(json!({"characters":self.snapshot["characters"],"presets":self.snapshot["presets"],
+                    "heads":self.snapshot["heads"],"bodies":self.snapshot["bodies"],
+                    "native_char":self.character,"native_preset":self.preset}).to_string().into());
+                wardrobe::action(ui,action,arg);
+            },
+            "cross-parts"=>outfit::change_scope(ui),
+            "mix-base"=>{ui.set_mix_full(false);ui.set_inline_head(false);outfit::select_base(ui);},
+            "mix-kind"=>outfit::switch_kind(ui,arg=="native"),
+            "mix-tryon-native"=>{ui.set_inline_head(false);outfit::tryon_native(ui);},
+            "mix-accessory"=>outfit::pick_accessory(ui,arg),
+            "mix-delete"=>ui.set_mix_status(outfit::delete(ui).err().unwrap_or_else(||"预设已删除，当前穿搭已保留".into()).into()),
+            "preview-mode"=>ui.set_preview_cpu(arg=="cpu"),
+            "mix-original"=>{
+                if ui.get_wear_mode(){ui.set_mix_donor(0);outfit::donor(ui);ui.set_mix_face(0);ui.set_mix_hair(0);ui.set_mix_body(0);ui.set_mix_size(1000)}
+                else if !ui.get_mix_full(){wardrobe::action(ui,"outfit-original","")}
+            },
+            "mix-donor"=>outfit::donor(ui),
+            "mix-head"=>outfit::select_head(ui),
+            "mix-choice"|"mix-size"=>{},
+            "mix-save"=>ui.set_mix_status(outfit::save(ui).err().unwrap_or_else(||"已保存搭配".into()).into()),
+            "mix-restore"=>ui.set_mix_status(outfit::restore(ui).err().unwrap_or_else(||"已恢复搭配".into()).into()),
+            "mix-window"=>if let Some(req)=outfit::request(ui){wardrobe::orbit(ui,req)},
+            "mix-spawn"=>if let Some(a)=rows(&self.snapshot,"actors").get(ui.get_reference_index() as usize){
+                let presets=rows(&self.snapshot,"presets");
+                let carrier=if self.preset.is_empty(){presets.first().map(|p|s(p,"id")).unwrap_or("")}else{&self.preset};
+                if !arg.is_empty() && (!ui.get_can_spawn() || arg!=json!([a["instance"],carrier]).to_string()){
+                    ui.set_mix_status("场景或参考人物已变化，请重新载入".into());
+                }else if let Some(cmd)=outfit::spawn(ui,&a["instance"],carrier){
+                    ui.set_scene_dock_open(true);
+                    self.send(cmd);
+                    ui.set_outfit_open(false);
+
+                }else if !carrier.is_empty() && ui.get_outfit_ready() && !ui.get_wear_mode() && !ui.get_mix_full() && arg.is_empty(){
+                    wardrobe::compose_and_load(ui,&a["instance"],carrier);
+                }else{ui.set_mix_status("请确认已选齐部件和原生参考预设。".into())}
+            }else{ui.set_mix_status("请先选择场景参考人物".into())},
+            "orbit-native"=>if let Some(p)=rows(&self.snapshot,"presets").get(ui.get_ext_preset() as usize){
+                match legacy::music::game_root(){
+                    Ok(game)=>wardrobe::orbit(ui,json!({"native":p,"game":game,"mask":wardrobe::wear_mask(ui),"card":ui.get_wear_source().as_str()})),
+                    Err(_)=>ui.set_orbit_status("请先配置游戏目录".into())
+                }
+            },
+            "orbit-start"|"tryon-start"|"tryon-clear"|"outfit-person"|"outfit-preset"|"outfit-pick"|"outfit-build"=>wardrobe::action(ui,action,arg),
+            "toggle-wings"|"toggle-stand"=>external::toggle_attachment(ui,arg,action=="toggle-wings"),
+            "wear"|"take-off"=>{
+                if let Some(a)=rows(&self.snapshot,"actors").get(ui.get_reference_index() as usize){
+                    let req=if action=="wear"&&ui.get_wear_mode(){outfit::request(ui).unwrap_or_default()}else{Value::Null};
+                    self.send(json!({"action":if action!="wear"{"take_off"}else if outfit::mask(ui)>=16{"wear_outfit"}else{"wear"},
+                        "external_id":req["card"].as_str().unwrap_or(arg),"accessory_cards":req["accessory_cards"],"face_card":s(&req,"face_card"),"hair_card":s(&req,"hair_card"),
+                        "headPermille":if req.is_null(){1000}else{ui.get_mix_size()},"wear_mask":outfit::mask(ui),"instance":a["instance"],
+                        "scene":a["scene"],"unique":a["unique"]}));
+                    ui.set_outfit_open(false);
+                }
+            },
+            "spawn-wearing"=>{
+                let mask=wardrobe::wear_mask(ui);
+                if mask!=0 && !self.preset.is_empty() && !arg.is_empty(){
+                    if let Some(a)=rows(&self.snapshot,"actors").get(ui.get_reference_index() as usize){
+                        self.send(json!({"action":"spawn_wearing","external_id":arg,"wear_mask":mask,"preset_id":self.preset,"instance":a["instance"]}));
+                        ui.set_outfit_open(false);
+                    }
+                }
+            },
+            "external-spawn"=>{
+                let presets=rows(&self.snapshot,"presets");
+                let carrier=if self.preset.is_empty(){presets.first().map(|p|s(p,"id")).unwrap_or("")}else{&self.preset};
+                if !carrier.is_empty() && ui.get_reference_index()>=0 {
+                    if let Some(a)=rows(&self.snapshot,"actors").get(ui.get_reference_index() as usize){
+                        ui.set_scene_dock_open(true);
+                        self.send(json!({"action":"spawn_external","external_id":arg,"preset_id":carrier,"instance":a["instance"]}));
+                    }
+                }else{self.message="请先确认人物目录已读取并选择参考站位".into();}
+            },
+            "spawn"=>{if let Some(a)=rows(&self.snapshot,"actors").get(ui.get_reference_index().max(0) as usize){ui.set_scene_dock_open(true);self.send(json!({"action":"spawn","preset_id":self.preset,"instance":a["instance"]}));}},
             "slider-move"=>{self.pose_dirty=true;let mut values=[ui.get_x_value().parse::<f32>().unwrap_or(0.0),ui.get_y_value().parse::<f32>().unwrap_or(0.0),ui.get_z_value().parse::<f32>().unwrap_or(0.0)];match arg{"x"=>values[0]=ui.get_x_pos(),"y"=>values[1]=ui.get_y_pos(),"z"=>values[2]=ui.get_z_pos(),_=>{}}ui.set_x_value(format!("{:.2}",values[0]).into());ui.set_y_value(format!("{:.2}",values[1]).into());ui.set_z_value(format!("{:.2}",values[2]).into());if let Some(a)=self.actor_value(){self.send(json!({"action":"move","instance":a["instance"],"position":values}));}},
             "slider-yaw"=>{self.yaw_dirty=true;let value=ui.get_yaw_pos();ui.set_yaw_value(format!("{value:.1}").into());if let Some(a)=self.actor_value(){self.send(json!({"action":"set_yaw","instance":a["instance"],"degrees":f64::from(value).rem_euclid(360.0)}));}},
             "slider-yaw-end"=>{},
@@ -789,7 +1184,7 @@ impl State {
             "color-off"=>self.send(json!({"action":"camera_color","enabled":false,"color":[0,1,0,1]})),
             "color"=>{let rgb:Option<Vec<f64>>=[ui.get_red_value(),ui.get_green_value(),ui.get_blue_value()].iter().map(|x|x.parse::<f64>().ok().filter(|v|v.is_finite()&&(0.0..=1.0).contains(v))).collect();if let Some(mut rgb)=rgb{rgb.push(1.0);self.send(json!({"action":"camera_color","enabled":action=="color","color":rgb}));}else{self.message="RGB 请输入 0 到 1 的数值。".into();}},
             "delete"=>{if let Some(p)=rows(&self.snapshot,"presets").into_iter().find(|v|s(v,"id")==self.preset&&!flag(v,"builtin")){self.undo=Some(p.clone());self.confirm=Some(json!({"action":"delete_preset","preset_id":self.preset}));ui.set_confirmation(format!("删除预设“{}”？场景中已加入的人物不会被移除。",s(&p,"name")).into());}},
-            "remove"=>{if let Some(a)=self.actor_value().filter(|a|flag(a,"owned")){self.confirm=Some(json!({"action":"remove","instance":a["instance"]}));ui.set_confirmation(format!("从场景移除“{}”？",s(&a,"name")).into());}},
+            "remove"=>{if let Some(a)=self.actor_value().filter(|a|flag(a,"owned")){let id=resolve_actor_identity(&a,&rows(&self.snapshot,"characters"),&rows(&self.snapshot,"presets"));self.confirm=Some(json!({"action":"remove","instance":a["instance"]}));ui.set_confirmation(format!("从场景移除“{}”？",id.display_name).into());}},
             "cancel"=>{self.confirm=None;ui.set_confirmation("".into());},"confirm"=>{if let Some(v)=self.confirm.take(){self.send(v);}ui.set_confirmation("".into());},
             "retry"=>{self.cache.clear();self.lru.clear();self.picture_retry.clear();},
             "save"=>self.save_preset(ui),
@@ -860,6 +1255,7 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
     slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
     music_window::platform::configure_font_fallback();
     let ui=Manager::new()?;
+    external::load(&ui,"");
     ui.set_desktop_version(env!("CARGO_PKG_VERSION").into());
     // Check the offline resource library in a separate process; network failure
     // and exporter work must never block the desktop or the game pipe.
@@ -885,10 +1281,25 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
     std::thread::spawn(move||worker(client,rx,events_tx,worker_pictures));
     let notes_path=legacy::music::game_root().ok().map(|p|p.join("GakuLoader/Configs/gakuactors/scene-notes.json"));
     let (notes,notes_error)=match notes_path.as_ref().map(|p|scene_tree::load_notes(p)){Some(Ok(v))=>(v,false),Some(Err(_))=>(BTreeMap::new(),true),None=>(BTreeMap::new(),true)};
-    let state=Rc::new(RefCell::new(State{measure_ticket:0,scan_progress:String::new(),latest_notice:None,snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),portraits:None,list_icons:legacy::music::game_root().ok().as_deref().map(legacy::icons::Cache::load).unwrap_or_default(),picture_queue,visible_pictures:VecDeque::new(),picture_retry:HashMap::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,part_people:Vec::new(),part_filter:Default::default(),pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
+    let state=Rc::new(RefCell::new(State{measure_ticket:0,scan_progress:String::new(),latest_notice:None,snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),portraits:None,list_icons:legacy::music::game_root().ok().as_deref().map(legacy::icons::Cache::load).unwrap_or_default(),picture_queue,visible_pictures:VecDeque::new(),picture_retry:HashMap::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,part_people:Vec::new(),part_filter:Default::default(),pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,cards:Default::default(),confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
     let library=Rc::new(RefCell::new(resource_library::Library::new()));
     let weak=ui.as_weak();let lib=library.clone();ui.on_library_action(move|action,arg|{if let Some(ui)=weak.upgrade(){lib.borrow_mut().action(&ui,&action,&arg);}});
-    let weak=ui.as_weak();let st=state.clone();ui.on_action(move|a,b|{if let Some(ui)=weak.upgrade(){st.borrow_mut().act(&ui,&a,&b);}});
+    ui.on_inline_move(inline_preview::camera);
+    let weak=ui.as_weak();let st=state.clone();ui.on_action(move|a,b|{
+        if let Some(ui)=weak.upgrade(){
+            let mut state=st.borrow_mut();
+            if matches!(a.as_str(),"mix-original"|"mix-kind"|"mix-tryon-native"|"mix-accessory"|"cross-parts"|"mix-base"|"mix-head"|"mix-choice"|"mix-donor"|"outfit-pick"|"outfit-preset"|"wear-changed"|"mix-window"){
+                ui.set_mix_status("".into());ui.set_orbit_status("".into());ui.set_mix_saved_index(0);
+            }
+            if a.as_str()!="inline-refresh"{state.act(&ui,&a,&b);}
+            if ui.get_outfit_open() && matches!(a.as_str(),"mix-original"|"mix-kind"|"mix-tryon-native"|"mix-base"|"mix-head"|"mix-donor"|"mix-choice"|"cross-parts"|"outfit-pick"|"outfit-preset"){
+                outfit::saved(&ui);
+            }
+            if matches!(a.as_str(),"mix-size"|"preview-mode"|"mix-kind"|"mix-tryon-native"|"mix-accessory"|"mix-original"|"cross-parts"|"mix-base"|"mix-donor"|"mix-head"|"mix-choice"|"mix-restore"|"mix-spawn"|"wear"|"take-off"|"inline-refresh"|"outfit-pick"|"outfit-person"|"outfit-preset"|"wear-changed"|"ext-preset"|"tryon-clear"|"tryon-start"|"outfit-build"){
+                inline_preview::refresh(&ui,&state.snapshot);
+            }
+        }
+    });
     let weak = ui.as_weak();
     let check_state = state.clone();
     ui.on_check_pictures(move || {
@@ -912,7 +1323,7 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
         }
     });
 
-    let weak=ui.as_weak();let st=state.clone();ui.on_changed(move|kind|{if let Some(ui)=weak.upgrade(){let mut st=st.borrow_mut();if matches!(kind.as_str(),"raw"|"raw-selection"|"cross"){st.reset_head(&ui);}if kind=="cross"{st.body.clear();st.head.clear();st.pages=[0;3];st.raw_choices(&ui);}st.render(&ui);}});
+    let weak=ui.as_weak();let st=state.clone();ui.on_changed(move|kind|{if let Some(ui)=weak.upgrade(){let mut st=st.borrow_mut();if kind=="preset-search"{st.pages[0]=0;}if matches!(kind.as_str(),"raw"|"raw-selection"|"cross"){st.reset_head(&ui);}if kind=="cross"{st.body.clear();st.head.clear();st.pages=[0;3];st.raw_choices(&ui);}st.render(&ui);}});
     state.borrow_mut().render(&ui);
     ui.show()?;
     let mut startup_size_ready=apply_initial_window_size(ui.window());
@@ -969,9 +1380,14 @@ fn main(){
         if let Err(error)=result{eprintln!("{error}");std::process::exit(1);}
         return;
     }
-    if std::env::args().any(|a|a=="--music-only"){if let Err(e)=music_window::run(){eprintln!("{e}");}return;}
+    if std::env::args().any(|a|a=="--music-only"){
+        let Some(_owner)=single_instance::acquire(true) else{return};
+        if let Err(e)=music_window::run(){eprintln!("{e}");}
+        return;
+    }
     let legacy_mode=std::env::args().skip(1).any(|a|a.starts_with("--model-icon")||a.starts_with("--music-")||a=="--self-test"||a=="--ipc-self-test");
     if legacy_mode{legacy::main();return;}
+    let Some(_owner)=single_instance::acquire(false) else{return};
     if let Err(e)=run(){
         let message:Vec<u16>=format!("场景资源管理窗口无法启动。\n请确认安装文件完整，随后重新打开窗口。\n\n{e}").encode_utf16().chain(Some(0)).collect();
         let title:Vec<u16>="GakuActors".encode_utf16().chain(Some(0)).collect();

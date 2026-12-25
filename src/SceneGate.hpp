@@ -21,6 +21,10 @@ class SceneGate {
             n=="env_3d_adv_studio-01-00-noon";
     }
 public:
+    // Background admission can lapse while the cast's Unity scene survives.
+    static bool KeepCast(int photoOwner,int admitted,bool loaded) {
+        return photoOwner && (!admitted || admitted==photoOwner) && loaded;
+    }
     static PerformanceMode Recognize(const std::string& owner,const std::string& active) {
         if(owner=="Photography"&&PhotoActive(active))return PerformanceMode::Photography;
         if(owner=="Live"&&(active=="Live"||active.rfind("env_3d_live_",0)==0))return PerformanceMode::Live;

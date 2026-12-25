@@ -57,6 +57,21 @@ int main() {
     CatalogStartupRead busyStartup;check(!busyStartup.Due(true,false,10));
     check(!busyStartup.Due(true,true,800)&&!busyStartup.Due(true,false,1000));
     check(!busyStartup.Due(true,false,1749)&&busyStartup.Due(true,false,1750));
+    check(CatalogStartupRead::NotReady("[MasterManager] not found master db file. masterType:[ Character ]"));
+    check(CatalogStartupRead::NotReady("游戏服装目录尚未就绪"));
+    check(!CatalogStartupRead::NotReady("游戏目录排序参数不匹配"));
+    uint64_t retryTime=1750;
+    for(unsigned delay:{1000,2000,4000,8000,8000}){
+        busyStartup.Begin();
+        busyStartup.Retry(retryTime);
+        retryTime+=delay;
+        check(!busyStartup.Due(true,false,retryTime-1)&&busyStartup.Due(true,false,retryTime));
+    }
+    check(!busyStartup.Due(false,false,retryTime)&&!busyStartup.Due(true,false,retryTime+1));
+    check(!busyStartup.Due(true,true,retryTime+800)&&!busyStartup.Due(true,false,retryTime+900));
+    check(busyStartup.Due(true,false,retryTime+1650));
+    busyStartup.Begin();
+    check(!busyStartup.Pending()&&!busyStartup.Due(true,false,retryTime+99999));
     check(ShouldObservePreLive(false,1000,2000));
     check(!ShouldObservePreLive(true,1000,2000));
     check(!ShouldObservePreLive(false,0,2000));
@@ -182,6 +197,41 @@ int main() {
     check(!desktop_protocol::Decode(request({{"version",2},{"action","scan"}}),wire,decoded));
     check(!desktop_protocol::Decode(std::string(desktop_protocol::kMaxRequestBytes+1,'x'),wire,decoded));
     check(desktop_protocol::Decode(request({{"version",1},{"action","spawn"},{"preset_id",normal.id},{"instance",-4}}),wire,decoded)&&decoded.preset.id==normal.id);
+    for(int mask:{-1,0,1,15,16,17,29,31,32}){
+        auto apply=request({{"version",1},{"action","wear_outfit"},{"instance",-4},{"scene",100},{"unique","native"},{"external_id","donor"},{"wear_mask",mask}});
+        check(desktop_protocol::Decode(apply,wire,decoded)==(mask>=16&&mask<=31));
+        auto spawn=request({{"version",1},{"action","spawn_outfit"},{"preset_id",normal.id},{"instance",-4},{"external_id",mask?"donor":""},{"wear_mask",mask}});
+        check(desktop_protocol::Decode(spawn,wire,decoded)==(mask>=0&&mask<=31));
+        if(mask>=0&&mask<=31)check(decoded.action==Action::Spawn&&decoded.wearMask==mask&&decoded.preset.id==normal.id);
+    }
+    check(!desktop_protocol::Decode(request({{"version",1},{"action","spawn_outfit"},{"preset_id",normal.id},{"instance",-4},{"external_id","../bad"},{"wear_mask",29}}),wire,decoded));
+    auto mixed=Json{{"version",1},{"action","spawn_outfit"},{"preset_id",normal.id},{"instance",-4},
+        {"external_id","face"},{"wear_mask",192},{"face_card","face"},{"hair_card","hair"},{"headPermille",1100}};
+    check(desktop_protocol::Decode(mixed.dump(),wire,decoded)&&decoded.faceCard=="face"&&decoded.hairCard=="hair"&&decoded.preset.headPermille==1100);
+    auto slots=mixed;
+    slots["wear_mask"]=207;slots["accessory_cards"]={"hat","glasses","ear","face"};
+    check(desktop_protocol::Decode(slots.dump(),wire,decoded)&&decoded.accessoryCards[2]=="ear");
+    slots["wear_mask"]=206;check(!desktop_protocol::Decode(slots.dump(),wire,decoded));
+    slots["accessory_cards"][0]="";check(desktop_protocol::Decode(slots.dump(),wire,decoded));
+    slots["accessory_cards"][1]="../bad";check(!desktop_protocol::Decode(slots.dump(),wire,decoded));
+    slots["accessory_cards"]={"","eyes"};check(!desktop_protocol::Decode(slots.dump(),wire,decoded));
+    mixed["hair_card"]="../other";check(!desktop_protocol::Decode(mixed.dump(),wire,decoded));
+    mixed["hair_card"]="hair";mixed["headPermille"]=1301;check(!desktop_protocol::Decode(mixed.dump(),wire,decoded));
+    for(int mask:{-1,0,1,2,4,8,13,15,16}){
+        auto wear=request({{"version",1},{"action","wear"},{"instance",-4},{"scene",100},{"unique","native"},{"external_id","donor"},{"wear_mask",mask}});
+        bool valid=mask>=1&&mask<=15;
+        check(desktop_protocol::Decode(wear,wire,decoded)==valid);
+        if(valid)check(decoded.action==Action::Wear&&decoded.wearMask==mask&&decoded.actorUnique=="native");
+        check(desktop_protocol::Decode(request({{"version",1},{"action","spawn_wearing"},{"preset_id",normal.id},{"instance",-4},{"external_id","donor"},{"wear_mask",mask}}),wire,decoded)==valid);
+    }
+    check(desktop_protocol::Decode(request({{"version",1},{"action","take_off"},{"instance",-4},{"scene",100},{"unique","native"}}),wire,decoded)&&decoded.action==Action::TakeOff&&!decoded.wearMask);
+    check(!desktop_protocol::Decode(request({{"version",1},{"action","wear"},{"instance",-4},{"scene",100},{"unique","native"},{"external_id","../bad"},{"wear_mask",1}}),wire,decoded));
+    for(const auto& id:{"01_SCSP","02_MLTD","03_CGSS","04_UMA"}){
+        check(desktop_protocol::Decode(request({{"version",1},{"action","spawn_external"},{"preset_id",normal.id},{"instance",-4},{"external_id",id}}),wire,decoded)&&decoded.externalId==id&&decoded.action==Action::Spawn);
+    }
+    for(const auto& id:{"","..","../bad","C:\\bad","a/b","x.json"})
+        check(!desktop_protocol::Decode(request({{"version",1},{"action","spawn_external"},{"preset_id",normal.id},{"instance",-4},{"external_id",id}}),wire,decoded));
+    check(desktop_protocol::Decode(request({{"version",1},{"action","spawn"},{"preset_id",normal.id},{"instance",-4}}),wire,decoded)&&decoded.externalId.empty());
     check(!desktop_protocol::Decode(request({{"version",1},{"action","spawn"},{"preset_id","unknown"},{"instance",-4}}),wire,decoded));
     check(desktop_protocol::Decode(request({{"version",1},{"action","load_thumbnail"},{"preset_id",normal.id}}),wire,decoded)&&decoded.action==Action::LoadThumbnail);
     check(!desktop_protocol::Decode(request({{"version",1},{"action","load_thumbnail"},{"preset_id","unknown"}}),wire,decoded));
@@ -264,6 +314,36 @@ int main() {
     auto parsed=Preset{};check(ReadPreset(PresetJson(raw),parsed,error));check(parsed.faceAsset=="face");
     check(!ReadPreset(Json{{"id",5}},parsed,error));
     NativeApiTestAccess::Run(check);
+    {
+        using ActorLighting::Plan;using ActorLighting::Receiver;
+        std::vector<Receiver> low{{0,false,true},{14,true,true}};
+        check(!Plan(low));
+        std::vector<Receiver> protectedNative{{15,false,true},{18,true,true}};
+        check(!Plan(protectedNative));
+        std::vector<Receiver> dup{{0,true,true},{0,true,false},{15,true,true}};
+        check(!Plan(dup));
+        std::vector<Receiver> rows{{4,true,true},{15,true,false},{16,true,true},{3,false,true},{64,true,true}};
+        check(Plan(rows));
+        check(rows[0].slot==4&&rows[1].slot<0&&rows[3].slot==3);
+        check(rows[2].slot>=0&&rows[4].slot>=0&&rows[2].slot!=rows[4].slot);
+        std::vector<int> indices{4,15,16,3,64};
+        auto old=indices;
+        auto write=[&](size_t i,int n) noexcept {indices.at(i)=n;};
+        bool rolledBack=false;
+        try{
+            ActorLighting::WithSlots(rows,write,[&]{
+                check(indices[0]==4&&indices[1]==15&&indices[2]==rows[2].slot&&indices[3]==3&&indices[4]==rows[4].slot);
+                throw 7;
+            });
+        }catch(int){rolledBack=indices==old;}
+        check(rolledBack);
+        std::vector<Receiver> full;
+        for(int i=0;i<15;i++)full.push_back({i,i>=4,i!=6});
+        full.push_back({15,true,true});full.push_back({16,true,true});
+        check(Plan(full));
+        check(full[6].slot<0&&full[15].slot==6&&full[16].slot<0);
+        for(int i=0;i<15;++i)if(i!=6)check(full[i].slot==i);
+    }
     check(SelectActorIndex(3,[](int index){return index<3;})==3);
     check(SelectActorIndex(0,[](int index){return index<8;})==8);
     check(SelectActorIndex(0,[](int index){return index<64;})==64);
@@ -300,6 +380,11 @@ int main() {
     stageStatus.sourceKind=GAKU_STAGE_SOURCE_EXTERNAL_BUNDLE;check(!SceneGate::StageMatches(stageStatus,venue));
     stageGate.Observe("Photography",-54234,venue,1);check(!stageGate.Fresh(1));
     stageGate.ObserveStage(-54234,venue,10);
+    check(SceneGate::KeepCast(-54234,0,true));
+    check(SceneGate::KeepCast(-54234,-54234,true));
+    check(!SceneGate::KeepCast(-54234,0,false));
+    check(!SceneGate::KeepCast(-54234,42,true));
+    check(!SceneGate::KeepCast(0,0,true));
     stageGate.Observe("Live",-77730,venue,11);
     check(stageGate.Mode()==PerformanceMode::Photography && stageGate.Scene()==-54234);
     check(stageGate.MatchesActive(venue)&&!stageGate.MatchesActive("Live"));

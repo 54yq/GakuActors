@@ -193,13 +193,22 @@ void* ResolveLease(const ActorLease& lease) {
     void* actor=AtIndex(manager,lease.identity.index);if(!actor)return nullptr;
     return LeaseMatches(lease,Identify(actor))?actor:nullptr;
 }
-bool DestroyLease(const ActorLease& lease) {
+bool DestroyLease(const ActorLease& lease,bool* manualRefused=nullptr) {
     if(!ResolveLease(lease)){Trace("Cleanup SKIPPED: exact actor lease/descriptor not confirmed; no destruction invoked");return false;}
     void* manager=Manager(lease.manager);if(!manager)return false;
     const auto destroy=Method(objectClass_(manager),"DestroyActor",1,false,{8});
     if(!destroy||typeCode_(result_(destroy))!=1)return false;
+    // Motion may still read the formation anchor in LateUpdate while stopped.
+    // Release by exact instance before Unity invalidates its component.
+    if(beforeDestroy) {
+        if(!beforeDestroy(lease.identity.scene,lease.identity.instance,manualRefused!=nullptr)) {
+            if(manualRefused)*manualRefused=true;
+            return false;
+        }
+        if(!ResolveLease(lease)||Manager(lease.manager)!=manager)return false;
+    }
     Trace(("Cleanup owned actor: instance="+std::to_string(lease.identity.instance)+" index="+std::to_string(lease.identity.index)).c_str());
-    int index=lease.identity.index;void* args[]{&index};Call(destroy,manager,args);return true;
+    int index=lease.identity.index;void* args[]{&index};Call(destroy,manager,args);ReleaseExternal(lease.identity.instance);return true;
 }
 bool ReleaseLease(const ActorLease& lease) {
     if(!lease.fresh||!lease.identity.instance)return false;
@@ -208,10 +217,11 @@ bool ReleaseLease(const ActorLease& lease) {
     // all-object enumeration can retire the record without invoking cleanup.
     for(void* a:Objects(Class("Campus.Common","CampusActorController")))
         if(Int(a,"GetInstanceID")==lease.identity.instance)return false;
+    ReleaseExternal(lease.identity.instance);
     Trace("Cleanup confirmed: owned instance already absent; no destruction invoked");return true;
 }
 // Scale the common neck joint once, before physics and renderer activation.
-bool ApplyHeadSize(void* actor,int permille) {
+bool ApplyHeadSize(void* actor,int permille,int borrow=0) {
     if(permille==1000)return true;
     try {
         std::vector<void*> nodes{Call(On(actor,"get_transform"),actor)};
@@ -239,6 +249,11 @@ bool ApplyHeadSize(void* actor,int permille) {
         };
         float size[3],actual[3];
         if(!read(size))return false;
+        if(borrow){
+            auto h=newHandle_(joint,false);
+            if(!h)return false;
+            borrowedScale_[borrow]={h,{size[0],size[1],size[2]}};
+        }
         for(auto& axis:size){
             if(!std::isfinite(axis)||axis<=0)return false;
             axis*=permille/1000.f;
@@ -426,6 +441,15 @@ void PollSpawn() {
         Trace(("Spawn isolated READY: instance="+std::to_string(current.instance)+" index="+std::to_string(current.index)+" parts="+std::to_string(evidence.parts)+" native_bone_entries="+std::to_string(evidence.nativeBones)+" existing_actors_preserved=1").c_str());
         notice="独立人物已完成原生构建并显示在参考主角色位置；动作绑定仍需在动作插件中操作";
         if(!sized)notice="人物已加入，但未能确认头部大小，请查看日志";
+        if(!pending_.externalId.empty()){
+            try{AttachRiggedFbx(actor.Get(),current.instance,pending_.externalId,pending_.wearMask,pending_.faceCard,pending_.hairCard,pending_.accessoryCards);}
+            catch(const std::exception& e){
+                const auto errorText=std::string("外部人物试放失败：")+e.what();
+                if(!ReleaseLease(pending_.lease))throw std::runtime_error("外部人物导入失败，载体清理未确认");
+                owned_.erase(std::remove_if(owned_.begin(),owned_.end(),[&](auto& o){return o.identity.instance==current.instance;}),owned_.end());
+                notice=errorText;Trace(notice.c_str());
+            }
+        }
         DropPending();
     }catch(const std::exception& e) {
         if(complete) {
@@ -442,7 +466,11 @@ bool RemoveActor(int instance) {
     if(Busy()){notice="请等待人物构建结束";return false;}
     const auto it=std::find_if(owned_.begin(),owned_.end(),[&](const auto& a){return a.ready&&a.identity.instance==instance&&a.identity.scene==PerformanceScene();});
     if(it==owned_.end())return RejectMutation("unowned remove");
-    if(!DestroyLease(*it)){Fault("移除时无法确认独立人物的当前身份");return false;}
+    bool refused=false;
+    if(!DestroyLease(*it,&refused)){
+        if(!refused)Fault("移除时无法确认独立人物的当前身份");
+        return false;
+    }
     owned_.erase(it);notice="已移除本插件的独立人物";return true;
 }
 bool MoveActor(int instance,const float* position) {

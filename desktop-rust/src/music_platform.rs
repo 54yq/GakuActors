@@ -16,59 +16,49 @@ pub(super) fn open_folder(path: &std::path::Path) -> Result<(), String> {
 }
 
 pub(super) fn choose_export_folder(window: &slint::Window) -> Result<Option<PathBuf>, String> {
+    choose_folder(window,"选择批量导出 WAV 的文件夹")
+}
+pub(crate) fn choose_folder(window: &slint::Window, title:&str) -> Result<Option<PathBuf>, String> {
     use slint::winit_030::{WinitWindowAccessor, winit::raw_window_handle::{HasWindowHandle, RawWindowHandle}};
-    use std::{ffi::{c_void, OsString}, os::windows::ffi::OsStringExt, ptr};
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        core::HSTRING,
+        Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+                FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH},
+        },
+    };
 
-    #[repr(C)]
-    struct BrowseInfo {
-        owner: *mut c_void,
-        root: *const c_void,
-        display_name: *mut u16,
-        title: *const u16,
-        flags: u32,
-        callback: *const c_void,
-        data: isize,
-        image: i32,
-    }
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
-        fn SHGetPathFromIDListEx(id: *const c_void, path: *mut u16, len: u32, flags: u32) -> i32;
-    }
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(reserved: *const c_void, mode: u32) -> i32;
-        fn CoUninitialize();
-        fn CoTaskMemFree(memory: *mut c_void);
-    }
     let owner = window.with_winit_window(|native| {
         let handle = native.window_handle().ok()?;
         let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
-        Some(handle.hwnd.get() as *mut c_void)
-    }).flatten().unwrap_or(ptr::null_mut());
-    let initialized = unsafe { CoInitializeEx(ptr::null(), 2) } >= 0;
-    let title: Vec<u16> = "选择批量导出 WAV 的文件夹\0".encode_utf16().collect();
-    let mut display_name = [0u16; 260];
-    let mut info = BrowseInfo {
-        owner, root: ptr::null(), display_name: display_name.as_mut_ptr(), title: title.as_ptr(),
-        flags: if initialized { 0x41 } else { 1 }, callback: ptr::null(), data: 0, image: 0,
-    };
-    let id = unsafe { SHBrowseForFolderW(&mut info) };
-    let result = if id.is_null() {
-        Ok(None)
-    } else {
-        let mut dest = vec![0u16; 32768];
-        let valid = unsafe { SHGetPathFromIDListEx(id, dest.as_mut_ptr(), dest.len() as u32, 0) } != 0;
-        unsafe { CoTaskMemFree(id) };
-        if valid {
-            let len = dest.iter().position(|&ch| ch == 0).unwrap_or(dest.len());
-            Ok(Some(PathBuf::from(OsString::from_wide(&dest[..len]))))
-        } else {
-            Err("无法读取所选导出文件夹。".into())
-        }
-    };
-    if initialized { unsafe { CoUninitialize() }; }
-    result
+        Some(HWND(handle.hwnd.get() as _))
+    }).flatten();
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()
+            .map_err(|e| format!("无法初始化文件夹选择器：{e}"))?;
+        // Drop all shell interfaces before balancing COM, including on cancellation.
+        let result = (|| -> windows::core::Result<Option<PathBuf>> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)?;
+            dialog.SetTitle(&HSTRING::from(title))?;
+            if let Err(e) = dialog.Show(owner) {
+                if e.code() == ERROR_CANCELLED.to_hresult() { return Ok(None); }
+                return Err(e);
+            }
+            let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let selected = OsString::from_wide(path.as_wide());
+            CoTaskMemFree(Some(path.0.cast()));
+            Ok(Some(selected.into()))
+        })();
+        CoUninitialize();
+        result.map_err(|e| format!("选择文件夹失败：{e}"))
+    }
 }
 
 /// Must run before Slint creates its font collection. Slint includes SLINT_FONT_PATH

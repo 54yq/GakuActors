@@ -74,6 +74,13 @@ class FreeCamera {
         if(!usingAuthority_||leaseId_==0||!authSvc_.submitState||!poseSvc_.sampleDesiredState)return false;
         float pos[3]{},rot[4]{},fov=60.0f;uint32_t mode=0;
         if(!poseSvc_.sampleDesiredState(pos,rot,&fov,&mode))return false;
+        if(auditView){
+            std::copy_n(auditPose.data(),3,pos);
+            std::copy_n(auditPose.data()+3,4,rot);
+            fov=auditPose[7];mode=1;
+            // Keep the camera provider's own late pose in sync with the lease.
+            if(poseSvc_.seedFromCameraState)poseSvc_.seedFromCameraState(pos,rot,fov);
+        }
         GakuCameraDesiredStateV1 desired{};
         desired.abiVersion=GAKU_CAMERA_AUTHORITY_VERSION;
         desired.structSize=sizeof(desired);
@@ -153,6 +160,9 @@ class FreeCamera {
         status="自由视角已关闭";
     }
 public:
+    // Diagnostic pose is only consumed under our existing camera lease.
+    std::array<float,8> auditPose{};
+    bool auditView=false;
     ~FreeCamera(){Shutdown();}
     void Shutdown(){
         DisableInternal(true);

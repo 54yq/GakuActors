@@ -188,6 +188,30 @@ struct NativeApiTestAccess {
         check(indexCalls==previous&&indexFreed==2&&!api.ResourceScanActive());
     }
     template<class Check> static void Run(Check check) {
+        {
+            NativeApi wardrobe;
+            wardrobe.pending_.active=true;
+            wardrobe.SetExternalSelection("look",13);
+            check(wardrobe.pending_.wearMask==13&&wardrobe.pending_.externalId=="look");
+            wardrobe.SetExternalSelection("whole");
+            check(!wardrobe.pending_.wearMask&&wardrobe.pending_.externalId=="whole");
+            wardrobe.pending_.active=false;
+            SceneActor current;
+            current.instance=-4;current.scene=5;current.identityValid=true;current.uniqueId="a";
+            wardrobe.wearing_[-4]={5,"a"};
+            wardrobe.wearing_[-5]={5,"gone"};
+            wardrobe.PruneWearables({current});
+            check(wardrobe.wearing_.size()==1&&wardrobe.wearing_.contains(-4));
+            current.uniqueId="new";
+            wardrobe.PruneWearables({current});
+            check(wardrobe.wearing_.empty());
+            wardrobe.wearing_[-4]={6,"new"};
+            wardrobe.PruneWearables({current});
+            check(wardrobe.wearing_.empty());
+            wardrobe.wearing_[-4]={5,"new"};
+            wardrobe.ClearWearables();
+            check(wardrobe.wearing_.empty());
+        }
         check(NativeApi::SupportedProp("Root_Microphone","Prop_Microphone"));
         check(NativeApi::SupportedPropGeometry("Root_Hknesuitcase","Prop_Hknesuitcase","Geo_Hknesuitcase"));
         check(!NativeApi::SupportedPropGeometry("Root_Microphone","Prop_Microphone","Geo_Hknesuitcase"));

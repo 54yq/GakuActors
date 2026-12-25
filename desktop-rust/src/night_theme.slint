@@ -1,36 +1,54 @@
 export global ActorsTheme {
-    out property <color> accent:#b9b6e4;
-    out property <color> outline:#999ab9;
-    out property <color> text:#dfe2e6;
-    out property <color> muted:#a8afb9;
-    out property <color> line:#373b42;
-    out property <color> paper:#1b1d21;
-    out property <color> panel:#23262b;
-    out property <color> header:#202227;
-    out property <color> aside:#1e2025;
-    out property <color> soft:#2c3036;
-    out property <color> selection:#2b2a49;
-    out property <color> inset:#1c1e23;
-    out property <color> success:#85d8ae;
-    out property <color> on-accent:#171531;
-    out property <color> control:#30343c;
-    out property <color> control-line:#474c56;
-    out property <color> tag:#212b40;
-    out property <color> tag-line:#3a455e;
-    out property <color> tag-text:#bfcdf6;
-    out property <color> nav-text:#bdc3cd;
-    out property <color> selected-text:#e1ddff;
-    out property <color> hint:#25253c;
-    out property <color> warning:#e7c17c;
-    out property <length> header-height:65px;
-    out property <length> sidebar-width:178px;
-    out property <length> content-gutter:24px;
-    out property <length> workspace-gap:16px;
+    // Calm desaturated dusk studio palette (soft muted lavender-slate + charcoal)
+    out property <color> accent:#9e97be;
+    out property <color> outline:#8c86aa;
+    out property <color> text:#e2e5ec;
+    out property <color> muted:#8f96a6;
+    out property <color> line:#282c36;
+    out property <color> paper:#14161b;
+    out property <color> panel:#1c1f26;
+    out property <color> header:#171a20;
+    out property <color> aside:#16191f;
+    out property <color> soft:#242832;
+    out property <color> selection:#232330;
+    out property <color> inset:#16181e;
+    out property <color> success:#6ea88e;
+    out property <color> on-accent:#15161d;
+    out property <color> primary-cta:#b6bad0;
+    out property <color> primary-cta-hover:#c5c9de;
+    out property <color> on-primary-cta:#15171e;
+    out property <color> control:#232730;
+    out property <color> control-line:#353b48;
+    out property <color> tag:#1f2433;
+    out property <color> tag-line:#343c52;
+    out property <color> tag-text:#b2bdd6;
+    out property <color> nav-text:#c2c7d4;
+    out property <color> selected-text:#e3e2ee;
+    out property <color> hint:#1f222e;
+    out property <color> warning:#c7ab78;
+    out property <color> warning-soft:#26221a;
+    out property <color> warning-line:#4e4330;
+    out property <color> track:#121419;
+    out property <color> surface-raised:#292d38;
+    out property <color> accent-soft:#242432;
+    out property <color> accent-border:#6a6585;
+    out property <color> indigo:#858eb8;
+    out property <color> indigo-soft:#1e212e;
+    out property <color> indigo-line:#3b415a;
+    out property <color> success-soft:#1a2723;
+    out property <color> success-line:#324e44;
+    out property <color> danger:#c48690;
+    out property <color> danger-soft:#281f23;
+    out property <color> danger-line:#523b42;
+    out property <length> header-height:56px;
+    out property <length> sidebar-width:208px;
+    out property <length> content-gutter:18px;
+    out property <length> workspace-gap:12px;
 }
 
 export component Panel inherits Rectangle {
     background: ActorsTheme.panel;
-    border-radius: 10px;
+    border-radius: 12px;
     border-width: 1px;
     border-color: ActorsTheme.line;
 }
@@ -40,7 +58,7 @@ export component Divider inherits Rectangle {
 }
 export component PageTitle inherits Text {
     color: ActorsTheme.text;
-    font-size: 23px;
+    font-size: 20px;
     font-weight: 700;
     min-width: 0px;
     overflow: elide;
@@ -50,9 +68,8 @@ export component SelectionMark inherits Rectangle {
     x: 0px;
     y: 0px;
     width: 3px;
-
     background: ActorsTheme.accent;
-    border-radius: 1px;
+    border-radius: 2px;
 }
 
 
@@ -100,7 +117,7 @@ export component NightCheck inherits Rectangle {
                 commands: "M2 6 L5 9 L10 3";
                 fill: transparent;
                 stroke: root.enabled ? ActorsTheme.on-accent : ActorsTheme.muted;
-                stroke-width: 1.8px;
+                stroke-width: 1.9px;
             }
         }
         if root.text != "": Text {
@@ -122,6 +139,7 @@ export component NightCheck inherits Rectangle {
         }
         pointer := TouchArea {
             enabled: root.enabled;
+            mouse-cursor: MouseCursor.pointer;
             clicked => { keyboard.focus(); root.toggle(); }
         }
     }
@@ -142,7 +160,7 @@ export component ScrollRail inherits Rectangle {
         x:(parent.width - self.width)/2;
         y:root.travel * Math.clamp(-root.offset/Math.max(1px,root.limit),0,1);
         border-radius:3px;
-        background:drag.pressed ? ActorsTheme.accent : drag.has-hover ? #8993ad : #515a70;
+        background:drag.pressed ? ActorsTheme.accent : drag.has-hover ? #7c859e : #3d4458;
         animate background, width {duration:110ms;}
     }
     drag := TouchArea {
@@ -157,6 +175,39 @@ export component ScrollRail inherits Rectangle {
         scroll-event(e) => {
             if e.delta-y==0px {return reject;}
             root.offset = Math.clamp(root.offset + e.delta-y,-root.limit,0px);
+            return accept;
+        }
+    }
+}
+
+export component HorizontalScrollRail inherits Rectangle {
+    in property <length> extent;
+    in-out property <length> offset;
+    property <length> limit: Math.max(0px,root.extent - self.width);
+    property <length> travel: Math.max(1px,self.width - thumb.width);
+    height:10px;
+    visible: limit > 0.5px;
+    thumb := Rectangle {
+        height: drag.pressed || drag.has-hover ? 5px : 3px;
+        width: Math.min(parent.width,Math.max(36px,parent.width * (parent.width / Math.max(1px,root.extent))));
+        y:(parent.height - self.height)/2;
+        x:root.travel * Math.clamp(-root.offset/Math.max(1px,root.limit),0,1);
+        border-radius:3px;
+        background:drag.pressed ? ActorsTheme.accent : drag.has-hover ? #7c859e : #3d4458;
+        animate background, height {duration:110ms;}
+    }
+    drag := TouchArea {
+        property <length> grab;
+        pointer-event(e) => {
+            if e.button==PointerEventButton.left && e.kind==PointerEventKind.down {
+                self.grab = self.mouse-x>=thumb.x && self.mouse-x<=thumb.x+thumb.width ? self.mouse-x - thumb.x : thumb.width/2;
+                root.offset = -root.limit * Math.clamp((self.mouse-x - self.grab)/root.travel,0,1);
+            }
+        }
+        moved => { if self.pressed {root.offset = -root.limit * Math.clamp((self.mouse-x - self.grab)/root.travel,0,1);} }
+        scroll-event(e) => {
+            if e.delta-x==0px && e.delta-y==0px {return reject;}
+            root.offset = Math.clamp(root.offset + (e.delta-x!=0px ? e.delta-x : e.delta-y),-root.limit,0px);
             return accept;
         }
     }

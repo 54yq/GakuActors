@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('All','Runtime','Tests')][string]$Target='All',
+    [ValidateSet('All','Runtime','Tests','Import')][string]$Target='All',
     [string]$OutputRoot='',
     [string]$PortableVisualStudio='',
     [string]$WindowsSdkRoot='',
@@ -32,6 +32,19 @@ New-Item -ItemType Directory -Path $OutputRoot,(Join-Path $OutputRoot 'obj') -Fo
 $common=@('/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W4','/DNOMINMAX',"/I$repo/include","/I$repo/src","/I$repo/vendor","/I$repo/vendor/imgui")
 Push-Location -LiteralPath $OutputRoot
 try {
+    if($Target -eq 'Import'){
+        & $compiler @common /O2 /c "$repo/src/ExternalFbx.cpp" "$repo/src/ExternalRig.cpp"
+        if($LASTEXITCODE){throw 'External rig compilation failed'}
+        foreach($tool in 'tests/external_rig','tests/external_pose','tests/wearables','tools/ExternalModel/Convert'){
+            $name=if($tool.EndsWith('/Convert')){'GakuActors.Convert'}else{Split-Path $tool -Leaf}
+            & $compiler @common /O2 "$repo/$tool.cpp" ExternalFbx.obj ExternalRig.obj "/Fe$OutputRoot/$name.exe"
+            if($LASTEXITCODE){throw "Build failed for $name"}
+            if($name -eq 'wearables'){
+                & "$OutputRoot/wearables.exe"
+                if($LASTEXITCODE){throw 'Accessory classification tests failed'}
+            }
+        }
+    }
     if($Target -in @('All','Tests')){
         # Compare the plugin descriptor with the desktop manifest, even if
         # integrated-cmake contains a version header from an older build.
@@ -48,6 +61,10 @@ try {
         if($LASTEXITCODE -ne 0){throw 'Core tests did not compile.'}
         & (Join-Path $OutputRoot 'core_tests.exe')
         if($LASTEXITCODE -ne 0){throw 'Core tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/translator_fit.cpp') "/Fo$OutputRoot/obj/translator_fit.obj" "/Fe$OutputRoot/translator_fit.exe"
+        if($LASTEXITCODE -ne 0){throw 'Translator fit tests did not compile.'}
+        & (Join-Path $OutputRoot 'translator_fit.exe') (Join-Path $repo 'tools/ExternalModel/TranslatorFit.json')
+        if($LASTEXITCODE -ne 0){throw 'Translator fit tests failed.'}
         & $compiler @common (Join-Path $repo 'tests/desktop_listener_tests.cpp') "/Fo$OutputRoot/obj/desktop-listener.obj" "/Fe$OutputRoot/desktop_listener_tests.exe" advapi32.lib
         if($LASTEXITCODE -ne 0){throw 'Desktop listener tests did not compile.'}
         & (Join-Path $OutputRoot 'desktop_listener_tests.exe')
@@ -74,6 +91,8 @@ try {
         }
     }
     if($Target -in @('All','Runtime')){
+        & $compiler @common /O2 "$repo/tools/ExternalModel/Convert.cpp" "$repo/src/ExternalFbx.cpp" "$repo/src/ExternalRig.cpp" "/Fe$OutputRoot/GakuActors.Convert.exe"
+        if($LASTEXITCODE -ne 0){throw 'External converter build failed.'}
         if(-not $Cmake){$command=Get-Command cmake -ErrorAction SilentlyContinue;if($command){$Cmake=$command.Source}}
         if(-not $Cmake -or -not $ConanToolchain){throw 'The integrated plugin requires -Cmake and -ConanToolchain (generated from camera-core/hosted/conanfile.py).'}
         if(-not $CmakeVisualStudio){$CmakeVisualStudio=$PortableVisualStudio}

@@ -92,7 +92,9 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/GakuActorsVersion.h"
 set(LOCALIFY_TARGET GakuActors)
 set(LOCALIFY_OUTPUT_ROOT "${LOCALIFY_ARTIFACT_ROOT}/hosted")
 add_library(${LOCALIFY_TARGET} SHARED ${LOCALIFY_SHARED_SOURCES} ${HOSTED_SOURCES}
-    "${ROOT}/../src/Plugin.cpp")
+    "${ROOT}/../src/Plugin.cpp"
+    "${ROOT}/../src/ExternalFbx.cpp"
+    "${ROOT}/../src/ExternalRig.cpp")
 target_compile_definitions(${LOCALIFY_TARGET} PRIVATE GKMS_HOSTED=1 GKMS_WINDOWS=1 GKMS_CAMERA_ONLY=1 GKMS_ACTORS_INTEGRATED=1)
 target_include_directories(${LOCALIFY_TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${ROOT}/../include" "${ROOT}/../src" "${ROOT}/../vendor" "${ROOT}/../vendor/imgui")
 target_include_directories(${LOCALIFY_TARGET} PRIVATE
