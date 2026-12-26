@@ -13,11 +13,17 @@
 </div>
 
 > [!WARNING]
-> **GakuActors v1.1.0 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
+> **GakuActors v1.2.0 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
 >
 > 遇到任何问题，请尽量[提交 Issue](https://github.com/54yq/GakuActors/issues/new)，我会根据反馈排查和修复。即使问题只出现过一次，也欢迎描述当时的操作和现象。
 
 ![摄影模式实机画面：舞台灯光下的人物近景与拍摄控件](docs/images/photography.png)
+
+## 1.2.0 更新
+
+- **多人演出**　多个角色可以并行计算头发和裙摆接触。SCSP 服装和头发复用等价的绘制索引，减少每帧重复更新。实际帧率取决于模型复杂度、同屏人数和显卡负载。
+- **外部人物**　调整 SCSP 手腕、合掌和比心时的手指位置，改进 PMX 关节朝向、长发、表情和服饰描边。使用相同图标的服装和独立发型会按人物分别匹配。
+- **镜头与身高**　配合 [GakuStage 2.2.0](https://github.com/54yq/GakuStage/releases/tag/v2.2.0)，可以按人物查看自动适配后的大小、回到模型原大或手动调整比例。100% 表示模型原大，选回自动即可恢复适配。
 
 ## 从服装库到舞台
 
@@ -47,7 +53,7 @@
 ## 安装和升级
 
 1. 准备 Windows x64 版游戏和兼容的 [GakuLoader](https://github.com/Gaku-Mod-Tools/GakuLoader)。关闭游戏、桌面端和乐库。
-2. [下载测试版 GakuActors-v1.1.0-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
+2. [下载测试版 GakuActors-v1.2.0-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
 3. 将压缩包里的两个文件夹解压到包含 `gakumas.exe` 的目录，合并同名目录。保留已有 Loader 和其他插件，确认没有多套一层文件夹。
 4. 双击 `GakuActors/GakuActors.Desktop.exe`。只想打开乐库时，可在该目录运行 `./GakuActors.Desktop.exe --music-only`。也可以在 PowerShell 中运行 `./Repair-Shortcuts.ps1 -Desktop` 创建两个快捷方式。
 

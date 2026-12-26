@@ -1,6 +1,9 @@
 #include "ExternalPmx.hpp"
+#include "PmxBdef.hpp"
 #include "ExternalLiveFace.hpp"
 #include "PmxArmFit.hpp"
+#include "ExternalShoulderFit.hpp"
+#include "PmxSourcePose.hpp"
 #include "ExternalCloth.hpp"
 #include <nlohmann/json.hpp>
 #include <cassert>
@@ -9,7 +12,74 @@
 using namespace GakuActors;
 using namespace GakuActors::pmx_model;
 using Json=nlohmann::json;
+static void shoulderControls(){
+    for(float sign:{-1.f,1.f}){
+        std::string side=sign<0?"Left":"Right";
+        auto arm=side+"Arm",roll=arm+"_Roll_H",clavicle=side+"Shoulder";
+        PmxArmFit::Joints rest={{arm,{sign*.11f,0,0}},{side+"ForeArm",{sign*.11f,-.2f,0}},
+            {side+"Hand",{sign*.11f,-.4f,0}}};
+        PmxArmFit::Joints target={{arm,{sign*.11f,0,0}},{side+"ForeArm",{sign*.31f,0,0}},
+            {side+"Hand",{sign*.51f,0,0}},{clavicle,{sign*.02f,0,0}}};
+        ExternalRig rig;rig.profile="PMX";rig.bones={arm,roll,clavicle,"Spine2"};
+        ExternalPart part;part.vertices={{sign*.13f,0,0},{sign*.14f,0,0},{sign*.13f,.01f,0}};
+        part.triangles={0,1,2};part.normals.assign(3,{0,0,1});part.skin.resize(3);
+        for(auto& w:part.skin){
+            w.index[0]=0;w.weight[0]=.9f;
+            w.index[1]=2;w.weight[1]=.1f;
+        }
+        // A weighted cap above the pivot follows the arm, while the
+        // same weight at the neckline must not rotate into the chest.
+        PmxArmFit fit(rig,rest,target);
+        RigPoint cap{sign*.11f,.02f,0},body=cap;
+        auto identity=[](RigPoint v){return v;};
+        assert(fit.apply(part,0,cap,body,identity));
+        assert(sign*body[0]>.09f&&sign*body[0]<.10f&&body[1]>0&&body[1]<.01f);
+        RigPoint neck{0,.02f,0};body=neck;
+        assert(fit.apply(part,0,neck,body,identity)&&body==neck);
+        std::map<std::string,int> ids={{arm,0},{roll,1},{clavicle,2},{"Spine2",3}};
+        for(std::string profile:{"PMX","FBX"}){
+            rig.profile=profile;rig.parts={part};
+            FitShoulderBand(rig,ids,target);
+            auto& w=rig.parts.front().skin.front();
+            float total=0,upper=0,twist=0;
+            for(int i=0;i<4;++i){
+                total+=w.weight[i];
+                if(w.index[i]<=1)upper+=w.weight[i];
+                if(w.index[i]==1)twist+=w.weight[i];
+            }
+            assert(std::abs(total-1)<1.e-6f&&twist>0);
+            assert((std::abs(upper-.9f)<1.e-6f)==(profile=="PMX"));
+        }
+    }
+}
 static void controls(){
+    shoulderControls();
+    {
+        RigMatrix identity{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        RigMatrix moved=identity;
+        moved[12]=1.125f;moved[13]=1.5f;moved[14]=4;
+        BdefPose pose({{1,2,3},{0,0,0}},{1,-1},{moved,identity});
+        assert(pose.translations==1&&pose.inherited==0);
+        RigWeight weight{};weight.weight[0]=1;
+        assert((pose.deform({0,0,0},weight)==RigPoint{.125f,-.5f,1}));
+        bool rejected=false;
+        try{BdefPose cycle({{},{ }},{1,0},{identity,identity});}
+        catch(const std::runtime_error&){rejected=true;}
+        assert(rejected);
+    }
+    std::vector<std::string> aliases={"left-fore_arm","LeftHand","left_hand","right arm","right_arm","aux"};
+    resolveAliases(aliases,{"","","","","","RIGHT-FOOT"});
+    assert(aliases==std::vector<std::string>({"LeftForeArm","LeftHand","left_hand","right arm","right_arm","RightFoot"}));
+    ExternalRig layers;
+    layers.bones={"Head","LeftEye","RightEye","helper"};
+    auto& layer=layers.parts.emplace_back();
+    layer.pmxSurface=Surface::Face;
+    layer.vertices={{.02f,1,0}};
+    layer.skin.push_back({{.4f,.6f},{1,3}});
+    layer.morphs.push_back({channel("瞳小"),{{.01f,0,0}}});
+    adapt(layers,{-1,0,0,1});
+    assert(layer.pmxSurface==Surface::Iris&&layer.skin[0].weight[0]==1&&layer.skin[0].index[0]==0);
+    assert(irisShapes(layers)==1&&layer.morphs.size()==2&&layer.morphs[0].delta[0][0]==.01f);
     ExternalPart material;
     for(auto [name,expected]:{std::pair{"首元",Finish::Neck},{"脖",Finish::Neck},{"肌",Finish::Skin},
         {"手",Finish::Skin},{"颈饰",Finish::Fabric},{"ArmSkin",Finish::Skin},{"metal_trim",Finish::Metal},{"金屬",Finish::Metal},{"羽根",Finish::Feather},
@@ -89,6 +159,14 @@ static void controls(){
         assert(fit.apply(p,0,source->at("LeftHandIndex2"),result,identity));
         assert(std::abs(result[0]+.4f)<1.e-6f&&std::abs(result[1])<1.e-6f);
     }
+    // An angled digit must invert its own fitted rest frame. The palm is
+    // straight, so applying its inverse alone cannot recover this fingertip.
+    a["LeftHandIndex2"]={.06f,-.38f,0};
+    PmxSourcePose sourcePose(arms,a,b);
+    auto finger=sourcePose.initial("LeftHandIndex1");
+    assert(finger!=sourcePose.initial("LeftHand"));
+    auto tip=ExternalCloth::point(finger,b.at("LeftHandIndex2"));
+    for(int j=0;j<3;++j)assert(std::abs(tip[j]-a.at("LeftHandIndex2")[j])<1.e-6f);
     arms.profile="FBX";assert(PmxArmFit(arms,a,b).frames.empty());
     ExternalPart lock;lock.vertices={{0,0,0},{1,0,0},{0,1,0}};lock.normals={{0,0,1},{0,.6f,.8f},{0,0,-1}};lock.triangles={0,1,2};
     auto smoothed=strandNormals(lock,.5f);
@@ -97,6 +175,8 @@ static void controls(){
     for(auto text:{"髪","Hair","頭髮","发","发+"})assert(classify(text)==Surface::Hair);
     for(auto text:{"目光","アイハイライト","eye_highlight","目HL"})assert(classify(text)==Surface::Glint);
     for(auto text:{"瞳","m_eye","iris","目"})assert(classify(text)==Surface::Iris);
+    for(auto text:{"Eye Whites","eye-white","Eye_White"})assert(classify(text)==Surface::White);
+    assert(eyeBone("eye_L_ctrl")&&eyeBone("eye_R_ctrl")&&!eyeBone("eye_L_ctrl_helper"));
     for(auto text:{"hairpin","发带","洋服","靴","HairAccessory","面饰"})assert(classify(text)==Surface::Body);
     for(auto text:{"睫","眉","口线","teeth","eyelashes","口・鼻線","唇"})assert(classify(text)==Surface::Detail);
     assert(materialSurface("M_eyewhiteshadow_01",.3f)==Surface::Shadow);
@@ -185,12 +265,26 @@ static void checkSoles(ExternalRig rig,const TargetRig& target){
     assert(std::abs(asymmetric.parts[1].vertices[0][1]-asymmetric.parts[0].vertices[0][1]-.02f)<.0001f);
 }
 int wmain(int argc,wchar_t** argv){
+    ExternalRig metric;
+    metric.bones={"Head","LeftFoot","LeftHand","RightHand"};
+    metric.origins={{0,.14f,0},{0,.01f,0},{.05f,0,0},{-.05f,0,0}};
+    auto& part=metric.parts.emplace_back();
+    part.vertices={{0,.12f,0}};
+    part.morphs.push_back({"test",{{.001f,0,0}}});
+    pmx_model::normalizeUnits(metric);
+    pmx_model::normalizeUnits(metric);
+    assert(std::abs(metric.origins[0][1]-1.4f)<1e-5f);
+    assert(std::abs(part.vertices[0][1]-1.2f)<1e-5f);
+    assert(std::abs(part.morphs[0].delta[0][0]-.01f)<1e-5f);
     controls();
     if(argc==1)return 0;
     auto data=Json::parse(std::ifstream(std::filesystem::path(argv[1])));TargetRig target;
     for(auto& [k,v]:data.items())target[k].bind=v.get<RigMatrix>();
-    for(int file=2;file<argc;++file){
-        auto rig=pmx_model::read(argv[file]);
+    const bool audit=argc>2&&std::wstring_view(argv[2])==L"--source-tables";
+    for(int file=audit?3:2;file<argc;++file){
+        SourceTables source;
+        auto rig=pmx_model::read(argv[file],nullptr,&source);
+        auto translated=rig.bones;
         checkSoles(rig,target);
         auto plan=pmx_model::fit(rig,target);
         // Measure the rotation radius of each vertex around its driving digit.
@@ -234,6 +328,15 @@ int wmain(int argc,wchar_t** argv){
         }
         Json info={{"clothSteps",cloth.ticks},{"peakMm",cloth.peak*1000},{"parents",rig.parentInfluences},{"irisShapes",irises},{"panelVertices",cloth.cloth.size()},
             {"legSamples",cloth.legs.size()},{"linkedMorphs",plan.morphs},{"meshCount",rig.parts.size()}};
+        if(audit){
+            info["bones"]=source.bones;
+            info["roles"]=translated;
+            info["parentsByIndex"]=source.parents;
+            info["morphs"]=source.morphs;
+            info["morphKinds"]=source.morphKinds;
+            info["materials"]=source.materials;
+            info["skinTypes"]=source.skinTypes;
+        }
         for(const auto& p:rig.parts){
             std::set<std::string> targets,channels;
             assert(p.vertices.size()==p.skin.size());

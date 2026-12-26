@@ -1,12 +1,35 @@
     struct ExternalFaceLink {void* handle{};int channel{},target{};float last{-1};std::string role;int alternate{-1},secondary{-1};};
 #include "NativeRigCapture.inl"
 #include "NativeGrip.inl"
+#include "NativePmxStage.inl"
+#include "NativeExternalPause.inl"
     struct ExternalDriver {
+        ExternalHold hold;
+        PmxStageDriver pmx;
+        std::map<int,RenderBonePalette> renderPalettes;
+        struct ContactStats {
+            uint64_t frames{},sampleNs{},hairNs{},skirtNs{},publishNs{},panelNs{},batchNs{},totalNs{};
+            uint64_t reads{},changedBones{},tinyChanges{},hairStageNs{},skirtStageNs{};
+            uint64_t panelSolveNs{},panelStageNs{}; // Batch work, separate from Unity-side panelNs.
+        } costs;
         struct SourcePose {
             ExternalFrame timing;
             Scsp::Pivots pivots;
+            Scsp::Jacket jacket;
             std::array<void*,Scsp::Pivots::N> joints{};
-            struct Link {void *native{},*proxy{};int joint{};bool follower{};void* swing{};};
+            struct Link {
+                void *native{},*proxy{};int joint{};bool follower{};void* swing{};
+                int armSegment{-1};
+                RigMatrix sample{};
+                RigPoint lastPosition{};
+                std::array<float,4> lastRotation{};
+            };
+            void *root{},*display{};
+            float applied=1;
+            RigMatrix lastRoot{};
+            uint64_t skipped{};
+            Scsp::HandContact contact;
+            Scsp::HandContact::Adjustment adjustment;
             std::vector<Link> links;
             const void *world{},*rotation{},*write{};
             uint64_t updates{};
@@ -37,7 +60,11 @@
             RigMatrix bind{};
             bool hidden{},failed{},useEnabled{};
         } eyeVisibility;
-        struct Shading {void *source,*target,*block;};
+        struct Shading {void *source,*target;size_t group;bool cleared{};};
+        struct BlockSource {void *source,*block;bool empty{};};
+        std::vector<BlockSource> blockSources;
+        const void *blockEmpty{},*hasBlock{};
+        uint64_t blockReads{},blockWrites{},emptySkips{},emptyReads{},blockClears{};
         std::vector<Shading> shading;
         struct Tint {
             size_t events{};
@@ -169,8 +196,36 @@
             Scsp::Pivots::Frame frame;
             for(int i=0;i<Scsp::Pivots::N;++i)frame[i]=matrix(s.joints[i]);
             auto offsets=s.pivots.solve(frame,grip);
-            for(const auto& link:s.links){
-                auto w=link.follower?matrix(link.native):frame[link.joint];
+            for(auto& link:s.links)
+                link.sample=link.follower?matrix(link.native):frame[link.joint];
+            s.adjustment=s.contact.evaluate(s.links,s.pivots,frame,offsets,grip);
+            // Native FBX bones already inherit the Stage factor. Only the
+            // private world-pose proxies need to mirror it, exactly once.
+            const auto root=matrix(s.root);
+            using P=Scsp::Pivots;
+            auto body=[&](int i){return ExternalCloth::compose(frame[i],s.pivots.bind[i]);};
+            const float scale=ExternalProportion::inherited(body(P::Chest),body(P::Neck),
+                ExternalProportion::uniform(root),s.applied);
+            const bool fixed=s.updates&&root==s.lastRoot&&scale==s.applied;
+            ApplyDisplayScale(s.display,scale,s.applied);
+            auto& jacket=s.jacket;
+            if(!jacket.chains.empty())try{
+                jacket.sample([&](const std::string&,void* h){return matrix(h);});
+                for(auto& c:jacket.chains)for(auto& l:c.links){
+                    if(fixed&&l.last==l.world)continue;
+                    auto p=ExternalCloth::col(l.world,12);
+                    auto q=Scsp::Jacket::rotation(l.world);
+                    void* args[]{p.data(),q.data()};
+                    Call(s.write,require(handleTarget_(l.proxy),"SCSP jacket proxy"),args);
+                    l.last=l.world;
+                }
+            }catch(...){
+                if(!s.updates)throw;
+                jacket.failed=true;
+            }
+            for(size_t linkId=0;linkId<s.links.size();++linkId){
+                auto& link=s.links[linkId];
+                const auto& w=link.sample;
                 RigPoint p=offsets[link.joint];
                 for(int i=0;i<3;++i)p[i]+=w[12+i];
                 auto node=require(handleTarget_(link.native),"SCSP source");
@@ -187,9 +242,13 @@
                         }
                     }
                 }
+                s.adjustment.apply(link.armSegment,p,rotation);
+                if(fixed&&p==link.lastPosition&&rotation==link.lastRotation){++s.skipped;continue;}
                 void* args[]{p.data(),rotation.data()};
                 Call(s.write,proxy,args);
+                link.lastPosition=p;link.lastRotation=rotation;
             }
+            s.lastRoot=root;
             s.timing.commit(frameId,frame[Scsp::Pivots::Head]);
             ++s.updates;
         }catch(...){s.failed=true;Trace("SCSP pose update stopped");}
@@ -271,8 +330,30 @@
         auto rows=Json::array();
         for(auto& [id,d]:externalDrivers_){
             auto row=d.report;row["instance"]=id;row["faceTicks"]=d.ticks;row["faceWrites"]=d.writes;
+            row["motionHold"]={{"active",d.hold.pose.held},{"reused",d.hold.pose.reused},
+                {"captures",d.hold.pose.captures},{"controls",d.hold.controls.size()},
+                {"bones",d.hold.bones.size()},{"draws",d.hold.draws.size()},{"failed",d.hold.failed}};
+            if(!d.pmx.proxies.empty()){
+                const auto& p=d.pmx;
+                row["pmxBdefParts"]=p.streams.size();
+                row["pmxStage"]={{"native",p.carriers.size()},{"proxies",p.proxies.size()},{"eyes",p.eyes.size()},
+                    {"modelScale",p.stage.displayScale},{"bodyScale",p.inherited},{"displayScale",p.applied},
+                    {"swingHairBones",p.hair.size()},{"swingHairSamples",p.hairSamples},
+                    {"swingHairPeakMm",p.hairPeakMm},{"swingHairDeltaMm",p.hairDeltaMm},
+                    {"updates",p.updates},{"skippedWrites",p.skipped},{"failed",p.failed},{"error",p.error},
+                    {"frame",p.timing.frame},{"renderFrame",p.timing.renderFrame},
+                    {"renders",p.timing.renders},{"fallbacks",p.timing.fallbacks}};
+            }
             if(!d.sourcePose.links.empty())row["scspPivots"]={{"count",d.sourcePose.links.size()},
-                {"updates",d.sourcePose.updates},{"error",d.sourcePose.failed},{"offsets",d.sourcePose.pivots.delta}};
+                {"bodyScale",d.sourcePose.applied},
+                {"updates",d.sourcePose.updates},{"skippedWrites",d.sourcePose.skipped},{"error",d.sourcePose.failed},{"offsets",d.sourcePose.pivots.delta}};
+            if(d.sourcePose.contact.ready){
+                // Keep existing MCP fields. No hand or finger rotation is applied.
+                row["scspPivots"]["handContactDegrees"]=std::array<float,2>{};
+                row["scspPivots"]["indexContactDegrees"]=std::array<float,2>{};
+                row["scspPivots"]["nativeFitReady"]=true;
+                row["scspPivots"]["nativeWristShiftMm"]=d.sourcePose.adjustment.shiftMm;
+            }
             if(!d.sourcePose.links.empty()){
                 auto& t=d.sourcePose.timing;
                 row["poseTiming"]={{"frame",t.frame},{"renders",t.renders},{"fallbacks",t.fallbacks},
@@ -289,10 +370,24 @@
                          {"writeErrors",d.grip.writeErrors},
                          {"bound",d.grip.source!=nullptr},{"writes",d.grip.writes},{"errors",d.grip.errors}};
             row["renderSync"]={{"events",d.liveWrites},{"colors",d.tints.size()},{"unchanged",d.unchanged},
+                {"blockSources",d.blockSources.size()},{"blockReads",d.blockReads},{"blockWrites",d.blockWrites},
+                {"emptySkips",d.emptySkips},{"emptyReads",d.emptyReads},{"blockClears",d.blockClears},
+                {"hasBlockAvailable",bool(d.hasBlock)},{"blockError",d.shadingFailed},
                 {"checks",d.liveChecks},{"mismatch",d.liveMismatch},{"writes",d.tintWrites},{"error",d.tintFailed||d.forwardFailed}};
             row["headMatrix"]={{"sources",d.faceMatrices.size()},{"writes",d.matrixWrites},{"error",d.matrixError}};
             row["hairFrame"]={{"sources",d.hairFrames.size()},{"writes",d.directionWrites},{"error",d.directionError}};
             auto& cloth=d.cloth;
+            auto& jacket=d.sourcePose.jacket;
+            row["jacket"]={{"chains",jacket.chains.size()},{"recovered",jacket.active},
+                           {"recoveries",jacket.recoveries},{"error",jacket.failed}};
+            const auto& perf=d.costs;
+            row["contactTiming"]={{"frames",perf.frames},{"sampleNs",perf.sampleNs},
+                {"hairStageNs",perf.hairStageNs},{"skirtStageNs",perf.skirtStageNs},
+                {"panelSolveNs",perf.panelSolveNs},{"panelStageNs",perf.panelStageNs},
+                {"reads",perf.reads},{"changedBones",perf.changedBones},{"tinyChanges",perf.tinyChanges},
+                {"sleeveSearchNs",d.strands.sleeveSearchNs},{"surfaceRepairNs",d.strands.surfaceRepairNs},
+                {"hairNs",perf.hairNs},{"skirtNs",perf.skirtNs},{"publishNs",perf.publishNs},
+                {"panelNs",perf.panelNs},{"batchNs",perf.batchNs},{"totalNs",perf.totalNs}};
             auto& s=d.strands;
             auto& fit=d.tensile;
             row["panelFit"]={{"ticks",fit.ticks},{"edges",fit.edges.size()},{"failed",fit.failed},
@@ -314,6 +409,27 @@
             row["dynamicSkirt"]={{"vertices",cloth.cloth.size()},{"legSamples",cloth.legs.size()},
                 {"ticks",cloth.ticks},{"contacts",cloth.contacts},{"uploads",cloth.uploads},
                 {"limited",cloth.limited},{"layerPairs",cloth.layers.size()},{"peakMm",cloth.peak*1000},{"failed",cloth.failed}};
+            row["skirtProxy"]={{"nodes",cloth.proxy.axis.size()},{"mapped",cloth.proxy.mapped},
+                {"faces",cloth.faces.size()},{"possible",cloth.proxy.possible},
+                {"visits",cloth.proxy.visits},{"rejected",cloth.proxy.rejected}};
+            // Inspect actual hem travel only on request. Report in the hip
+            // frame so a stage rotation or a jump cannot look like a fold.
+            if(cloth.ticks&&!cloth.failed&&cloth.scale>0&&cloth.hip>=0){
+                using C=ExternalCloth;
+                const auto up=C::unit(C::col(cloth.skin[cloth.hip],4));
+                float rest=0,posed=0,finalDrop=0;size_t count=0;
+                for(size_t i=0;i<cloth.cloth.size();++i){
+                    auto p=cloth.cloth[i].rest;
+                    float drop=cloth.center[1]-p[1];
+                    if(drop<.09f)continue;
+                    ++count;rest+=drop;
+                    posed-=C::dot(up,cloth.posed[i])/cloth.scale;
+                    auto world=C::point(cloth.blend[i],C::add(p,cloth.offset[i]));
+                    finalDrop-=C::dot(up,C::sub(world,cloth.origin))/cloth.scale;
+                }
+                if(count)row["dynamicSkirt"]["hem"]={{"samples",count},{"restMm",rest*1000/count},
+                    {"posedMm",posed*1000/count},{"finalMm",finalDrop*1000/count}};
+            }
             if(d.lip.initialized){
                 row["lipMotion"]={{"target",d.lip.before},{"applied",d.lip.after},{"spanMs",d.lip.spanMs},{"emptyHolds",d.lip.emptyHolds}};
                 if(d.probeLips){
@@ -434,17 +550,47 @@
             d.report["rearEyeError"]=true;
         }
     }
-    template<class Solver> void TickCloth(Solver& c){
-        if(c.failed||c.used.empty())return;
+    template<class Solver> bool SampleCloth(Solver& c,ExternalDriver::ContactStats& stats,
+            const std::vector<RigMatrix>* modelPose=nullptr){
+        if(c.failed||c.used.empty())return false;
+        try{
+            bool changed=!c.ticks;
+            for(int k:c.used){
+                RigMatrix pose{};
+                if(modelPose)pose=modelPose->at(k); // Already includes the bind matrix.
+                else{
+                    auto bone=handleTarget_(c.handles[k]);
+                    auto value=bone?Call(c.read,bone):nullptr;
+                    if(!value)throw std::runtime_error("Cloth bone unavailable");
+                    RigMatrix m{};std::memcpy(m.data(),unbox_(value),sizeof(m));
+                    pose=c.compose(m,c.bind[k]);
+                    ++stats.reads;
+                }
+                if(pose!=c.skin[k]){
+                    ++stats.changedBones;
+                    stats.tinyChanges+=ExternalFrame::same(pose,c.skin[k]);
+                    changed=true;
+                }
+                c.skin[k]=pose;
+            }
+            return changed;
+        }catch(...){c.failed=true;return true;} // Restore on the Unity thread.
+    }
+    template<class Solver> static void SolveCloth(Solver& c) noexcept {
+        if(!c.failed)try{c.solve();}catch(...){c.failed=true;}
+    }
+    template<class Solver> void PublishCloth(Solver& c){
         auto upload=[&](ExternalCloth::Panel& p,bool restore){
             if(!p.mesh)return;
             auto mesh=handleTarget_(p.mesh),buffer=handleTarget_(p.buffer);
             if(!mesh||!buffer||arrayLength_(buffer)!=p.count)throw std::runtime_error("Cloth buffer");
             auto data=static_cast<char*>(buffer)+4*sizeof(void*);
+            const bool bulk=!restore&&p.publish.ready(p);
             bool changed=false;
-            for(auto [j,i]:p.links){
+            if(bulk)changed=p.publish.positions(data,p.stagedPositions.data());
+            else for(auto [j,i]:p.links){
                 auto v=c.cloth[i].rest;
-                if(!restore)v=c.add(v,c.offset[i]);
+                if(!restore)v=p.stagedPositions.empty()?c.add(v,c.offset[i]):p.stagedPositions[j];
                 auto dst=data+j*sizeof(RigPoint);
                 if(std::memcmp(dst,v.data(),sizeof(v))){
                     std::memcpy(dst,v.data(),sizeof(v));changed=true;
@@ -459,25 +605,18 @@
                     };
                     auto n=handleTarget_(p.normalBuffer);
                     auto t=p.tangentBuffer?handleTarget_(p.tangentBuffer):nullptr;
-                    p.updateFrames(reinterpret_cast<const RigPoint*>(data),reinterpret_cast<RigPoint*>(arrayData(n)),
-                        p.tangentBuffer?reinterpret_cast<ExternalCloth::Panel::T*>(arrayData(t)):nullptr,restore);
+                    auto normals=reinterpret_cast<RigPoint*>(arrayData(n));
+                    auto tangents=p.tangentBuffer?reinterpret_cast<ExternalCloth::Panel::T*>(arrayData(t)):nullptr;
+                    if(bulk)p.publish.directions(p,normals,tangents);
+                    else if(!restore&&!p.stagedNormals.empty())p.copyFrames(normals,tangents);
+                    else p.updateFrames(reinterpret_cast<const RigPoint*>(data),normals,tangents,restore);
                     args[0]=n;Call(p.setNormals,mesh,args);
                     if(t){args[0]=t;Call(p.setTangents,mesh,args);}
                 }
             }
         };
         try{
-            bool changed=!c.ticks;
-            for(int k:c.used){
-                auto bone=handleTarget_(c.handles[k]);
-                auto value=bone?Call(c.read,bone):nullptr;
-                if(!value)throw std::runtime_error("Cloth bone unavailable");
-                RigMatrix m{};std::memcpy(m.data(),unbox_(value),sizeof(m));
-                auto pose=c.compose(m,c.bind[k]);
-                changed|=pose!=c.skin[k];c.skin[k]=pose;
-            }
-            if(!changed)return;
-            c.solve();
+            if(c.failed)throw std::runtime_error("Cloth update failed");
             for(auto& p:c.parts)upload(p,false);
             if(c.ticks==1||c.ticks==120)
                 Trace((std::string(std::is_same_v<Solver,ExternalStrands>?"External strand contact tick=":"External skirt collision tick=")+std::to_string(c.ticks)+
@@ -563,12 +702,50 @@
         }
     }
     const void* poseFrameMethod_{};
-    void TickExternalFaces(bool defer,bool render=false){
+    using ContactClock=std::chrono::steady_clock;
+    struct ContactTimer {
+        uint64_t& total;
+        ContactClock::time_point start=ContactClock::now();
+        ~ContactTimer(){total+=std::chrono::duration_cast<std::chrono::nanoseconds>(ContactClock::now()-start).count();}
+    };
+    template<class Solver> struct ContactTask {
+        Solver* solver{};
+        uint64_t* elapsed{};
+        uint64_t* staging{};
+        void operator()() noexcept {
+            {ContactTimer timer{*elapsed};SolveCloth(*solver);}
+            if(solver->failed||!staging)return;
+            ContactTimer timer{*staging};
+            try{
+                for(auto& p:solver->parts)if(p.mesh)p.stage(solver->cloth,solver->offset);
+            }catch(...){
+                // Low memory: publish with the original synchronous path.
+                for(auto& p:solver->parts){
+                    p.stagedPositions.clear();p.stagedNormals.clear();p.stagedTangents.clear();
+                }
+            }
+        }
+    };
+    void TickExternalFaces(const ExternalPause::Api& motion,bool defer,bool render=false){
         std::optional<std::vector<void*>> constraints;
+        std::optional<ExternalPause> pause;
         std::optional<int> frameId;
+        struct Pending {
+            ExternalDriver* driver;
+            std::optional<GripChannels::Mix> grip;
+            ContactTask<ExternalStrands> hair;
+            ContactTask<ExternalCloth> skirt;
+            ContactTask<ExternalPanelFit> panel;
+        };
+        std::vector<Pending> pending;
+        pending.reserve(externalDrivers_.size());
+        ContactBatch batch;
+        batch.tasks.reserve(2*externalDrivers_.size());
         for(auto& [id,d]:externalDrivers_){
             auto& pose=d.sourcePose;
-            if(pose.links.empty()){
+            auto& pmx=d.pmx;
+            const bool stage=!pmx.proxies.empty();
+            if(!stage&&pose.links.empty()){
                 if(render)continue;
             }else{
                 if(!frameId){
@@ -579,10 +756,12 @@
                     }catch(...){}
                 }
                 if(!render&&defer){
-                    try{pose.timing.observe(*frameId,SourceMatrix(pose,pose.joints[Scsp::Pivots::Head]));}catch(...){}
+                    if(!stage)try{pose.timing.observe(*frameId,SourceMatrix(pose,pose.joints[Scsp::Pivots::Head]));}catch(...){}
                     continue;
                 }
-                if(!pose.timing.begin(*frameId,render))continue;
+                if(stage){
+                    if(pmx.failed||!pmx.timing.begin(*frameId,render))continue;
+                }else if(!pose.timing.begin(*frameId,render))continue;
             }
             if(!d.attachments.empty()&&std::chrono::steady_clock::now()>=d.nextAttachmentCheck){
                 d.nextAttachmentCheck=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
@@ -599,11 +778,56 @@
                     }catch(...){Trace("External attachment visibility failed");}
                 }
             }
+            ++d.costs.frames;
+            ContactTimer total{d.costs.totalNs};
             auto grip=SampleGrip(d.grip,constraints);
-            TickSourcePose(d.sourcePose,frameId.value_or(-1),grip.value_or(GripChannels::Mix{}));
-            TickCloth(d.cloth);
-            TickCloth(d.strands);
-            TickCloth(d.tensile);
+            auto& item=pending.emplace_back(Pending{&d,grip,{},{},{}});
+            if(!d.hold.controls.empty()){
+                if(!pause)pause=ExternalPause::read(motion);
+                if(HoldExternal(d.hold,pose.failed?nullptr:pause->find(id),grip.value_or(GripChannels::Mix{}))){
+                    auto& timing=stage?pmx.timing:pose.timing;
+                    timing.commit(frameId.value_or(-1),timing.shown);
+                    continue;
+                }
+            }
+            if(stage){
+                TickPmxStage(pmx,frameId.value_or(-1));
+                if(pmx.failed){pending.pop_back();continue;}
+            }else TickSourcePose(d.sourcePose,frameId.value_or(-1),grip.value_or(GripChannels::Mix{}));
+            if(!d.tensile.used.empty()){
+                ContactTimer timer{d.costs.panelNs};
+                // PMX draws the offsets directly and keeps its own surface frames.
+                // Use the same model-space matrices as PublishPmx, before
+                // the display root adds scale and world-space rounding.
+                if(SampleCloth(d.tensile,d.costs,stage?&pmx.palette:nullptr))
+                    item.panel={&d.tensile,&d.costs.panelSolveNs,pmx.streams.empty()?&d.costs.panelStageNs:nullptr};
+            }
+            ContactTimer sample{d.costs.sampleNs};
+            if(SampleCloth(d.cloth,d.costs))item.skirt={&d.cloth,&d.costs.skirtNs,&d.costs.skirtStageNs};
+            if(SampleCloth(d.strands,d.costs))item.hair={&d.strands,&d.costs.hairNs,&d.costs.hairStageNs};
+        }
+        if(pending.empty())return;
+        // Launch expensive strand searches first. Never call Unity from a job.
+        for(auto& p:pending)if(p.hair.solver)batch.add(p.hair);
+        for(auto& p:pending)if(p.skirt.solver)batch.add(p.skirt);
+        for(auto& p:pending)if(p.panel.solver)batch.add(p.panel);
+        auto start=ContactClock::now();
+        if(!batch.tasks.empty())batch.solve();
+        auto wall=std::chrono::duration_cast<std::chrono::nanoseconds>(ContactClock::now()-start).count();
+        for(auto& item:pending){
+            auto& d=*item.driver;
+            auto& grip=item.grip;
+            d.costs.batchNs+=wall; // Shared wall time. Count once, never sum across actors.
+            ContactTimer total{d.costs.totalNs}; // Unity work only, excluding the batch.
+            {
+                ContactTimer timer{d.costs.publishNs};
+                if(item.skirt.solver&&d.pmx.streams.empty())PublishCloth(d.cloth);
+                if(item.hair.solver&&d.pmx.streams.empty())PublishCloth(d.strands);
+            }
+            if(item.panel.solver&&d.pmx.streams.empty()){
+                ContactTimer timer{d.costs.panelNs};
+                PublishCloth(d.tensile);
+            }
             if(grip)TickGrip(d.grip,*grip);
             SampleCapture(d.capture);
             TickEyeVisibility(d);
@@ -683,12 +907,33 @@
                 }
             }catch(...){d.directionError=true;Trace("External hair direction sync unavailable");}
             if(!d.shadingFailed)try{
-                for(auto& pair:d.shading){
-                    auto src=handleTarget_(pair.source),dst=handleTarget_(pair.target),block=handleTarget_(pair.block);
-                    if(!src||!dst||!block)continue;
+                // Snapshot each donor once per update. Never cache a nonempty
+                // block across frames: native lighting may change any field.
+                for(auto& group:d.blockSources){
+                    auto src=handleTarget_(group.source),block=handleTarget_(group.block);
+                    if(!src||!block)continue;
                     void* args[]{block};
-                    Call(d.getBlock,src,args);
-                    Call(d.setBlock,dst,args);
+                    Call(d.getBlock,src,args);++d.blockReads;
+                    auto empty=d.blockEmpty?Call(d.blockEmpty,block):nullptr;
+                    group.empty=empty&&*static_cast<bool*>(unbox_(empty));
+                    if(group.empty)++d.emptyReads;
+                }
+                for(auto& pair:d.shading){
+                    auto& group=d.blockSources[pair.group];
+                    auto src=handleTarget_(pair.source),dst=handleTarget_(pair.target),block=handleTarget_(group.block);
+                    if(!src||!dst||!block)continue;
+                    if(group.empty){
+                        // Private imported renderer. An empty object can itself
+                        // keep HasPropertyBlock true. Clear its override instead.
+                        if(d.hasBlock){
+                            auto present=Call(d.hasBlock,dst);
+                            if(present&&!*static_cast<bool*>(unbox_(present))){++d.emptySkips;continue;}
+                        }else if(pair.cleared){++d.emptySkips;continue;}
+                    }
+                    void* args[]{group.empty?nullptr:block};
+                    Call(d.setBlock,dst,args);++d.blockWrites;
+                    pair.cleared=group.empty;
+                    if(group.empty)++d.blockClears;
                 }
             }catch(...){d.shadingFailed=true;d.report["shadingError"]=true;}
             if(!d.face||!d.read||!d.write||d.links.empty()||d.failed)continue;
@@ -786,7 +1031,11 @@
                 d.ticks++;
             }catch(...){d.failed=true;Trace("External face source no longer available");}
         }
+        // All face weights and collision workers must be committed first,
+        // including drivers with no facial channels.
+        for(auto& item:pending)if(!item.driver->pmx.streams.empty())PublishPmx(*item.driver);
     }
+#include "NativePmxPublish.inl"
     static std::string FaceRole(std::string name){
         auto sep=name.find_last_of(".|:");if(sep!=std::string::npos)name.erase(0,sep+1);
         for(auto& c:name)c=char(std::tolower((unsigned char)c));

@@ -235,7 +235,18 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
         float lower=std::clamp((std::abs(v[0])-std::abs(from.at(std::string(side)+"ForeArm")[0]))/std::max(.01f,std::abs(from.at(std::string(side)+"Hand")[0]-from.at(std::string(side)+"ForeArm")[0])),0.f,1.f);
         // Preserve the full shoulder span. Blend back to the carrier on
         // the upper arm only, so the forearm, hand and props stay aligned.
-        if(j+1==anchors.size())t*=upper;
+        if(j+1==anchors.size()){
+            // The arm-length blend must not rescale head attachments. Fade
+            // out the carrier's reach from shoulder to head, keeping the
+            // original shoulder envelope and all mixed weights continuous.
+            float blend=1;
+            if(rig.profile=="PMX"&&headWeight>0&&neckSpan>.001f){
+                float h=std::clamp((rest[1]-from.at("Neck")[1])/neckSpan,0.f,1.f);
+                blend-=headWeight*h*h*(3-2*h);
+            }
+            t*=upper*blend;
+            arm*=blend;
+        }
         for(int c=1;c<3;c++)v[c]+=(1-t)*(a[c]-lo[c])+t*(b[c]-hi[c]);
         float torso=std::clamp((v[1]-to.at("Hips")[1])/(to.at("LeftArm")[1]-to.at("Hips")[1]),0.f,1.f);
         v[0]+=arm*((1-torso)*(1-upper)*offset("Arm")+(upper-lower)*offset("ForeArm")+lower*offset("Hand"));
@@ -573,6 +584,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
         if(inserted){plan.bones.push_back(target.at(key));plan.targets.push_back(key);}
         remap[i]=it->second;
     }
+    if(rig.profile=="PMX")plan.pmxMap=remap;
     ExternalSwing swing(target,to,plan,unique,rig.profile,!useNative&&std::any_of(plan.targets.begin(),plan.targets.end(),
         [](auto& name){return name.find("Skirt")!=std::string::npos;}));
     // Preserve each authored rotation radius before several source bones
@@ -633,6 +645,8 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             float headWeight=0;
             for(int k=0;k<4;++k)if(w.weight[k]>0&&plan.targets.at(remap.at(w.index[k]))=="Head")
                 headWeight+=w.weight[k];
+            if(part.pmxHead.size()==part.vertices.size())
+                headWeight=std::max(headWeight,part.pmxHead[i].mass);
             v=fit(v,std::min(headWeight,1.f));
             if(heelLift!=0&&original[1]<ankleY+shinLength){
                 float legWeight=0;

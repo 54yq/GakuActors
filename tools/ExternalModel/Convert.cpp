@@ -100,7 +100,8 @@ static int run(int argc,wchar_t** argv){
         const bool pmx=whole&&!_wcsicmp(source.extension().c_str(),L".pmx");
         if(!source.is_absolute()||source.native().starts_with(L"\\\\")||(!pmx&&_wcsicmp(source.extension().c_str(),L".fbx")))
             throw std::runtime_error("Local FBX required");
-        auto rig=pmx?pmx_model::read(source):ReadExternalRig(source);
+        pmx_model::DisplayRest display;
+        auto rig=pmx?pmx_model::read(source,nullptr,nullptr,&display):ReadExternalRig(source);
         if(!pmx)Wearables::prepareFace(rig,source,whole);
         if(previewWear){
             auto data=Json::parse(std::ifstream(fs::path(argv[3])));
@@ -114,6 +115,7 @@ static int run(int argc,wchar_t** argv){
             auto base=card.stem().string();
             int primary=HeadParts::baseMask(selection,base,cards);
             auto plan=pmx?pmx_model::fit(rig,target):FitExternalRig(rig,target);
+            display.restore(rig);
             std::vector<int> roles;
             if(!whole){
                 if(selection&Outfit::Body)roles=Outfit::retain(rig,plan,primary&31,slots);
@@ -346,7 +348,8 @@ static int run(int argc,wchar_t** argv){
             if(_wcsicmp(path.extension().c_str(),ext)||!fs::is_regular_file(path))throw std::runtime_error(pmx?"需要本地 PMX 文件":"需要本地 FBX 文件");
             auto p=fs::canonical(path);if(p.native().starts_with(L"\\\\"))throw std::runtime_error("Unsupported path");
             std::string title;
-            auto rig=pmx?pmx_model::read(p,&title):ReadExternalRig(p);
+            pmx_model::DisplayRest display;
+            auto rig=pmx?pmx_model::read(p,&title,nullptr,!dry&&!registered.contains(p)?&display:nullptr):ReadExternalRig(p);
             if(!pmx)Wearables::prepareFace(rig,p,true);
             // Decoding is required even for audits and models with supplied
             // thumbnails. File size and extension alone can pass a broken image.
@@ -368,6 +371,7 @@ static int run(int argc,wchar_t** argv){
             }
             progress(35,"适配骨骼与蒙皮");
             auto info=pmx?pmx_model::fit(rig,target):FitExternalRig(rig,target);
+            display.restore(rig);
             progress(70,"检查角色卡与预览图");
             auto id=keyOf(p);
             if(found)id=registered.at(p);

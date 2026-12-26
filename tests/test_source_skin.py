@@ -13,6 +13,36 @@ def mesh(indices, weights=None):
 
 
 class SourceSkin(unittest.TestCase):
+    def test_scsp_unweighted_arm_parents(self):
+        from source_skin import restore_scsp_arms
+        ns = SimpleNamespace
+        shoulder = ns(path_id=1, read=lambda: ns(m_GameObject=ns(read=lambda: ns(m_Name='LeftShoulder'))))
+        child = ns(m_Father=ns(read=lambda: ns(m_Father=shoulder)),
+                   m_LocalPosition=ns(x=0,y=0,z=0), m_LocalRotation=ns(x=0,y=0,z=0,w=1),
+                   m_LocalScale=ns(x=1,y=1,z=1))
+        transforms = [ns(read=lambda: child)]
+        original = [('LeftArm1_rot', 'LeftArm', object())]
+        bones = original.copy()
+        restore_scsp_arms(bones, transforms, {})
+        self.assertEqual(bones, original + [('LeftArm','LeftShoulder',original[0][2])])
+        restore_scsp_arms(bones, transforms, {})
+        self.assertEqual(len(bones), 2)
+        bones = original.copy()
+        restore_scsp_arms(bones, transforms, {'LeftArm': 1})
+        self.assertEqual(bones, original)
+        child.m_LocalPosition.x = .03
+        restore_scsp_arms(bones, transforms, {})
+        self.assertEqual(bones, original)
+
+    def test_nape_uses_rear_reflection_table(self):
+        from scsp_materials import renderer_name
+        for name in ('hairNape', 'HairNape_02'):
+            label = renderer_name(name, [SimpleNamespace(m_Name='M_hair_01')])
+            self.assertRegex(label, r'^backHair-[0-9]+$')
+            self.assertEqual(hair_slot(name), 'backHair')
+            self.assertEqual(hair_slot(label), hair_slot(name))
+        self.assertIsNone(hair_slot('hairNapePin'))
+
     def test_segmented_hair_slots(self):
         for name, slot in [('FrontHair', 'frontHair'), ('frontHair02', 'frontHair'),
                            ('sideHair_01', 'sideHair'), ('BACKHAIR-2', 'backHair'),

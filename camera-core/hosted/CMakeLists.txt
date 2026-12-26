@@ -95,6 +95,16 @@ add_library(${LOCALIFY_TARGET} SHARED ${LOCALIFY_SHARED_SOURCES} ${HOSTED_SOURCE
     "${ROOT}/../src/Plugin.cpp"
     "${ROOT}/../src/ExternalFbx.cpp"
     "${ROOT}/../src/ExternalRig.cpp")
+    # Staged builds may preserve older header timestamps. Make the shared
+    # layout part of each consuming translation unit's compiler command.
+    set(ACTORS_LAYOUT "${ROOT}/../src/ExternalFbx.hpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ACTORS_LAYOUT}")
+    file(SHA256 "${ACTORS_LAYOUT}" ACTORS_LAYOUT_HASH)
+    set_property(SOURCE "${ROOT}/../src/Plugin.cpp" "${ROOT}/../src/ExternalFbx.cpp"
+        "${ROOT}/../src/ExternalRig.cpp" APPEND PROPERTY COMPILE_DEFINITIONS
+        "GAKUACTORS_LAYOUT_HASH=\"${ACTORS_LAYOUT_HASH}\"")
+    # The integrated actor renderer exceeds the standard COFF section limit.
+    set_property(SOURCE "${ROOT}/../src/Plugin.cpp" APPEND PROPERTY COMPILE_OPTIONS /bigobj)
 target_compile_definitions(${LOCALIFY_TARGET} PRIVATE GKMS_HOSTED=1 GKMS_WINDOWS=1 GKMS_CAMERA_ONLY=1 GKMS_ACTORS_INTEGRATED=1)
 target_include_directories(${LOCALIFY_TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${ROOT}/../include" "${ROOT}/../src" "${ROOT}/../vendor" "${ROOT}/../vendor/imgui")
 target_include_directories(${LOCALIFY_TARGET} PRIVATE

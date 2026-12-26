@@ -74,7 +74,7 @@ inline Surface classify(const std::string& raw){
     auto n=folded(raw);
     if(containsAny(n,{"飾","饰","アクセ","accessory","ornament","hairpin","髪留","髪飾","发夹","发带","hairband","ribbon","リボン"}))return Surface::Body;
     if(containsAny(n,{"目影","眼影","eyeshadow","eye_shadow","目の影","瞼影","顔影","face_shadow"}))return Surface::Shadow;
-    if(containsAny(n,{"目白","白目","眼白","sclera","eyewhite","eye_white"}))return Surface::White;
+    if(containsAny(n,{"目白","白目","眼白","sclera","eyewhite","eye_white","eye white","eye-white"}))return Surface::White;
     if(oralName(n)||containsAny(n,{"眉","睫","まつげ","まつ毛","睫毛","二重","アイライン","eyeline","eyelid","lash","brow","口线","口線","鼻線"}))return Surface::Detail;
     if(containsAny(n,{"目光","眼光","瞳光","目hl","瞳hl","ハイライト","catchlight","eyelight","eye_light","eye_highlight","瞳ハイ"})&&!containsAny(n,{"hair","髪","发"}))return Surface::Glint;
     if(n=="eye_l"||n=="eye_r"||n=="left_eye"||n=="right_eye"||n=="目"||n=="眼"||n=="眼睛"||n=="eye"||n=="eyes"||n=="m_eye"||
@@ -92,7 +92,8 @@ inline bool eyeBone(const std::string& name){
     auto n=folded(name);
     return n=="左目"||n=="右目"||n=="左眼"||n=="右眼"||n=="eye_l"||n=="eye_r"||
         n=="lefteye"||n=="righteye"||n=="left_eye"||n=="right_eye"||
-        n=="eye.l"||n=="eye.r"||n=="左目光"||n=="右目光";
+        n=="eye.l"||n=="eye.r"||n=="左目光"||n=="右目光"||
+        n=="eye_l_ctrl"||n=="eye_r_ctrl";
 }
 inline bool humanoid(const std::string& name){
     if(name=="Hips"||name=="Spine"||name=="Spine1"||name=="Spine2"||name=="Neck"||name=="Head")return true;
@@ -105,6 +106,34 @@ inline bool humanoid(const std::string& name){
 }
 inline bool secondaryBone(const std::string& n){
     return containsAny(folded(n),{"hair","skirt","apron","bust","opai"});
+}
+// Never merge joints by the shortened display labels saved by MMD.
+inline void resolveAliases(std::vector<std::string>& bones,const std::vector<std::string>& english){
+    auto token=[](std::string s){
+        std::erase_if(s,[](char c){return c=='_'||c=='-'||c==' ';});
+        return folded(s);
+    };
+    std::map<std::string,std::string> roles;
+    for(auto k:{"Hips","Spine","Spine1","Spine2","Neck","Head"})roles[token(k)]=k;
+    for(std::string side:{"Left","Right"})
+        for(auto k:{"Shoulder","Arm","ForeArm","Hand","UpLeg","Leg","Foot","ToeBase"})
+            roles[token(side+k)]=side+k;
+    std::map<std::string,std::vector<size_t>> matches;
+    for(size_t i=0;i<bones.size();++i){
+        const auto& n=bones[i];
+        if(humanoid(n)||eyeBone(n)||secondaryBone(n))continue;
+        auto a=roles.find(token(n)),b=roles.find(token(english.at(i)));
+        if(a!=roles.end()&&b!=roles.end()&&a!=b)continue;
+        if(humanoid(english[i])&&b==roles.end()){
+            // Numbered finger and roll bones retain the established mapping.
+            if(a==roles.end())matches[english[i]].push_back(i);
+            continue;
+        }
+        if(a==roles.end())a=b;
+        if(a!=roles.end())matches[a->second].push_back(i);
+    }
+    for(auto& [key,ids]:matches)
+        if(ids.size()==1&&std::find(bones.begin(),bones.end(),key)==bones.end())bones[ids[0]]=key;
 }
 inline bool wingBone(const std::string& name){
     auto n=folded(name);
@@ -153,11 +182,29 @@ inline void adapt(ExternalRig& rig,const std::vector<int>& parents){
                 int resolved=anchor[source];
                 if(source!=resolved)++rig.parentInfluences;
                 w.index[k]=resolved;
+                // Helpers can collapse onto the same parent. Keep each joint
+                // once, retaining total influence and the original eye mask.
+                for(int j=0;j<k;++j)if(w.weight[j]>0&&w.index[j]==resolved){
+                    w.weight[j]+=w.weight[k];w.weight[k]=0;break;
+                }
                 if(isHair[resolved])animatedHair=true;
             }
+            int next=0;
+            for(int k=0;k<4;++k)if(w.weight[k]>0){
+                w.index[next]=w.index[k];w.weight[next++]=w.weight[k];
+            }
+            for(;next<4;++next){w.index[next]=0;w.weight[next]=0;}
             if(eyeSurface||mixed)part.pmxEyes.push_back(eyeSurface?1.f:amount);
         }
         if(!eyeSurface&&std::none_of(part.pmxEyes.begin(),part.pmxEyes.end(),[](float f){return f>0;}))part.pmxEyes.clear();
+        // A whole partition driven by eye branches is an eye layer even
+        // when it shares a generic face atlas. Never reclassify mixed skin.
+        if(mixed&&!part.pmxEyes.empty()&&std::all_of(part.pmxEyes.begin(),part.pmxEyes.end(),
+                [](float w){return w>=.999f;})){
+            auto n=folded(part.authoredName);
+            part.pmxSurface=(n=="hl"||n.starts_with("hl_")||n.ends_with("_hl")||
+                containsAny(n,{"highlight","glint","光点"}))?Surface::Glint:Surface::Iris;
+        }
         // The shared fitter uses this tag to constrain the lever of long locks.
         if(part.pmxSurface==Surface::Hair&&animatedHair)part.meshName="hair";
     }
@@ -242,6 +289,7 @@ inline std::string channel(std::string name){
         {"ウィンク２右","eye_011"},{"wink_l","eye_005"},{"wink_r","eye_004"}
     };
     auto n=folded(name);
+    if(n=="瞳小"||n=="瞳縮小"||n=="iris_small"||n=="pupil small")return "iris_001";
     if(auto it=channels.find(n);it!=channels.end())return it->second;
     if((n.starts_with("mouth_")||n.starts_with("eye_")||n.starts_with("brow_"))&&
        n.size()==n.find('_')+4&&n.find_first_not_of("0123456789",n.size()-3)==n.npos)return n;
@@ -271,7 +319,12 @@ inline int irisShapes(ExternalRig& rig){
             shrink.delta.push_back({.35f*w*(center[side][0]-v[0]),.35f*w*(center[side][1]-v[1]),0});
             hide.delta.push_back({0,0,-.014f*w});
         }
-        if(active){p.morphs.push_back(std::move(shrink));p.morphs.push_back(std::move(hide));count+=2;}
+        if(active){
+            if(std::none_of(p.morphs.begin(),p.morphs.end(),[](const auto& m){return m.name=="iris_001";})){
+                p.morphs.push_back(std::move(shrink));++count;
+            }
+            p.morphs.push_back(std::move(hide));++count;
+        }
     }
     return count;
 }

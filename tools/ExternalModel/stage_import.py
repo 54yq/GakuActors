@@ -17,7 +17,7 @@ def stage(args):
     (root/'tests').mkdir()
     for name in ('external_pose.exe', 'external_rig.exe'):
         shutil.copyfile(args.bin/name, root/name)
-    for name in ('import_job.py','scsp_materials.py','wardrobe.py','facewear.py','convert_cast.py','live_surface.py','live_hair.py',
+    for name in ('import_job.py','scsp_materials.py','source_outline.py','wardrobe.py','facewear.py','convert_cast.py','live_surface.py','live_hair.py',
                  'check_surface.py','stage_cast.py','verify_cast.py','source_face.py',
                  'live_profiles.json','limb_fit.py','jaw_ribbons.py','source_job.py',
                  'source_skin.py','uma_parts.py','source_requirements.py'):

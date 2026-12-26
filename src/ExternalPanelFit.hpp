@@ -1,5 +1,6 @@
 #pragma once
 #include "ExternalStrands.hpp"
+#include "ExternalProportion.hpp"
 #include <map>
 
 namespace GakuActors {
@@ -416,6 +417,7 @@ struct ExternalPanelFit : ExternalCloth {
     }
 
     void prepare(const ExternalRig& rig,const RigPlan& plan){
+        sourceContact=rig.profile=="PMX"&&plan.pmxSource;
         parts.resize(rig.parts.size());
         using Key=std::tuple<P,std::array<int,4>,std::array<float,4>>;
         std::map<Key,size_t> ids;
@@ -512,11 +514,38 @@ struct ExternalPanelFit : ExternalCloth {
         skin.resize(plan.bones.size());handles.resize(skin.size());bind.resize(skin.size());
         blend.resize(cloth.size());offset.resize(cloth.size());posed.resize(cloth.size());
     }
+    // Rest lengths, lining gaps and thigh radii are in model units.
+    // Only remove a shared uniform scale. An individual bone's stretch
+    // or a mixed palette must not rescale the rest of the garment.
+    float panelScale()const{
+        if(used.size()<2)return 1;
+        const float scale=ExternalProportion::uniform(skin.at(*used.begin()));
+        if(!(scale>=.24999f&&scale<=4.00001f)||std::abs(scale-1.f)<.00001f)return 1;
+        for(int k:used)
+            if(std::abs(ExternalProportion::uniform(skin.at(k))-scale)>.00001f*scale)return 1;
+        return scale;
+    }
+    std::vector<M> modelSkin;
     void solve(){
+        const float scale=panelScale();
+        if(scale==1)return solvePanel();
+        modelSkin.resize(skin.size());
+        for(int k:used)modelSkin[k]=ExternalProportion::local(skin[k],scale);
+        // Leave the exact input intact for the next frame's change check.
+        struct Restore {
+            std::vector<M>& raw;
+            std::vector<M>& local;
+            ~Restore(){raw.swap(local);}
+        } restore{skin,modelSkin};
+        skin.swap(modelSkin);
+        solvePanel();
+    }
+    void solvePanel(){
         ++ticks;contacts=0;
         for(size_t i=0;i<cloth.size();++i){
             blend[i]=matrix(cloth[i].w);posed[i]=point(blend[i],cloth[i].rest);offset[i]={};
         }
+        if(rigidRest())return;
         // Keep edge relaxation from pulling a panel through a lifted leg.
         // The outward side comes from the original animated surface.
         auto protect=[&]{
@@ -697,7 +726,10 @@ struct ExternalPanelFit : ExternalCloth {
         }
         for(auto& [a,b,gap]:lining)splitAfter+=dot(sub(posed[a],posed[b]),gap)<=0;
         // Audit the actual re-skinned surface after inverse-skin clamping.
-        auto original=[&](size_t i){return point(blend[i],cloth[i].rest);};
+        // Contact fitting already saved this pose before applying the offsets.
+        auto original=[&](size_t i){
+            return thighShell.locks.empty()?point(blend[i],cloth[i].rest):thighShell.base[i];
+        };
         for(auto [a,b,c]:faces){
             auto p=original(a);
             auto n=cross(sub(original(b),p),sub(original(c),p));

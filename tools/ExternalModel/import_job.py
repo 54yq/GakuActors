@@ -166,6 +166,9 @@ def publish(library, job, parts=None, runtime=False):
         if game == 'SCSP':
             from scsp_materials import pack
             pack(job, src.with_suffix('.scsp'), row, parts)
+        elif game in ('MLTD', 'CGSS', 'UMA'):
+            from source_outline import pack as pack_outline
+            pack_outline(job, src, game)
         # A material packer can bake costume colours into the staging
         # atlas. Keep the unadorned version for the unchecked wardrobe slot.
         if plain_face and plain_face.read_bytes() != original_pixels:

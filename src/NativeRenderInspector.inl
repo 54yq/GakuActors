@@ -73,7 +73,8 @@ Json GripObjects(){
 
 // On-demand, main-thread observation only. Never access Renderer.material(s):
 // those getters instantiate materials and would change the object under test.
-Json InspectActorRender(int instance,int offset,int limit,bool geometry){
+#include "NativePoseBake.inl"
+Json InspectActorRender(int instance,int offset,int limit,bool geometry,int meshId=0,const Json& indices=Json{},const Json& pose=Json{}){
     if(!Ready())throw std::runtime_error("Unity unavailable");
     void* actor=nullptr;
     for(auto obj:Objects(Class("Campus.Common","CampusActorController")))
@@ -125,6 +126,123 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry){
     };
     Json out={{"actor",tag(actor)},{"frame",frame()},{"scene",SceneOf(GameObject(actor))},
               {"renderers",Json::array()},{"offset",offset},{"shadowGroups",Json::array()}};
+    if(meshId){
+        const bool liveFull=pose.is_object()&&pose.contains("liveFull");
+        if(liveFull&&(pose.size()!=1||!pose.at("liveFull").get<bool>()))
+            throw std::runtime_error("Invalid live PMX request");
+        const bool live=pose.is_null()||liveFull;
+        if(live){
+            if(!out["frame"].is_number_integer()||out["frame"].get<int>()<0)
+                throw std::runtime_error("Missing render frame");
+            auto it=externalDrivers_.find(instance);
+            if(it!=externalDrivers_.end()){
+                const auto& pmxState=it->second.pmx;
+                if(!pmxState.proxies.empty()&&(pmxState.failed||!pmxState.timing.rendered(out["frame"].get<int>())))
+                    throw std::runtime_error("PMX pose not committed for render frame");
+                const auto& poseState=it->second.sourcePose;
+                if(!poseState.links.empty()&&(poseState.failed||!poseState.timing.rendered(out["frame"].get<int>())))
+                    throw std::runtime_error("External pose not committed for render frame");
+            }
+        }
+        Pin all(*this,children(Class("UnityEngine","Renderer")));
+        if(!all.Get()||offset<0||uintptr_t(offset)>=arrayLength_(all.Get()))throw std::runtime_error("Renderer absent");
+        Pin r(*this,entries(all.Get())[offset]);
+        auto skinned=Class("UnityEngine","SkinnedMeshRenderer");
+        if(!r.Get()||!skinned||!assignable_(skinned,objectClass_(r.Get())))throw std::runtime_error("Not skinned");
+        Pin source(*this,get(r.Get(),"get_sharedMesh"));
+        if(!source.Get()||Int(source.Get(),"GetInstanceID")!=meshId)throw std::runtime_error("Mesh changed");
+        // Both complete readback modes require an imported PMX renderer.
+        // Live requests never enter the isolated pose replay path.
+        const bool full=liveFull||(pose.is_object()&&pose.value("allVertices",false));
+        if(full){
+            auto it=externalDrivers_.find(instance);
+            if(it==externalDrivers_.end()||it->second.report.at("profile")!="PMX"||
+               (liveFull?it->second.pmx.proxies.empty():(pose.contains("contact")==pose.contains("pmx"))))
+                throw std::runtime_error("Expected PMX bake");
+            const auto& layers=it->second.report.at("shadowParts");
+            int renderer=Int(r.Get(),"GetInstanceID");
+            if(!renderer||!layers.is_array()||std::none_of(layers.begin(),layers.end(),[&](const Json& layer){
+                return layer.at("rendererId")==renderer;
+            }))throw std::runtime_error("Not a PMX renderer");
+        }
+        int count=Int(source.Get(),"get_vertexCount");
+        if(count<=0||count>250000)throw std::runtime_error("Mesh size unsupported");
+        for(const auto& index:indices)if(index.get<unsigned>()>=unsigned(count))throw std::runtime_error("Vertex outside mesh");
+        auto meshType=Class("UnityEngine","Mesh");
+        auto bake=Method(skinned,"BakeMesh",1,false,{0x12});
+        auto destroy=Method(Class("UnityEngine","Object"),"Destroy",1,true,{0x12});
+        auto ctor=meshType?Method(meshType,".ctor",0,false):nullptr;
+        if(!bake||!destroy||!ctor)throw std::runtime_error("BakeMesh unavailable");
+        Pin temp(*this,objectNew_(meshType));
+        if(!temp.Get())throw std::runtime_error("Mesh allocation failed");
+        Call(ctor,temp.Get());
+        auto release=[&]{void* args[]{temp.Get()};Call(destroy,nullptr,args);};
+        try{
+            // The one-argument overload leaves scale to the renderer transform.
+            Json details;
+            if(live){
+                void* args[]{temp.Get()};Call(bake,r.Get(),args);
+            }else details=BakePose(instance,Int(r.Get(),"GetInstanceID"),source.Get(),temp.Get(),bake,destroy,pose);
+            if(details.contains("sourceCount")){
+                int total=details.at("sourceCount").get<int>();
+                if(total<=0||total>count||count>2*total)throw std::runtime_error("Source mesh size");
+                count=total;
+                for(auto& i:indices)if(i.get<unsigned>()>=unsigned(count))throw std::runtime_error("Source index");
+            }
+            Pin positions(*this,get(temp.Get(),"get_vertices"));
+            auto matrix=scalar(get(get(r.Get(),"get_transform"),"get_localToWorldMatrix"));
+            if(!positions.Get()||arrayLength_(positions.Get())!=uintptr_t(count)||matrix.size()!=16)
+                throw std::runtime_error("BakeMesh result mismatch");
+            auto m=matrix.get<std::array<float,16>>();
+            if(!live)m={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+            auto p=reinterpret_cast<const float*>(entries(positions.Get()));
+            Json points=Json::array();
+            for(const auto& index:indices){
+                auto v=p+3*index.get<int>();
+                std::array<float,3> w{};
+                for(int i=0;i<3;++i){
+                    w[i]=m[i]*v[0]+m[4+i]*v[1]+m[8+i]*v[2]+m[12+i];
+                    if(!std::isfinite(w[i]))throw std::runtime_error("Invalid baked coordinate");
+                }
+                points.push_back(w);
+            }
+            out["baked"]={{"renderer",tag(r.Get())},{"meshId",meshId},{"vertexCount",count},
+                          {"indices",indices},{"world",std::move(points)}};
+            if(full){
+                // Windows Vector3[] is little-endian xyz float32. 250000 points
+                // occupy 4000000 base64 bytes, leaving room below the 4 MiB cap.
+                static_assert(sizeof(float)==4);
+                for(int i=0;i<3*count;++i)if(!std::isfinite(p[i]))
+                    throw std::runtime_error("Invalid baked coordinate");
+                out["baked"]["positionsF32LE"]=ThumbnailBase64(
+                    reinterpret_cast<const unsigned char*>(p),size_t(count)*3*sizeof(float));
+            }
+            if(!live)out["baked"].update(details);
+            if(liveFull){
+                const auto& pmx=externalDrivers_.at(instance).pmx;
+                if(pmx.failed||!pmx.timing.rendered(out["frame"].get<int>())||
+                   !pmx.updates||!pmx.timing.renders)
+                    throw std::runtime_error("PMX pre-render pose unavailable");
+                auto& b=out["baked"];
+                b["space"]="rendererLocal";
+                b["localToWorld"]=matrix;
+                b["poseFrame"]=pmx.timing.frame;
+                b["renderFrame"]=pmx.timing.renderFrame;
+                b["poseUpdates"]=pmx.updates;
+                b["active"]=scalar(get(GameObject(r.Get()),"get_activeInHierarchy"));
+                b["enabled"]=scalar(get(r.Get(),"get_enabled"));
+                b["forceRenderingOff"]=scalar(get(r.Get(),"get_forceRenderingOff"));
+                b["isVisible"]=scalar(get(r.Get(),"get_isVisible"));
+            }
+            out["endFrame"]=frame();
+            if(live){
+                if(out["frame"]!=out["endFrame"])throw std::runtime_error("Render frame changed during BakeMesh");
+                out["baked"]["phase"]="pre_render";
+            }
+        }catch(...){release();throw;}
+        release();
+        return out;
+    }
     auto texture=[&](void* tex)->Json{
         if(!tex)return nullptr;
         auto j=tag(tex);

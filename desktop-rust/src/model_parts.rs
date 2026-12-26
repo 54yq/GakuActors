@@ -74,6 +74,24 @@ impl Catalog {
     }
 }
 
+// Octo can publish one cmmn icon for many distinct character models.
+// The shared identifier belongs to the image only, never to the selected body.
+fn part_icon(icons:&Value, stem:&str, kind:&str)->Option<(String,String)> {
+    let (person,style)=stem.split_once('-')?;
+    if person.is_empty() || person=="cmmn" {return None}
+    let (series,number)=style.split_once('-')?;
+    if number.is_empty() || !number.bytes().all(|b|b.is_ascii_digit()){return None}
+    let (id,suffix)=match (kind,series) {
+        ("body","cstm")=>(stem.to_owned(),"body"),
+        ("hair","cstm"|"hair")=>(format!("costume_head_{stem}"),"head"),
+        _=>return None,
+    };
+    let exact=format!("img_cos_{id}_{suffix}");
+    if icons[&exact]==true{return Some((id,exact))}
+    let common=format!("img_cos_cmmn-{style}_body");
+    (kind=="body" && icons[&common]==true).then_some((id,common))
+}
+
 fn enrich(mut out:Value, data:&Value)->Value {
     let Some(parts)=data["parts"].as_object() else{return out};
     let mut resources=out["resources"].take().as_array().cloned().unwrap_or_default();
@@ -85,16 +103,18 @@ fn enrich(mut out:Value, data:&Value)->Value {
         resources.push(json!({"character":person,"kind":kind,"resource":name,"source":"Octo"}));
     }
     out["resources"]=resources.into();
-    for (table,prefix,kind,suffix) in [("bodies","","body","body"),("heads","costume_head_","hair","head")] {
+    for (table,prefix,kind) in [("bodies","","body"),("heads","costume_head_","hair")] {
         let mut rows=out[table].take().as_array().cloned().unwrap_or_default();
+        if kind=="body" {
+            rows.retain(|r| r["provisional"]!=true || !s(r,"id").starts_with("cmmn-cstm-"));
+        }
         let mut known:HashSet<_>=rows.iter().map(|r|s(r,"id").to_owned()).collect();
         let tail=format!("_{kind}");
         for name in parts.keys(){
             let Some(stem)=name.strip_prefix("mdl_chr_").and_then(|x|x.strip_suffix(&tail)) else{continue};
-            let Some((person,no))=stem.split_once("-cstm-") else{continue};
-            let id=format!("{prefix}{stem}");
-            let thumb=format!("img_cos_{id}_{suffix}");
-            if data["icons"][&thumb]!=true || !known.insert(id.clone()){continue}
+            let Some((id,thumb))=part_icon(&data["icons"],stem,kind) else{continue};
+            if !known.insert(id.clone()){continue}
+            let Some((person,no))=stem.split_once('-') else{continue};
             rows.push(json!({"id":id,"thumbnail":thumb,"name":no,"character":person,"resource":name,"provisional":true}));
         }
         for row in &mut rows {
@@ -106,6 +126,11 @@ fn enrich(mut out:Value, data:&Value)->Value {
             if !parts.contains_key(&asset) {
                 if provisional {row["missing_model"]=true.into();row["name"]=format!("仅图片 · {stem}").into();}
                 continue
+            }
+            if kind=="body" && data["icons"][s(row,"thumbnail")]!=true {
+                if let Some((_,thumb))=part_icon(&data["icons"],stem,kind) {
+                    row["thumbnail"]=thumb.into();
+                }
             }
             row["resource"]=asset.clone().into();
             let mut ready=parts[&asset]["downloaded"]==true;
@@ -145,6 +170,43 @@ pub fn selection(b:&Value,h:&Value)->Option<[String;3]>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn shared_outfit_is_per_character_and_uses_specific_icon_first(){
+        let base=json!({"bodies":[
+            {"id":"cmmn-cstm-8888","provisional":true},
+            {"id":"abc-cstm-8888","name":"正式","thumbnail":"img_cos_abc-cstm-8888_body"}
+        ],"heads":[]});
+        let d=json!({"icons":{"img_cos_cmmn-cstm-8888_body":true,"img_cos_xyz-cstm-8888_body":true},
+            "parts":{"mdl_chr_abc-cstm-8888_body":{},"mdl_chr_xyz-cstm-8888_body":{},
+                "mdl_chr_def-cstm-8888_body":{},"mdl_chr_abc-cstm-8887_body":{},
+                "mdl_chr_cmmn-cstm-8888_body":{},"mdl_chr_xyz-cstm-8888_hair":{}}});
+        let out=enrich(base,&d);
+        let rows=out["bodies"].as_array().unwrap();
+        assert_eq!(rows.len(),3);
+        assert_eq!(rows[0]["name"],"正式");
+        assert_eq!(rows[0]["thumbnail"],"img_cos_cmmn-cstm-8888_body");
+        assert_eq!(rows.iter().find(|r| r["character"]=="xyz").unwrap()["thumbnail"],"img_cos_xyz-cstm-8888_body");
+        let row=rows.iter().find(|r| r["character"]=="def").unwrap();
+        assert_eq!(row["thumbnail"],"img_cos_cmmn-cstm-8888_body");
+        assert_eq!(row["resource"],"mdl_chr_def-cstm-8888_body");
+        assert!(out["heads"].as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn standalone_hair_keeps_face_checks_and_does_not_create_a_body(){
+        let mut d=json!({"icons":{"img_cos_costume_head_abc-hair-9000_head":true},
+            "parts":{"mdl_chr_abc-hair-9000_hair":{"downloaded":true},
+                     "mdl_chr_abc-hair-9000_body":{},"mdl_chr_xyz-hair-9000_hair":{}}});
+        let v=enrich(json!({}),&d);
+        assert_eq!(v["heads"][0]["missing_model"],true);
+        assert!(v["bodies"].as_array().unwrap().is_empty());
+        d["parts"]["mdl_chr_abc-base-0000_face"]=json!({"downloaded":true});
+        let v=enrich(json!({}),&d);
+        assert_eq!(v["heads"].as_array().unwrap().len(),1);
+        let h=&v["heads"][0];
+        assert_eq!(h["id"],"costume_head_abc-hair-9000");
+        assert_eq!(h["face_resource"],"mdl_chr_abc-base-0000_face");
+        assert!(matches(h,2)&&matches(h,3));
+    }
     #[test]
     fn image_only_is_blocked_and_master_wins(){
         let mut base=json!({"bodies":[{"id":"hmsz-cstm-0101","name":"现有"},{"id":"hmsz-cstm-0166","provisional":true}],"heads":[]});

@@ -2,7 +2,7 @@
 // Older SCSP cards have mesh/atlas bindings but no per-material state.
 // Keep the shared dress bundle independent of per-model eye and hair assets.
 void* dressTemplate=nullptr;
-if(!dressBlend.empty())try{
+if(needsDress)try{
     auto path=externalBundle.parent_path().parent_path()/"Import"/"scspdress.bundle";
     auto ab=klass("AssetBundle");
     auto cached=surfaceBundles_.find(path);
@@ -27,7 +27,7 @@ if(!dressBlend.empty())try{
 }catch(...){driver.report["dressFallback"]=true;}
 void* alphaShader=nullptr;
 std::map<std::filesystem::path,bool> alphaCache;
-auto alphaSurface=[&](const std::filesystem::path& path,bool dress){
+auto alphaSurface=[&](const std::filesystem::path& path,bool dress,bool authored){
     if(!dress&&!gpuEye&&!alphaShader){
         Pin key(*this,NewManagedString("Unlit/Transparent"));
         void* args[]{key.Get()};
@@ -40,6 +40,8 @@ auto alphaSurface=[&](const std::filesystem::path& path,bool dress){
         pin(shader);
         alphaShader=shader;
     }
+    // Preserve explicit blending even on nearly binary accessory textures.
+    if(authored)return true;
     if(auto it=alphaCache.find(path);it!=alphaCache.end())return it->second;
     auto& accepted=alphaCache[path];
     auto size=std::filesystem::file_size(path);

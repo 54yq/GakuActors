@@ -57,8 +57,37 @@
     --model '<model>.pmx' --motion '<clip>.vmd' --id my-model --output build/pmx/my-model --game-preview-only
 ```
 
-## 当前边界与后续二开方向
+## 旧版流式预览的适用范围
 
 1. **驱动方式**：当前仅支持离线求值后的顶点位置 + 稀疏 UV 帧驱动（30 fps 线性插值），不包含游戏内实时骨骼重定向、裙摆/头发物理及表情口型驱动。
 2. **UI 与资源后端**：本分支仅打通 C++ 运行时与 `DesktopProtocol` v1 控制面；Slint 桌面端文件选择/进度条 UI（`desktop-rust/`）与自动化管线集成（`resource-backend/`）留待后续二开。
 3. **资产不含在仓库中**：第三方 PMX/VMD 模型与大型流式容器需由用户或开发者本地生成。
+
+## 1.2.0 外部人物与本机 MMD 对照
+
+上面的限制适用于旧版离线流式预览。在桌面端选择「外部人物 → 导入 PMX 文件夹」可以使用当前的骨骼、表情和接触适配。
+
+动态采样、重放方式及误差定义见 [MMDExport 逐帧对照](PMX_FRAMES.md)。
+
+测试工具仅用于开发环境。Windows 上准备本地 MMD 9.32 x64、安装了 pywin32 的 Python、已构建的 pmx_adaptation.exe 和 ExternalReference.json。使用新的输出前缀，保持模型与贴图目录完整。每次只测一个可信的 PMX。
+
+```powershell
+python -B tools/ExternalModel/mmd_reference.py $model --mmd $mmdExe --output "$out/reference"
+& "$out/pmx_adaptation.exe" "$out/ExternalReference.json" --source-tables $model | Set-Content -Encoding utf8 "$out/actors.json"
+python -B tools/ExternalModel/mmd_reference.py "$out/reference.pmm" --actors "$out/actors.json"
+python -B tests/test_mmd_reference.py
+```
+
+脚本在独立窗口加载模型，调用 MMD 的另存工程与静帧渲染，生成 .pmm 和 .bmp。支持本次测试的英语界面和单模型 PMM 2 文件。出现未知对话框时停止自动操作，请检查测试窗口。工程记录本机绝对路径，勿随包分发。离线读取已有工程只需 Python 标准库。
+
+按源索引对比 bones 和 morphs，分别列出短名称、编码差异、重复数和其他差异。保留原始字节，空名和重名均不参与自动重绑。skinTypes 顺序为 BDEF1、BDEF2、BDEF4、SDEF、QDEF。materials 和 skinTypes 来自源 PMX，parts 来自 Actors 拟合结果，不能当作 MMD 提供的权重或材质读数。linkedMorphs 是表情和分区的关联数。
+
+MMD 静帧采用原始站姿和默认相机。Actors 人物卡使用载体拟合后的姿态，PMX 全身卡按全部可见分区的宽度和高度取景，横向恢复 PMX 正面朝向。比较单体时选择无附件的 parts0 预览。不会覆盖已有预览。独立高光或虹膜分区可以根据整片眼骨权重识别，混合分区继续使用逐顶点遮罩。有作者制作的缩瞳形变时优先使用，同一分区不再生成重复缩瞳通道。
+
+新导入及已有模型都在读取源文件时适配。先按原文和英文材质名区分脸、发、眼白、虹膜、高光和线条，再使用载体实际提供的材质。未识别的分区沿用身体材质。原生不透明模板无法正确混合时，有脸部底层的半透明眼影和与不透明头发顶点完全重合的半透明高光层暂不绘制，原始文件不变。诊断可查看 `actors.external_status` 的 `shadowParts`、`skippedTranslucentOverlays`。
+
+辅助骨沿 PMX 父索引向上查找人形挂点或可适配的发束、裙摆骨链。保留明确的手指权重，按编号分摊手臂与手腕扭转。独立的刚性饰品维持挂点，不能由此推断所有飘带都会独立摆动。裙摆接触修正根据载体髋宽与顶点下垂距离平滑限制。可从 `parentInfluences` 查看继承父级的权重项数量，从 `dynamicSkirt` 查看腿部采样、接触及限幅。
+
+PMX 默认以原生眼骨带动虹膜和高光。找不到匹配眼骨时保持头部绑定，不猜测其他骨骼。支持常见元音、眨眼、笑眼、单眼闭合等顶点表情。双眼分别计算虹膜中心，同眼高光共享中心。索引中的表情数按「网格与通道的关联」统计。实际生效数量取决于载体，可查看 `gaze`、`links`、`current`、`faceError`。可在单模型索引中用 `eyeFollow` 调整跟随比例（0 至 100），用 `irisTrack` 控制附加虹膜形变。
+
+离线回归使用 C++20、UTF-8 编译 `tests/pmx_adaptation.cpp` 与 `src/ExternalRig.cpp`，包含目录为 `src`、`vendor`。不带参数运行合成用例，另可依次传入 `ExternalReference.json` 和若干 PMX 绝对路径，逐行输出每个模型的材质、挂点、表情和裙摆采样结果。静态预览不显示游戏实时光照。

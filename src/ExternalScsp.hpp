@@ -1,5 +1,6 @@
 #pragma once
 #include "ExternalScspPose.hpp"
+#include "ScspHandContact.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>

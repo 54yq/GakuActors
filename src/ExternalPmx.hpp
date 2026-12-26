@@ -2,6 +2,7 @@
 #include "ExternalFbx.hpp"
 #include "PmxAdaptation.hpp"
 #include "PmxLighting.hpp"
+#include "PmxGrant.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -36,7 +37,12 @@ struct Reader {
         return get<int>();
     }
     float value(){auto f=get<float>();if(!std::isfinite(f)||std::abs(f)>100000)throw std::runtime_error("PMX 数值异常");return f;}
-    RigPoint point(float scale=.1f){return {value()*scale,value()*scale,value()*scale};}
+    RigPoint point(float scale=.1f,std::vector<RigPoint>* original=nullptr){
+        RigPoint p{value(),value(),value()};
+        if(original)original->push_back(p);
+        for(float& x:p)x*=scale;
+        return p;
+    }
     std::string str(){
         int len=count(1024*1024);auto p=take(len);
         if(!utf8&&len%2)throw std::runtime_error("PMX 字符串长度异常");
@@ -77,6 +83,21 @@ inline fs::path texturePath(const fs::path& root,const std::string& raw){
     if(normalized.empty()||*normalized.begin()==L"..")throw std::runtime_error("PMX 贴图越出模型目录");
     std::error_code ec;
     auto file=fs::canonical(root/normalized,ec);
+    // Some exporters store only an atlas stem. Never guess between variants.
+    if(ec==std::errc::no_such_file_or_directory&&!normalized.has_parent_path()&&
+       !normalized.has_extension()&&normalized!=L"."){
+        fs::path match;
+        for(auto dir:{L"",L"Tex",L"Textures"})for(auto ext:{L".png",L".jpg",L".jpeg"}){
+            std::error_code error;
+            auto candidate=fs::canonical(root/dir/(normalized.wstring()+ext),error);
+            if(error)continue;
+            auto relative=candidate.lexically_relative(root);
+            if(relative.empty()||*relative.begin()==L".."||!fs::is_regular_file(candidate))continue;
+            if(!match.empty()&&match!=candidate)throw std::runtime_error("PMX 贴图名称不唯一："+raw);
+            match=candidate;
+        }
+        if(!match.empty()){file=match;ec.clear();}
+    }
     auto local=file.lexically_relative(root);
     if(ec||local.empty()||*local.begin()==L".."||!fs::is_regular_file(file)||fs::file_size(file)>32*1024*1024)
         throw std::runtime_error("贴图缺失、越界或超过 32 MB："+raw);
@@ -134,8 +155,36 @@ inline std::vector<int> neckComponents(std::vector<int>& ids,size_t vertices,IsN
     ids.resize(write);
     return skin;
 }
+// Optional readback for offline comparison. Keep file order, including
+// controls not driven by the game and materials invisible at rest.
+struct SourceTables {
+    std::vector<std::string> bones,morphs,materials;
+    std::vector<int> parents,morphKinds;
+    std::vector<bool> dynamicBones;
+    std::vector<Grant> grants;
+    std::vector<RigWeight> weights; // Original indices, before resolving helpers or twists.
+    std::vector<RigPoint> pivots,positions;
+    std::vector<std::vector<RigMorph>> authored;
+    std::vector<size_t> partMaterial;
+    std::vector<std::vector<int>> sourceIndices; // PMX order after any material splits
+    std::vector<int> faceIndices; // includes materials hidden at rest
+    std::map<std::string,int> channelSource;
+    std::array<size_t,5> skinTypes{};
+};
+// Optional render data, in rig.parts order, including extra skin parts and
+// accessories. Keep PMX units and unpremultiplied RGBA until material fitting.
+// These streams are deliberately outside the shared ExternalPart ABI.
+struct OutlinePart {
+    bool enabled{},valid{};
+    float width{};
+    std::array<float,4> color{};
+    std::vector<float> scale; // expanded triangle corners, not PMX vertex IDs
+};
+using OutlineData=std::vector<OutlinePart>;
+
 inline void readMorphs(Reader& r,ExternalRig& rig,const std::vector<std::vector<int>>& sources,
-                       size_t vertices,int vi,int bi,int mi,int moi,int ri){
+                       size_t vertices,int vi,int bi,int mi,int moi,int ri,SourceTables* tables=nullptr,
+                       ExternalRig* unadapted=nullptr){
     // A group may refer forward to unnamed vertex morphs. Index records
     // first, then expand only channels used by the native face driver.
     struct Morph {std::string key;int kind,count;size_t offset;bool brow;};
@@ -152,6 +201,7 @@ inline void readMorphs(Reader& r,ExternalRig& rig,const std::vector<std::vector<
             shape.key=label=="上"?"brow_013":"brow_014";shape.brow=true;
         }
         shape.kind=r.byte();shape.count=r.count();shape.offset=r.pos;
+        if(tables){tables->morphs.push_back(label);tables->morphKinds.push_back(shape.kind);}
         if(shape.kind>10)throw std::runtime_error("PMX Morph 类型异常");
         r.take(size_t(widths[shape.kind])*shape.count);
     }
@@ -161,7 +211,8 @@ inline void readMorphs(Reader& r,ExternalRig& rig,const std::vector<std::vector<
     std::vector<bool> active(shapes.size());
     for(bool generated:{false,true})for(auto& shape:shapes){
         if(shape.brow!=generated||shape.key.empty()||used.contains(shape.key))continue;
-        std::vector<RigPoint> delta(vertices);
+        std::vector<RigPoint> delta(vertices),original;
+        if(unadapted||(tables&&!tables->positions.empty()))original.resize(vertices);
         auto add=[&](auto&& self,int id,float scale,int depth)->bool{
             if(id<0||size_t(id)>=shapes.size())throw std::runtime_error("PMX 组合表情索引异常");
             if(active[id]||depth>32)throw std::runtime_error("PMX 组合表情循环或层级过深");
@@ -176,9 +227,10 @@ inline void readMorphs(Reader& r,ExternalRig& rig,const std::vector<std::vector<
                 if(s.kind==1){
                     int index=r.index(vi,true);
                     if(index<0||size_t(index)>=vertices)throw std::runtime_error("PMX 表情顶点索引异常");
-                    auto p=r.point();
+                    auto p=r.point(1.f);
                     for(int k=0;k<3;++k){
-                        float& value=delta[index][k];value+=p[k]*scale;
+                        if(!original.empty())original[index][k]+=p[k]*scale;
+                        float& value=delta[index][k];value+=(p[k]*.1f)*scale;
                         if(!std::isfinite(value)||std::abs(value)>100)throw std::runtime_error("PMX 表情位移超出范围");
                     }
                 }else{
@@ -203,14 +255,47 @@ inline void readMorphs(Reader& r,ExternalRig& rig,const std::vector<std::vector<
             expanded+=ids.size();
             if(expanded>24000000)throw std::runtime_error("PMX 表情展开超出限制");
             auto& result=rig.parts[m].morphs.emplace_back();result.name=shape.key;
+            if(tables)tables->channelSource.try_emplace(shape.key,int(&shape-shapes.data()));
             result.delta.reserve(ids.size());
             for(int i:ids)result.delta.push_back(delta[i]);
+            if(!original.empty()&&(unadapted||!generated)){
+                auto& raw=unadapted?unadapted->parts.at(m).morphs.emplace_back():tables->authored.at(m).emplace_back();
+                raw.name=shape.key;raw.delta.reserve(ids.size());
+                for(int i:ids)raw.delta.push_back(original[i]);
+            }
             used.insert(shape.key);
         }
     }
     r.pos=end;
 }
-inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudget& budget){
+// Shared rest surface for preview and stage. Restore the matching normals
+// before binding the new palette, as the carrier fitter also rotates them.
+struct DisplayRest {
+    std::vector<std::vector<RigPoint>> positions,normals;
+    float unit=.1f;
+    void restore(ExternalRig& rig)const{
+        if(positions.empty())return;
+        if(rig.profile!="PMX"||positions.size()!=rig.parts.size()||normals.size()!=positions.size())
+            throw std::runtime_error("PMX preview layout changed");
+        for(size_t i=0;i<positions.size();++i){
+            auto& dst=rig.parts[i].vertices;
+            const auto& src=positions[i];
+            auto& facing=rig.parts[i].normals;
+            if(dst.size()!=src.size()||facing.size()!=src.size()||normals[i].size()!=src.size())
+                throw std::runtime_error("PMX preview topology changed");
+            for(size_t k=0;k<src.size();++k){
+                dst[k]={src[k][0]*unit*rig.x,src[k][1]*unit,src[k][2]*unit*rig.z};
+                const auto& n=normals[i][k];
+                facing[k]={n[0]*rig.x,n[1],n[2]*rig.z};
+            }
+        }
+    }
+};
+inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudget& budget,SourceTables* tables=nullptr,
+                            ExternalRig* unadapted=nullptr,DisplayRest* display=nullptr,
+                            bool includeHiddenForAudit=false,OutlineData* outlines=nullptr){
+    if(display&&unadapted)throw std::runtime_error("Select one PMX reference frame");
+    if(includeHiddenForAudit&&(!tables||!unadapted))throw std::runtime_error("PMX source audit required");
     Reader r(path);
     if(std::memcmp(r.take(4),"PMX ",4))throw std::runtime_error("不是 PMX 模型");
     auto version=r.value();
@@ -223,21 +308,34 @@ inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudge
     r.str();r.str();r.str();
     struct Vertex{RigPoint p,n;std::array<float,2> uv;RigWeight w;};
     std::vector<Vertex> vertices(r.count(400000));
+    // readMesh appends to the same output when loading .pmxpart files.
+    const size_t firstOutline=outlines?outlines->size():0;
+    std::vector<float> scales;
+    if(outlines)scales.reserve(vertices.size());
+    // Optional reference only. Capture PMX-space values before unit conversion,
+    // normalization, carrier fitting and synthetic brow-amplitude adjustments.
+    std::vector<RigPoint> positions,origins;
+    std::vector<RigWeight> weights;
+    if(unadapted||display)positions.reserve(vertices.size());
+    if(unadapted)weights.reserve(vertices.size());
     for(auto& v:vertices){
-        v.p=r.point();v.n=r.point(1);
+        v.p=r.point(.1f,(unadapted||display)?&positions:nullptr);v.n=r.point(1);
         for(float c:v.p)if(std::abs(c)>100)throw std::runtime_error("PMX 顶点超出范围");
         for(float c:v.n)if(std::abs(c)>2)throw std::runtime_error("PMX 法线超出范围");
         v.uv={r.value(),1-r.value()};r.take(extra*16);
         int type=r.byte();if(type>4)throw std::runtime_error("未知 PMX 蒙皮类型");
+        if(tables)++tables->skinTypes[type];
         int n=type==0?1:(type==1||type==3)?2:4;
         for(int i=0;i<n;++i)v.w.index[i]=r.index(bi);
         if(n==1)v.w.weight[0]=1;
         else if(n==2){v.w.weight[0]=r.value();v.w.weight[1]=1-v.w.weight[0];if(type==3)r.take(36);}
         else for(auto& w:v.w.weight)w=r.value();
-        r.value();
+        const float scale=r.value();
+        if(outlines)scales.push_back(scale);
     }
     std::vector<int> indices(r.count(900000));
     for(auto& i:indices){i=r.index(vi,true);if(i<0||size_t(i)>=vertices.size())throw std::runtime_error("PMX 顶点索引异常");}
+    if(tables)tables->faceIndices=indices;
     std::vector<std::string> files(r.count(4096));
     for(auto& f:files)f=r.str();
     ExternalRig rig;rig.profile="PMX";
@@ -248,14 +346,28 @@ inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudge
         auto label=r.str();auto english=r.str();if(label.size()>256||english.size()>256)throw std::runtime_error("PMX 材质名称过长");auto color=r.get<std::array<float,4>>();
         for(float c:color)if(!std::isfinite(c))throw std::runtime_error("PMX 颜色异常");
         auto spec=r.get<std::array<float,3>>();
-        r.take(16+1+20); // power, ambient, flags, edge
+        if(tables)tables->materials.push_back(label);
+        r.take(16); // power and ambient
+        const auto flags=r.byte();
+        const auto edgeColor=r.get<std::array<float,4>>();
+        const auto edgeWidth=r.get<float>();
         int tex=r.index(ti);r.index(ti);r.byte();
         if(r.byte())r.byte();else r.index(ti);
         r.str();auto n=r.count(900000);
         if(n%3||offset+n>indices.size())throw std::runtime_error("PMX 材质分区异常");
         auto start=offset;offset+=n;
-        if(!n||color[3]<=0)continue;
+        if(!n||(!includeHiddenForAudit&&color[3]<=0))continue;
+        if(tables)tables->partMaterial.push_back(tables->materials.size()-1);
         if(rig.parts.size()>=128)throw std::runtime_error("可见材质超过 128 个");
+        if(outlines){
+            auto& edge=outlines->emplace_back();
+            edge.enabled=(flags&0x10)!=0;
+            // Previously ignored bytes may contain invalid values even on
+            // otherwise usable models. Fall back for this material only.
+            auto sane=[](float f){return std::isfinite(f)&&std::abs(f)<=100000.f;};
+            edge.valid=sane(edgeWidth)&&std::all_of(edgeColor.begin(),edgeColor.end(),sane);
+            if(edge.valid){edge.width=edgeWidth;edge.color=edgeColor;}
+        }
         auto& part=rig.parts.emplace_back();part.meshName=part.authoredName=label;part.diffuse=color;
         part.pmxEnglish=english;
         for(float v:spec)if(std::isfinite(v))part.pmxSpecular=std::max(part.pmxSpecular,int(std::clamp(v,0.f,1.f)*48));
@@ -269,19 +381,23 @@ inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudge
     if(offset!=indices.size()||rig.parts.empty())throw std::runtime_error("PMX 缺少可见网格");
     std::vector<int> parents;
     int bones=r.count(4096);
-    std::vector<std::string> original;
+    std::vector<std::string> original,englishNames;
     for(int i=0;i<bones;++i){
         auto name=r.str();auto en=r.str();
         if(name.size()>256||en.size()>256)throw std::runtime_error("PMX 骨骼名过长");
         original.push_back(name);
+        englishNames.push_back(en);
         auto key=role(name.empty()?en:name,i);
-        if(key==name&&!humanoid(key)&&!secondaryBone(key)&&!eyeBone(key)&&humanoid(en))key=en;
-        rig.bones.push_back(key);rig.origins.push_back(r.point());
+        rig.bones.push_back(key);rig.origins.push_back(r.point(.1f,unadapted?&origins:tables?&tables->pivots:nullptr));
         parents.push_back(r.index(bi));r.take(4);int f=r.get<uint16_t>();
-        r.take(f&1?bi:12);if(f&0x300)r.take(bi+4);
+        r.take(f&1?bi:12);
+        Grant grant;
+        if(f&0x300)grant={r.index(bi),r.value(),unsigned(f)};
+        if(tables)tables->grants.push_back(grant);
         if(f&0x400)r.take(12);if(f&0x800)r.take(24);if(f&0x2000)r.take(4);
         if(f&32){r.take(bi+8);for(int j=r.count(4096);j--;){r.take(bi);if(r.byte())r.take(24);}}
     }
+    resolveAliases(rig.bones,englishNames);
     // Distinguish a three-segment torso from the common two-segment PMX.
     for(int i=0;i<bones;++i)if(original[i]=="上半身1"||original[i]=="上半身１"){
         rig.bones[i]="Spine1";
@@ -295,6 +411,7 @@ inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudge
            (original[parent]=="上半身2"||original[parent]=="上半身２"))rig.bones[i]="Spine2";
     }
     for(int i:parents)rig.parents.push_back(i==-1?"":rig.bones.at(i));
+    if(display&&tables)tables->positions=positions;
     for(auto& v:vertices){
         float total=0;
         for(int j=0;j<4;++j){
@@ -303,6 +420,18 @@ inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudge
             if(!w)k=0;total+=w;
         }
         if(total<.001f)throw std::runtime_error("PMX 存在无权重顶点");
+        if(unadapted)weights.push_back(v.w);
+        else if(tables)tables->weights.push_back(v.w);
+        if(display&&std::abs(total-1.f)<.001f){
+            // MMD evaluates the weighted sum even for identity transforms.
+            // Keep each float multiplication in author units and source order.
+            auto& point=positions.at(size_t(&v-vertices.data()));
+            for(float& x:point){
+                float sum=0;
+                for(float w:v.w.weight)if(w>0)sum+=x*w;
+                x=sum;
+            }
+        }
         for(auto& w:v.w.weight)w/=total;
     }
     if(path.extension()!=L".pmxpart")for(size_t m=0;m<sources.size();++m){
@@ -318,27 +447,133 @@ inline ExternalRig readMesh(const fs::path& path,std::string* title,TextureBudge
             sources[m]=std::move(skin);
         }else{
             rig.parts.push_back(rig.parts[m]);
+            if(tables)tables->partMaterial.push_back(tables->partMaterial[m]);
+            if(outlines)outlines->push_back(outlines->at(firstOutline+m));
             rig.parts.back().pmxSurface=Surface::Skin;
             sources.push_back(std::move(skin));
         }
     }
     for(size_t m=0;m<sources.size();++m){
         auto& p=rig.parts[m];
+        auto* scale=outlines?&outlines->at(firstOutline+m).scale:nullptr;
+        if(scale)scale->reserve(sources[m].size());
         for(int index:sources[m]){
             auto& v=vertices[index];p.triangles.push_back(int(p.vertices.size()));
             p.vertices.push_back(v.p);p.normals.push_back(v.n);p.uv.push_back(v.uv);p.skin.push_back(v.w);
+            if(scale)scale->push_back(scales[index]);
         }
     }
-    if(path.extension()!=L".pmxpart"){adapt(rig,parents);blendTwists(rig,original);}
-    readMorphs(r,rig,sources,vertices.size(),vi,bi,mi,moi,ri);
+    if(display)for(auto& indices:sources){
+        auto& out=display->positions.emplace_back();
+        auto& directions=display->normals.emplace_back();
+        out.reserve(indices.size());
+        directions.reserve(indices.size());
+        for(int id:indices){
+            out.push_back(positions.at(id));
+            directions.push_back(vertices.at(id).n);
+        }
+    }
+    if(unadapted){
+        *unadapted=rig;
+        unadapted->origins=std::move(origins);
+        for(size_t m=0;m<sources.size();++m){
+            auto& part=unadapted->parts[m];
+            for(size_t i=0;i<sources[m].size();++i){
+                int id=sources[m][i];
+                part.vertices[i]=positions[id];part.skin[i]=weights[id];
+            }
+        }
+    }
+    if(path.extension()!=L".pmxpart"){
+        adapt(rig,parents);blendTwists(rig,original);
+        // Resolve ownership by source indices, before carrier support is added.
+        // A duplicate label, disconnected chain or parent cycle cannot confer ownership.
+        std::vector<int> owner(bones,-1),pathIds;
+        for(int i=0;i<bones;++i){
+            int j=i;
+            while(j>=0&&j<bones&&owner[j]<0){
+                owner[j]=0;pathIds.push_back(j);
+                if(rig.bones[j]=="Head"){owner[j]=1;break;}
+                j=parents[j];
+            }
+            for(int k:pathIds)owner[k]=j>=0&&j<bones?owner[j]:0;
+            pathIds.clear();
+        }
+        auto head=std::find(rig.bones.begin(),rig.bones.end(),"Head");
+        if(head!=rig.bones.end())for(auto& p:rig.parts)if(p.pmxSurface==Surface::Hair){
+            auto center=rig.origins.at(head-rig.bones.begin());
+            p.pmxHead.reserve(p.skin.size());
+            for(auto& w:p.skin){
+                float mass=0;
+                for(int k=0;k<4;++k)if(w.weight[k]>0&&owner.at(w.index[k]))mass+=w.weight[k];
+                auto x=p.vertices.at(p.pmxHead.size());
+                p.pmxHead.push_back({std::clamp(mass,0.f,1.f),x[0]-center[0],x[2]-center[2]});
+            }
+        }
+    }
+    if(tables&&!tables->positions.empty())tables->authored.resize(sources.size());
+    readMorphs(r,rig,sources,vertices.size(),vi,bi,mi,moi,ri,tables,unadapted);
+    // Some mesh-only PMX writers omit the simulation tail. Consume a
+    // complete rigid-body table or leave the old anatomical binding intact.
+    if(tables&&display&&r.pos<r.buf.size()){
+        try{
+            auto skipName=[&]{r.take(r.count(1024*1024));};
+            for(int f=r.count(65536);f--;){
+                skipName();skipName();r.take(1);
+                for(int j=r.count();j--;){
+                    int kind=r.byte();
+                    if(kind>1)throw std::runtime_error("PMX display entry");
+                    r.take(kind?moi:bi);
+                }
+            }
+            std::vector<bool> dynamic(bones);
+            for(int j=r.count(65536);j--;){
+                skipName();skipName();
+                int b=r.index(bi);
+                r.take(1+2+1+3*12+5*4);
+                int mode=r.byte();
+                if(b< -1||b>=bones||mode>2)throw std::runtime_error("PMX rigid body");
+                if(mode&&b>=0)dynamic[b]=true;
+            }
+            tables->dynamicBones=std::move(dynamic);
+        }catch(const std::runtime_error&){tables->dynamicBones.clear();}
+    }
+    if(tables&&unadapted)tables->pivots=unadapted->origins;
+    if(tables){tables->bones=std::move(original);tables->parents=std::move(parents);tables->sourceIndices=std::move(sources);}
     return rig;
+}
+
+// Meter-based exports are ten times smaller after the default PMX conversion.
+// Require independent vertical and lateral evidence before changing units.
+// Return metres per authored unit, without estimating a scale from a joint ratio.
+inline float normalizeUnits(ExternalRig& rig){
+    auto joint=[&](const char* key)->const RigPoint*{
+        auto it=std::find(rig.bones.begin(),rig.bones.end(),key);
+        return it==rig.bones.end()?nullptr:&rig.origins.at(it-rig.bones.begin());
+    };
+    auto head=joint("Head"),foot=joint("LeftFoot"),left=joint("LeftHand"),right=joint("RightHand");
+    if(!head||!foot||!left||!right)return .1f;
+    float height=(*head)[1]-(*foot)[1],span=std::abs((*left)[0]-(*right)[0]);
+    if(height<.08f||height>.21f||span<.06f||span>.22f)return .1f;
+    auto scale=[](auto& points){for(auto& p:points)for(float& c:p)c*=10.f;};
+    scale(rig.origins);
+    for(auto& part:rig.parts){
+        scale(part.vertices);
+        for(auto& h:part.pmxHead){h.x*=10;h.z*=10;}
+        for(auto& morph:part.morphs)scale(morph.delta);
+    }
+    return 1.f;
 }
 
 // Sidecars use the body model's rest coordinates. Keep them out of the
 // human rig solver: their own skeletons need not contain any human joints.
-inline ExternalRig read(const fs::path& path,std::string* title=nullptr){
+inline ExternalRig read(const fs::path& path,std::string* title=nullptr,SourceTables* tables=nullptr,
+                        DisplayRest* display=nullptr,OutlineData* outlines=nullptr){
     TextureBudget budget;
-    auto rig=readMesh(path,title,budget);
+    if(display)*display={};
+    if(tables)*tables={};
+    if(outlines)outlines->clear();
+    auto rig=readMesh(path,title,budget,tables,nullptr,display,false,outlines);
     using Slot=ExternalPart::Attachment;
     size_t corners=0;
     for(auto& p:rig.parts)corners+=p.vertices.size();
@@ -348,7 +583,7 @@ inline ExternalRig read(const fs::path& path,std::string* title=nullptr){
         if(!fs::exists(file))continue;
         if(!fs::is_regular_file(file)||fs::canonical(file).parent_path()!=fs::canonical(path).parent_path())
             throw std::runtime_error("附件必须位于人物目录");
-        auto addon=readMesh(file,nullptr,budget);
+        auto addon=readMesh(file,nullptr,budget,nullptr,nullptr,display,false,outlines);
         auto joint=std::find(rig.bones.begin(),rig.bones.end(),slot==Slot::Wings?"Spine1":"Hips");
         if(joint==rig.bones.end()&&slot==Slot::Wings)joint=std::find(rig.bones.begin(),rig.bones.end(),"Spine");
         if(joint==rig.bones.end())throw std::runtime_error("人物缺少附件挂点");
@@ -363,6 +598,8 @@ inline ExternalRig read(const fs::path& path,std::string* title=nullptr){
             rig.parts.push_back(std::move(part));
         }
     }
+    float unit=normalizeUnits(rig);
+    if(display)display->unit=unit;
     return rig;
 }
 }

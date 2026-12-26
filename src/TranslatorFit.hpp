@@ -29,7 +29,7 @@ inline const std::map<std::string,Rule>& rules(){
         for(auto key:{"nativeSkinLight","nativeFaceField","fitCentralLight","fitJawField",
                       "faceReceiveShadows","castShadows","twoSidedShadows","faceBackCull",
                       "joinNeckNormals","nativeThroatSlope","fitOpening","fitJawInk",
-                      "fitPanelStrain","strandContact","fitCavity","anatomicalNormals"})
+                      "fitPanelStrain","strandContact","fitCavity","anatomicalNormals","fitSourceOutline"})
             m[key]={Rule::Toggle};
         for(auto key:{"faceOutlineWidth","clothOutlineWidth","hairOutlineWidth","faceRimLevel","hairRimLevel"})
             m[key]={Rule::Integer,0,15};

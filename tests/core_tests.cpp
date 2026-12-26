@@ -11,6 +11,8 @@
 #include "ResourceOwnership.hpp"
 #include "StageLoadHook.hpp"
 #include "StageChoiceStore.hpp"
+#include "InspectionQueue.hpp"
+#include <thread>
 #include "DesktopProtocol.hpp"
 #include "DesktopTransport.hpp"
 #include "ActorModelAssets.hpp"
@@ -34,6 +36,32 @@ struct StageLoadHookTestAccess {
 int main() {
     using namespace GakuActors;
     int checks=0;auto check=[&](bool result,std::source_location loc=std::source_location::current()){++checks;if(!result){std::cerr<<"failed check "<<checks<<" at "<<loc.file_name()<<":"<<loc.line()<<"\n";std::abort();}};
+    {
+        using namespace std::chrono_literals;
+        InspectionQueue tick,render;
+        const auto main=std::this_thread::get_id();
+        int pose=1;
+        auto read=[&]()->Json{check(std::this_thread::get_id()==main);return pose;};
+        auto waitPending=[&](const InspectionQueue& q){
+            const auto end=std::chrono::steady_clock::now()+2s;
+            while(!q.pending()&&std::chrono::steady_clock::now()<end)std::this_thread::yield();
+            check(q.pending());
+        };
+        auto request=std::async(std::launch::async,[&]{return render.request(read);});
+        waitPending(render);
+        tick.runOne();
+        check(request.wait_for(0ms)==std::future_status::timeout);
+        pose=2;
+        render.runOne();
+        check(request.get()==2&&!render.pending());
+        check(render.request(read,0ms)["error"]=="inspection_timeout");
+        check(!render.pending());
+        auto cancel=std::async(std::launch::async,[&]{return render.request(read);});
+        waitPending(render);
+        render.stop();
+        check(cancel.get()["error"]=="shutting_down");
+        check(render.request(read)["error"]=="shutting_down");
+    }
     {
         SpawnRigPeers peers;
         int a{},b{};

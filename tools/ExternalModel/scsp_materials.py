@@ -1,5 +1,6 @@
 """SCSP control textures and explicitly selected costume materials."""
 from pathlib import Path
+import json
 import struct
 import re
 
@@ -8,6 +9,9 @@ def strand_name(name):
     # Extra segments share the original back/side GLH1 tables. Keep their
     # semantic names distinct from numbered segments and from ornaments.
     stem = re.sub(r'[_-]?[0-9]+$', '', name.casefold())
+    # GLH1 readers recognize numbered rear strands, including the nape.
+    if stem == 'hairnape':
+        return 'backHair-0' + name[len(stem):].lstrip('_-')
     if stem in ('pony', 'backhead', 'frontside'):
         return 'Hair_' + name
     return name
@@ -136,6 +140,80 @@ def dress_bindings(blends):
             if len(states) == 1 and None not in states}
 
 
+def unlit_without_outline(shader, cache):
+    """Confirm the actual shader. Some Unlit materials retain unused line settings."""
+    if not shader:
+        return False
+    try:
+        # A shader may be shared by materials in separate asset files.
+        # Cache only within the lifetime of this UnityPy environment.
+        key = id(shader.deref()) if hasattr(shader, 'deref') else id(shader)
+        if key not in cache:
+            form = shader.read().m_ParsedForm
+            passes = [p for sub in form.m_SubShaders for p in sub.m_Passes]
+            modes = [v for p in passes for k, v in p.m_State.m_Tags.tags if k.upper() == 'LIGHTMODE']
+            cache[key] = (form.m_Name == 'Anim2D3D/Character Unlit' and 'UniversalForward' in modes
+                          and not any('outline' in v.lower() for v in modes)
+                          and not any('outline' in p.m_State.m_Name.lower()
+                                      or 'outline' in p.m_UseName.split('/')[-1].lower() for p in passes))
+        return cache[key]
+    except (OSError, ValueError, LookupError, AttributeError, TypeError, EOFError, struct.error):
+        # An optional shader dependency must not erase verified coverage.
+        return False
+
+
+def surface_state(mat, texture, shader_cache=None):
+    """Read coverage from the active SCSP material, not a shared atlas or mesh name."""
+    # Require both the source material and the diffuse asset family. Face,
+    # skin and strand alpha channels can carry unrelated shading data.
+    if not any('_' + family + '_' in mat.m_Name.lower() and texture.startswith(family + '_')
+               for family in ('dress', 'acce')):
+        return None
+    props = mat.m_SavedProperties
+    f, colors = dict(props.m_Floats), dict(props.m_Colors)
+    if len(f) != len(props.m_Floats) or len(colors) != len(props.m_Colors):
+        return None
+    queue = mat.m_CustomRenderQueue
+    cutoff, alpha = f.get('_Cutoff'), getattr(colors.get('_Color'), 'a', None)
+    cull, zwrite = f.get('_Cull'), f.get('_ZWrite')
+    if (type(queue) is not int or not -1 <= queue <= 5000
+            or not all(type(v) in (int, float) and 0 <= v <= 1 for v in (cutoff, alpha))
+            or type(cull) not in (int, float) or cull not in (0, 1, 2)
+            or type(zwrite) not in (int, float) or zwrite not in (0, 1)):
+        return None
+    # Some accessory variants omit _UseAlphaClip. Their shader keyword
+    # and active factors still distinguish clipping from actual blending.
+    clip = f.get('_UseAlphaClip')
+    keywords = getattr(mat, 'm_ValidKeywords', None)
+    if '_UseAlphaClip' in f and (type(clip) not in (int, float) or clip not in (0, 1)):
+        return None
+    if keywords is not None:
+        tested = '_ALPHATEST_ON' in keywords
+        if clip is not None and tested != bool(clip):
+            return None
+        clip = tested
+    factors = f.get('_BlendSrcFactor'), f.get('_BlendDstFactor')
+    if clip:
+        mode = 'clip'
+    elif clip is None or not all(type(v) in (int, float) for v in factors):
+        return None
+    elif factors == (5, 10):
+        mode = 'blend'
+    elif factors == (1, 0):
+        mode = 'opaque'
+    else:
+        return None
+    state = dict(mode=mode, cutoff=float(cutoff), alpha=float(alpha),
+                 cull=int(cull), zwrite=int(zwrite), queue=queue)
+    # CharacterOutline's only FORWARD_OUTLINE pass has LightMode LB_Outline02.
+    # A disabled pass can still have nonzero width and a valid Line texture.
+    if ('LB_Outline02' in (getattr(mat, 'disabledShaderPasses', None) or ())
+            or unlit_without_outline(getattr(mat, 'm_Shader', None),
+                                     shader_cache if shader_cache is not None else {})):
+        state['outline'] = False
+    return tuple(sorted(state.items()))
+
+
 def costume_materials(env, parts):
     # Contacts are material-only prefabs. Do not pick up arbitrary
     # variants carried by shared head dependencies.
@@ -159,14 +237,59 @@ def costume_materials(env, parts):
     return result
 
 
-def collect(job, blends=None, parts=None, warnings=None):
+def outline_state(props, slots):
+    """Keep source units and RGBA. Zero width is an authored opt-out."""
+    width = dict(props.m_Floats).get('_OutlineWidth')
+    tint = dict(props.m_Colors).get('_OutlineColor')
+    if width is None or tint is None:
+        return None
+    rgba = (tint.r, tint.g, tint.b, tint.a)
+    if not all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in (width, *rgba)):
+        return None
+    return width, rgba, '_OutlineTex' in slots
+
+
+def outline_bindings(states, lines):
+    # Line already contains the width factor. Never substitute a constant
+    # for an ambiguous mask or for a missing authored texture.
+    result = {}
+    for key, values in sorted(states.items()):
+        if len(values) != 1 or None in values:
+            continue
+        width, color, textured = next(iter(values))
+        if textured == (key in lines):
+            result[key] = dict(width=width, color=list(color), line=textured)
+    return result
+
+
+def outline_bytes(materials, surfaces=None):
+    document = dict(version=1, materials=materials)
+    if surfaces:
+        document['surfaces'] = surfaces
+    data = json.dumps(document, allow_nan=False,
+                      ensure_ascii=False, sort_keys=True, indent=2).encode('utf8') + b'\n'
+    if len(materials) > 128 or len(surfaces or {}) > 128 or len(data) > 65536:
+        raise ValueError('SCSP outline budget exceeded')
+    return data
+
+
+def channel(flags):
+    # SCM2 keeps the low two channel bits and stores the third above the wrap flags.
+    return (flags & 3) | ((flags & 16) >> 2)
+
+
+def collect(job, blends=None, parts=None, warnings=None, outlines=None, *, outline_inputs=None,
+            surfaces=None):
     import UnityPy
-    inputs = sorted((job/'source').glob('*.bundle'))
+    # Upgrades can read verified prefab dependencies from different wardrobe
+    # jobs, without rebuilding the model or decoding its textures again.
+    metadata_only = outline_inputs is not None
+    inputs = outline_inputs if metadata_only else sorted((job/'source').glob('*.bundle'))
     if not inputs:
         return {}
     env = UnityPy.load(*map(str, inputs))
-    overrides = costume_materials(env, parts or {})
-    bindings, cache = {}, {}
+    overrides = {} if metadata_only else costume_materials(env, parts or {})
+    bindings, cache, shader_cache = {}, {}, {}
     for obj in env.objects:
         if obj.type.name != 'SkinnedMeshRenderer':
             continue
@@ -185,6 +308,8 @@ def collect(job, blends=None, parts=None, warnings=None):
                 warnings.add(mat.m_Name)
             slots = {k:v.m_Texture for k,v in props.m_TexEnvs if v.m_Texture.path_id}
             if name in ('eyesclera_l', 'eyesclera_r') and '_IrisTex' in slots:
+                if metadata_only:
+                    continue
                 stem = slots['_IrisTex'].read().m_Name.lower().removesuffix('_col')
                 key = (name + '/' + stem + '_composite').encode()
                 custom = overrides.get('eye_'+name[-1])
@@ -197,7 +322,14 @@ def collect(job, blends=None, parts=None, warnings=None):
                 continue
             if mat.m_Name == 'Lit' or '_MainTex' not in slots:
                 continue
-            key = (name + '/' + slots['_MainTex'].read().m_Name.lower()).encode()
+            texture = slots['_MainTex'].read().m_Name.lower()
+            key = (name + '/' + texture).encode()
+            if outlines is not None and len(key) <= 512:
+                outlines.setdefault(key.decode(), set()).add(outline_state(props, slots))
+            if surfaces is not None and len(key) <= 512:
+                surfaces.setdefault(key.decode(), set()).add(surface_state(mat, texture, shader_cache))
+            if metadata_only:
+                continue
             if blends is not None:
                 # Submeshes sharing a key must agree. A texture alone cannot
                 # distinguish a cutout from a translucent garment.
@@ -234,7 +366,9 @@ def pack(job, destination, card=None, parts=None):
     """Write only in the import staging directory, before the atomic publish."""
     blends = {}
     warnings=set()
-    groups = collect(Path(job), blends, parts, warnings)
+    outlines = {}
+    surfaces = {}
+    groups = collect(Path(job), blends, parts, warnings, outlines, surfaces=surfaces)
     if card is not None:
         warnings.update(k for k,modes in blends.items() if len(modes)>1)
         if warnings:
@@ -243,6 +377,12 @@ def pack(job, destination, card=None, parts=None):
         if states:
             card['scspDressBlend'] = list(states)
             card['scspDressState'] = states
+    lines = {key.decode() for (flags, *_), keys in groups.items()
+             if channel(flags) == 2 for key in keys}
+    materials = outline_bindings(outlines, lines)
+    coverage = dress_bindings(surfaces)
+    if materials or coverage:
+        Path(destination).with_suffix('.outline.json').write_bytes(outline_bytes(materials, coverage))
     if not groups:
         return 0
     if len(groups) > 512 or sum(len(p[-1]) for p in groups) > 32*1024**2:

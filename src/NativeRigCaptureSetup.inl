@@ -23,7 +23,32 @@
                     meta["names"].push_back(key);meta["bind"].push_back(b.bind);
                 }
                 std::vector<int> indices;
-                for(size_t k=0;k<plan.targets.size();++k){
+                if(!driver.pmx.proxies.empty()){
+                    // Preserve the original carrier table exactly. The face
+                    // owner's eye binds must be recorded before the proxies.
+                    for(size_t i=0;i<driver.pmx.eyes.size();++i){
+                        std::string name=i?"RightEye":"LeftEye";
+                        if(keys.contains(name))continue;
+                        keys.emplace(name,int(c.transforms.size()));
+                        c.transforms.push_back(pin(eyeBones.at(i).transform));
+                        meta["names"].push_back(name);
+                        meta["bind"].push_back(eyeBones.at(i).bind);
+                    }
+                    auto& skeleton=meta["sourceSkeleton"];
+                    skeleton["offset"]=c.transforms.size();
+                    // One physical stream for frames.bin and mesh.bin. Keep
+                    // carrier lookups separate even for shared semantic names.
+                    for(size_t k=0;k<plan.targets.size();++k){
+                        const auto& name=plan.targets[k];
+                        const auto& bone=plan.bones.at(k);
+                        indices.push_back(int(c.transforms.size()));
+                        c.transforms.push_back(pin(bone.transform));
+                        meta["names"].push_back("PMX/"+std::to_string(k)+"/"+name);
+                        meta["bind"].push_back(bone.bind);
+                        skeleton["names"].push_back(name);
+                        skeleton["bind"].push_back(bone.bind);
+                    }
+                }else for(size_t k=0;k<plan.targets.size();++k){
                     auto& key=plan.targets[k];
                     if(!keys.count(key)){
                         keys.emplace(key,int(c.transforms.size()));

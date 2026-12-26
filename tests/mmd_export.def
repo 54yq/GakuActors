@@ -1,0 +1,8 @@
+EXPORTS
+    ?OpenNIInit@@YG_NPAUHWND__@@_NPAUIDirect3DDevice9@@PA_WPAD@Z=OpenNIInit
+    ?OpenNIClean@@YGXXZ=OpenNIClean
+    ?OpenNIDrawDepthMap@@YGX_N@Z=OpenNIDrawDepthMap
+    ?OpenNIDepthTexture@@YGXPAPAUIDirect3DTexture9@@@Z=OpenNIDepthTexture
+    ?OpenNIGetSkeltonJointPosition@@YGXHPAUD3DXVECTOR3@@@Z=OpenNIGetSkeltonJointPosition
+    ?OpenNIIsTracking@@YGXPA_N@Z=OpenNIIsTracking
+    ?OpenNIGetVersion@@YGXPAM@Z=OpenNIGetVersion

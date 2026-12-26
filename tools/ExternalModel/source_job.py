@@ -269,6 +269,9 @@ def unity_parts(job, writer, out, game):
             parent = tr.m_Father.read().m_GameObject.read().m_Name if tr.m_Father.path_id else ''
             bones.append((tr.m_GameObject.read().m_Name,parent,[[getattr(m,f'e{i}{j}') for j in range(4)] for i in range(4)]))
         indices, weights = resolve_skin(h, len(bones), name)
+        if game == 'SCSP':
+            from source_skin import restore_scsp_arms
+            restore_scsp_arms(bones, skin.m_Bones, writer.bones)
         shapes = {}
         for channel in mesh.m_Shapes.channels:
             frame = mesh.m_Shapes.shapes[channel.frameIndex+channel.frameCount-1]

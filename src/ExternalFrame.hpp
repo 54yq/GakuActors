@@ -8,7 +8,7 @@ namespace GakuActors {
 struct ExternalFrame {
     using Matrix=std::array<float,16>;
     Matrix early{},shown{};
-    int tick=-1,frame=-1;
+    int tick=-1,frame=-1,renderFrame=-1;
     uint64_t earlyPairs{},renderPairs{},earlyRepeats{},renderRepeats{},advancedLate{},changedAfterTick{},renders{},fallbacks{};
     static bool same(const Matrix& a,const Matrix& b){
         for(size_t i=0;i<a.size();++i)if(std::abs(a[i]-b[i])>0.000002f)return false;
@@ -21,9 +21,10 @@ struct ExternalFrame {
     }
     bool begin(int id,bool render){
         if(id>=0&&frame==id)return false;
-        if(render)++renders;else ++fallbacks;
+        if(render){++renders;renderFrame=id;}else ++fallbacks;
         return true;
     }
+    bool rendered(int id)const{return id>=0&&frame==id&&renderFrame==id;}
     void commit(int id,const Matrix& m){
         if(id>=0&&tick==id&&!same(early,m)){
             ++changedAfterTick;

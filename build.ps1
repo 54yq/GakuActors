@@ -33,11 +33,13 @@ $common=@('/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W4','/DNOMINMAX',"/I$r
 Push-Location -LiteralPath $OutputRoot
 try {
     if($Target -eq 'Import'){
-        & $compiler @common /O2 /c "$repo/src/ExternalFbx.cpp" "$repo/src/ExternalRig.cpp"
+        # Keep dependency assertion paths relative in distributed import tools.
+        $importFlags=$common + @("/d1trimfile:$repo\")
+        & $compiler @importFlags /O2 /c "$repo/src/ExternalFbx.cpp" "$repo/src/ExternalRig.cpp"
         if($LASTEXITCODE){throw 'External rig compilation failed'}
         foreach($tool in 'tests/external_rig','tests/external_pose','tests/wearables','tools/ExternalModel/Convert'){
             $name=if($tool.EndsWith('/Convert')){'GakuActors.Convert'}else{Split-Path $tool -Leaf}
-            & $compiler @common /O2 "$repo/$tool.cpp" ExternalFbx.obj ExternalRig.obj "/Fe$OutputRoot/$name.exe"
+            & $compiler @importFlags /O2 "$repo/$tool.cpp" ExternalFbx.obj ExternalRig.obj "/Fe$OutputRoot/$name.exe"
             if($LASTEXITCODE){throw "Build failed for $name"}
             if($name -eq 'wearables'){
                 & "$OutputRoot/wearables.exe"
@@ -57,6 +59,14 @@ try {
         $isolatedTemp=Join-Path $OutputRoot 'test-temp'
         New-Item -ItemType Directory -Path $isolatedTemp -Force | Out-Null
         $env:TEMP=$isolatedTemp;$env:TMP=$isolatedTemp
+        & $compiler @common (Join-Path $repo 'tests/external_pause.cpp') "/Fo$OutputRoot/obj/external_pause.obj" "/Fe$OutputRoot/external_pause.exe"
+        if($LASTEXITCODE -ne 0){throw 'External pause tests did not compile.'}
+        & (Join-Path $OutputRoot 'external_pause.exe')
+        if($LASTEXITCODE -ne 0){throw 'External pause tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/skirt_proxy.cpp') "/Fo$OutputRoot/obj/skirt_proxy.obj" "/Fe$OutputRoot/skirt_proxy.exe"
+        if($LASTEXITCODE -ne 0){throw 'Skirt proxy tests did not compile.'}
+        & (Join-Path $OutputRoot 'skirt_proxy.exe')
+        if($LASTEXITCODE -ne 0){throw 'Skirt proxy tests failed.'}
         & $compiler @common (Join-Path $repo 'tests/core_tests.cpp') "/Fo$OutputRoot/obj/tests.obj" "/Fe$OutputRoot/core_tests.exe" ole32.lib windowscodecs.lib crypt32.lib bcrypt.lib
         if($LASTEXITCODE -ne 0){throw 'Core tests did not compile.'}
         & (Join-Path $OutputRoot 'core_tests.exe')

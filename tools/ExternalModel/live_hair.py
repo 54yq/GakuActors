@@ -27,7 +27,7 @@ def hair_slot(name):
     base = re.sub(r'[_-]?[0-9]+$', '', name.casefold())
     return {'fronthair': 'frontHair', 'sidehair': 'sideHair',
             'backhair': 'backHair', 'backlonghair': 'backHair',
-            'innerhair': 'backHair', 'backhead': 'backHair',
+            'hairnape': 'backHair', 'innerhair': 'backHair', 'backhead': 'backHair',
             'pony': 'backHair', 'frontside': 'sideHair'}.get(base)
 
 

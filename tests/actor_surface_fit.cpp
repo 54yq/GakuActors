@@ -605,7 +605,8 @@ static void testExternalFrame(){
     p[12]=.102f;q[12]=.113f;r[12]=.126f;
     // Early observation can land on either side of the animation job.
     a.observe(40,p);assert(a.begin(40,true));a.commit(40,p);
-    a.observe(41,p);assert(a.begin(41,true));a.commit(41,q);
+    a.observe(41,p);assert(a.begin(41,true));assert(!a.rendered(41));a.commit(41,q);
+    assert(a.rendered(41)&&!a.rendered(40));
     assert(a.shown==q&&a.earlyRepeats==1&&a.advancedLate==1&&a.renderRepeats==0);
     assert(!a.begin(41,true)&&!a.begin(41,false));
     assert(b.begin(41,true));b.commit(41,r);
@@ -615,12 +616,48 @@ static void testExternalFrame(){
     assert(a.begin(43,true));a.commit(43,r);
     assert(a.renderRepeats==1&&a.shown==r);
     assert(a.begin(55,false));a.commit(55,p);
+    assert(!a.rendered(55)&&!a.begin(55,true)&&!a.rendered(55));
     assert(a.fallbacks==1&&a.renderPairs==3&&a.shown==p);
     assert(a.begin(-1,false));a.commit(-1,p);assert(a.begin(-1,false));
+    assert(!a.rendered(-1));
 }
 int main(){
     testExternalFrame();
     testSkirtContacts();
+    {
+        // A pulled panel keeps the same local correction at every display
+        // size. The pre-solve palette is also used by the paused pose cache.
+        ExternalRig rig;
+        RigPlan plan;
+        plan.targets={"LeftFrontSkirt1_S","RightFrontSkirt1_S"};
+        RigMatrix identity{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+        plan.bones.assign(2,{identity,nullptr});
+        auto& panel=rig.parts.emplace_back();
+        panel.vertices={{0,0,0},{.04f,0,0},{0,.04f,0}};
+        panel.skin.assign(3,RigWeight{{1},{0}});
+        panel.skin[1].index[0]=1;
+        panel.triangles={0,1,2};
+        ExternalPanelFit fit;fit.prepare(rig,plan);
+        fit.skin.assign(2,identity);
+        fit.skin[1][12]=.025f;
+        auto base=fit.skin;
+        fit.solve();
+        assert(fit.contacts);
+        auto expected=fit.offset;
+        for(float s:{.25f,.727065f,.9763f,1.f,1.042677f,4.f}){
+            fit.skin=base;
+            for(auto& m:fit.skin)for(int j:{0,5,10,12})m[j]*=s;
+            auto raw=fit.skin;
+            fit.solve();
+            assert(fit.skin==raw&&fit.contacts);
+            for(size_t k=0;k<expected.size();++k)for(int j=0;j<3;++j)
+                assert(std::abs(fit.offset[k][j]-expected[k][j])<.000001f);
+        }
+        fit.skin[0]=identity;
+        assert(fit.panelScale()==1);
+        fit.skin[0]=fit.skin[1];fit.skin[0][5]=2;
+        assert(fit.panelScale()==1);
+    }
     {
         // The two layers are 1 mm apart at rest. A nearly folded blend
         // compresses them enough to miss the absolute gap tolerance.

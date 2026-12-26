@@ -18,6 +18,7 @@
     struct BorrowedScale {void* handle;std::array<float,3> value;};
     std::map<int,BorrowedScale> borrowedScale_;
     void ReleaseExternal(int instance){
+        if(pmxProbe_.instance==instance)pmxProbe_={};
         if(auto scale=borrowedScale_.extract(instance);!scale.empty()){
             auto& v=scale.mapped();
             try{if(auto joint=handleTarget_(v.handle)){
@@ -88,7 +89,11 @@
         auto source=std::filesystem::u8path(entry.at("source").get<std::string>());
         bool pmx=!_wcsicmp(source.extension().c_str(),L".pmx");
         if(!source.is_absolute()||source.native().starts_with(L"\\\\")||(!pmx&&_wcsicmp(source.extension().c_str(),L".fbx")))throw std::runtime_error("Local FBX or PMX required");
-        auto rig=pmx?pmx_model::read(source):ReadExternalRig(source);
+        pmx_model::Stage stage;
+        pmx_model::SourceTables pmxTables;
+        pmx_model::DisplayRest pmxDisplay;
+        pmx_model::OutlineData pmxOutlines;
+        auto rig=pmx?pmx_model::read(source,nullptr,&pmxTables,&pmxDisplay,&pmxOutlines):ReadExternalRig(source);
         const int baseMask=HeadParts::baseMask(wearMask,id,cards);
         if(!pmx&&(!wearMask||(baseMask&Wearables::Facewear)))
             Wearables::prepareFace(rig,source,!wearMask);
@@ -100,6 +105,7 @@
         const auto fit=translatorFit_.read(externalBundle.parent_path().parent_path(),rig.profile);
         if(!fit.error.empty())Trace(("TranslatorFit.json ["+fit.status+"] "+fit.error).c_str());
         fit.merge(entry);
+        const bool fitSourceOutline=entry.value("fitSourceOutline",true);
         const bool outfit=(wearMask&Outfit::Body)!=0;
         std::vector<int> wearableSlots;
         if(wearMask){
@@ -247,7 +253,13 @@
         if(liveFace&&!pmx)RestoreLashBand(rig);
         auto roles=liveFace&&!swapFace&&!pmx?EyeMasks(rig):std::vector<std::vector<int>>{};
         rig.fixedHair=entry.value("fixedHair",false);
-        auto plan=pmx?pmx_model::fit(rig,target,&nativeSkin):FitExternalRig(rig,target,&nativeSkin);
+        // Record the source weights before retargeting replaces them. Native
+        // panels retain their original skin and full contact fit.
+        std::optional<SkirtChains> skirtChains;
+        if(!pmx&&rig.profile=="SCSP"&&entry.value("dynamicSkirt",true)&&entry.value("skirtProxy",true))
+            skirtChains.emplace(rig);
+        auto plan=pmx?stage.bind(rig,target,&nativeSkin,pmxTables,pmxDisplay):FitExternalRig(rig,target,&nativeSkin);
+        if(skirtChains&&plan.nativeSkirt.empty())skirtChains->fitted(rig);
         NeckFit::Result seamFit;
         NeckFit::Ring opening;
         NeckFit::Result headFit;
@@ -371,6 +383,7 @@
         }
         driver.report["liveFace"]=liveFace;
         driver.report["translatorFit"]=fit.report();
+        driver.report["fitSourceOutline"]=fitSourceOutline;
         if(pmx)driver.report["parentInfluences"]=rig.parentInfluences;
         driver.report["nativeSkirt"]={{"body",pending_.requested.body},{"source",plan.nativeSkirt},{"layers",plan.nativeLayers},
             {"transitionCorners",plan.nativeTransitions}};
@@ -400,8 +413,96 @@
         if(wearMask)track(root.Get());
         void* off[]{&no};invoke(root.Get(),"SetActive",1,off);
         auto rootTransform=invoke(root.Get(),"get_transform");
+        // Sample the carrier before any fit substitutes a private transform.
+        // Ignore secondary motion itself when deciding whether a pose changed.
+        auto& hold=driver.hold;
+        if(!wearMask&&target.count("Hips")){
+            hold.world=On(rootTransform,"get_localToWorldMatrix");
+            hold.rotation=On(rootTransform,"get_rotation");
+            hold.write=Method(objectClass_(rootTransform),"SetPositionAndRotation",2,false,{0x11,0x11});
+            hold.scale=On(rootTransform,"get_lossyScale");
+            hold.resize=On(rootTransform,"set_localScale",1);
+            hold.bind=Method(skinType,"set_bones",1,false);
+            if(hold.world&&hold.rotation&&hold.write&&hold.scale&&hold.resize&&hold.bind){
+                hold.controls.push_back(pin(rootTransform));
+                for(const auto& [name,bone]:target){
+                    if(!bone.transform||name.ends_with("_S")||name.ends_with("_H"))continue;
+                    if(name=="Hips"||name.starts_with("Spine")||name=="Head"||name=="Neck"||
+                       name.ends_with("Shoulder")||name.ends_with("Arm")||name.ends_with("Hand")||
+                       name.ends_with("Leg")||name.ends_with("Foot")||name.ends_with("ToeBase"))
+                        hold.controls.push_back(pin(bone.transform));
+                }
+            }
+        }
         // Only the imported skin sees these transforms. The animator, grip,
         // camera and physics continue to own the original carrier bones.
+        if(pmx){
+            using C=ExternalCloth;
+            auto& p=driver.pmx;
+            driver.report["pmxBdef"]=p.skin.prepare(pmxTables,rig,plan,stage,pmxDisplay.unit);
+            p.stage=std::move(stage);
+            auto n=p.stage.pivots.size();
+            if(!rootTransform||p.stage.native.empty()||p.stage.native.size()>n||
+               plan.bones.size()!=n+(eyeWeights.empty()?0:2)||plan.targets.size()!=plan.bones.size())
+                throw std::runtime_error("PMX stage layout mismatch");
+            p.root=pin(parent);
+            p.display=pin(rootTransform);
+            p.world=On(rootTransform,"get_localToWorldMatrix");
+            p.inverse=On(rootTransform,"get_worldToLocalMatrix");
+            if(!p.world||!p.inverse||fromType_(result_(p.world))!=matrixClass||
+               fromType_(result_(p.inverse))!=matrixClass)
+                throw std::runtime_error("Missing PMX stage matrix access");
+            p.setPose=Method(objectClass_(rootTransform),"SetLocalPositionAndRotation",2,false,{0x11,0x11});
+            if(!p.setPose){
+                p.setPosition=On(rootTransform,"set_localPosition",1);
+                p.setRotation=On(rootTransform,"set_localRotation",1);
+                if(!p.setPosition||!p.setRotation)throw std::runtime_error("Missing PMX proxy setters");
+            }
+            for(auto& bone:p.stage.native){
+                p.carriers.push_back(pin(require(bone.transform,"PMX stage carrier")));
+                bone.transform=nullptr; // retain only the managed handle
+            }
+            p.carrier.resize(p.carriers.size());
+            auto head=std::find(plan.targets.begin(),plan.targets.end(),"Head");
+            p.head=size_t(head-plan.targets.begin());
+            if(p.head>=p.carriers.size())throw std::runtime_error("Missing PMX head driver");
+            std::map<size_t,std::pair<float,RigPoint>> tips;
+            for(auto& part:rig.parts)for(size_t j=0;j<part.skin.size();++j){
+                auto& w=part.skin[j];
+                for(int k=0;k<4;++k)if(w.weight[k]>0){
+                    size_t i=w.index[k];
+                    if(i>=p.carriers.size()||!p.stage.secondary.at(i)||
+                       plan.targets.at(i).find("Hair")==std::string::npos)continue;
+                    auto v=part.vertices.at(j);
+                    auto lever=C::sub(v,p.stage.pivots.at(i));
+                    auto& tip=tips[i];
+                    float score=C::dot(lever,lever)*w.weight[k]*w.weight[k];
+                    if(score>=tip.first)tip={score,v};
+                }
+            }
+            for(auto& [i,tip]:tips)p.hair.push_back({i,tip.second});
+            auto pivot=[](const RigMatrix& bind){
+                return C::inverseVector(bind,C::mul(C::col(bind,12),-1));
+            };
+            for(size_t i=n;i<plan.bones.size();++i){
+                auto& b=plan.bones[i];
+                if(plan.targets[i]!=(i==n?"LeftEye":"RightEye"))throw std::runtime_error("Invalid PMX gaze layout");
+                auto original=pivot(b.bind);
+                auto center=C::add(p.stage.pivots[p.head],C::sub(original,pivot(p.stage.native[p.head].bind)));
+                p.eyes.push_back({pin(require(b.transform,"PMX gaze driver")),b.bind,original,center});
+                b.bind={1,0,0,0,0,1,0,0,0,0,1,0,-center[0],-center[1],-center[2],1};
+            }
+            for(size_t i=0;i<plan.bones.size();++i){
+                Pin child(*this,makeChild(rootTransform,("PMX_"+std::to_string(i)).c_str()));
+                auto transform=require(invoke(child.Get(),"get_transform"),"PMX skin proxy");
+                p.proxies.push_back(pin(transform));
+                plan.bones[i].transform=transform;
+            }
+            p.last.resize(p.proxies.size());
+            p.next.resize(p.proxies.size());
+            TickPmxStage(p,-1);
+            if(p.failed)throw std::runtime_error(p.error);
+        }
         auto& pose=driver.sourcePose;
         if(!wearMask&&pose.pivots.prepare(rig,target)){
             pose.world=On(parent,"get_localToWorldMatrix");
@@ -409,15 +510,24 @@
             pose.write=Method(objectClass_(parent),"SetPositionAndRotation",2,false,{0x11,0x11});
             if(pose.world&&pose.rotation&&pose.write&&fromType_(result_(pose.world))==matrixClass){
                 using P=Scsp::Pivots;
+                pose.root=pin(rootTransform);
+                // SCSP proxies receive world positions and rotations. Give
+                // only those proxies the carrier's missing uniform scale.
+                Pin group(*this,makeChild(rootTransform,"SCSP_Proxies"));
+                auto groupTransform=require(invoke(group.Get(),"get_transform"),"SCSP proxy group");
+                pose.display=pin(groupTransform);
                 for(int j=0;j<P::N;++j)pose.joints[j]=pin(target.at(P::names[j]).transform);
+                std::vector<int> linkIds(plan.targets.size(),-1);
                 for(size_t i=0;i<plan.targets.size();++i){
                     auto& key=plan.targets[i];
                     int joint=P::owner(key);
                     if(joint==P::Chest)continue;
                     auto& bone=plan.bones.at(i);
-                    Pin child(*this,makeChild(rootTransform,("SCSP_"+key).c_str()));
+                    Pin child(*this,makeChild(groupTransform,("SCSP_"+key).c_str()));
                     auto proxy=require(invoke(child.Get(),"get_transform"),"SCSP skin proxy");
+                    linkIds[i]=int(pose.links.size());
                     pose.links.push_back({pin(bone.transform),pin(proxy),joint,key!=P::names[joint]});
+                    pose.links.back().armSegment=NativeArmFit::segment(key);
                     if((joint==P::LA||joint==P::RA)&&key==P::names[joint]){
                         auto helper=target.find(key+"_H");
                         if(helper!=target.end()&&helper->second.transform&&P::sameAxes(bone.bind,helper->second.bind))
@@ -425,6 +535,21 @@
                     }
                     bone.transform=proxy;
                     if(joint==P::Head&&key=="Head")target.at("Head").transform=proxy;
+                }
+                if(entry.value("scspHandContact",true))pose.contact.prepare(rig,plan,linkIds);
+                // Only the imported mesh and its collision sampler use these
+                // private links. Leave the animator and the carrier untouched.
+                pose.jacket.prepare(plan,target);
+                if(!pose.jacket.chains.empty())pose.jacket.hip=pin(target.at("Hips").transform);
+                for(auto& c:pose.jacket.chains){
+                    c.native=pin(target.at(c.root).transform);
+                    for(auto& l:c.links){
+                        auto& bone=plan.bones.at(l.index);
+                        Pin child(*this,makeChild(groupTransform,("SCSP_"+plan.targets.at(l.index)).c_str()));
+                        l.native=pin(bone.transform);
+                        bone.transform=require(invoke(child.Get(),"get_transform"),"Jacket proxy");
+                        l.proxy=pin(bone.transform);
+                    }
                 }
                 TickSourcePose(pose);
                 if(pose.failed)throw std::runtime_error("SCSP skin initialization");
@@ -443,7 +568,12 @@
             grip.bones[slot]=FindField(grip.type,("constraintSource"+std::to_string(slot)).c_str());
             grip.weights[slot]=FindField(grip.type,("constraintWeight"+std::to_string(slot)).c_str());
         }
+        // PMX records the final proxy palette, including the optional floor
+        // prop added below. Keep other profiles at their original capture point.
+        auto captureRig=[&](){
 #include "NativeRigCaptureSetup.inl"
+        };
+        if(!pmx)captureRig();
         auto& strands=driver.strands;
         if((liveFace||swapHair)&&entry.value("strandContact",true)){
             strands.prepare(rig,plan);
@@ -469,7 +599,9 @@
         }
         if(plan.nativeSkirt.empty()&&entry.value("dynamicSkirt",true)){
             cloth.prepare(rig,plan);
+            cloth.continuous=true;
             if(!cloth.used.empty()){
+                if(skirtChains)cloth.proxy.prepare(*skirtChains,cloth.cloth,cloth.faces);
                 cloth.read=On(plan.bones.at(cloth.hip).transform,"get_localToWorldMatrix");
                 cloth.bind.resize(plan.bones.size());
                 for(int k:cloth.used){
@@ -517,6 +649,22 @@
             plan.targets.push_back("ExternalStand");
             for(auto& part:parts)if(part.attachment==ExternalPart::Attachment::Stand)
                 for(auto& w:part.skin){w={};w.index[0]=standIndex;w.weight[0]=1;}
+        }
+        if(pmx)captureRig();
+        if(pmx)driver.pmx.count=plan.bones.size();
+        // A direct Swing reference would still animate while the private
+        // SCSP/PMX proxies are held. Give only these references a pause copy.
+        std::map<size_t,void*> holdBones;
+        if(!hold.controls.empty()&&!pmx)for(size_t i=0;i<plan.bones.size();++i){
+            const auto& key=plan.targets.at(i);
+            if(!key.ends_with("_S"))continue;
+            auto original=target.find(key);
+            auto live=plan.bones[i].transform;
+            if(original==target.end()||original->second.transform!=live)continue;
+            Pin child(*this,makeChild(rootTransform,("Held_"+key).c_str()));
+            auto copy=require(invoke(child.Get(),"get_transform"),"Pause proxy");
+            holdBones.emplace(i,copy);
+            hold.bones.push_back({pin(live),pin(copy)});
         }
         Pin boneArray(*this,require(arrayNew_(klass("Transform"),plan.bones.size()),"bone allocation"));
         auto setter=require(Method(objectClass_(boneArray.Get()),"SetValue",2,false,{0x1c,8}),"Array.SetValue");
@@ -662,25 +810,27 @@
         std::map<std::filesystem::path,void*> hairTextures;
         // A body atlas can also be referenced by a separate skin or face pass.
         std::map<std::filesystem::path,void*> fabricTextures;
-        std::set<std::filesystem::path> maskCandidates,coverageMasks;
+        std::map<std::filesystem::path,void*> clippedTextures;
+        std::set<std::filesystem::path> coverageMasks;
         std::set<std::string> dressBlend;
         if(!pmx&&rig.profile=="SCSP"&&entry.contains("scspDressBlend")&&entry["scspDressBlend"].is_array())
             for(const auto& key:entry["scspDressBlend"])if(key.is_string())dressBlend.insert(key.get<std::string>());
         auto dressKey=[&](const ExternalPart& part){
             return Wearables::lower(part.meshName+"/"+textureName(part.texture.stem()));
         };
-        auto sourceBlend=[&](const ExternalPart& part){
-            return !dressBlend.empty()&&dressBlend.contains(dressKey(part));
-        };
+        // Coverage is independent of the optional character outline fit.
+        Outline::Cache inkCache;
+        if(!pmx){
+            inkCache.add(source);
+            if(wearMask)for(const auto& item:cards)
+                if(!item.empty()&&item!=id)inkCache.add(HeadParts::source(manifest.parent_path(),item));
+        }
         std::map<std::filesystem::path,std::vector<const ExternalPart*>> mixedSkin;
         std::map<const ExternalPart*,std::vector<unsigned char>> skinSamples;
         if(nativeLight&&!pmx)for(auto& part:rig.parts){
             auto key=FaceKey(part.meshName);
             if(key=="body"||key=="m_body")mixedSkin[part.texture].push_back(&part);
         }
-        if(!pmx)for(auto& part:rig.parts)
-            if(!sourceBlend(part)&&CutoutHint(part.meshName,textureName(part.texture.stem())))
-                maskCandidates.insert(part.texture);
         using Finish=pmx_model::Finish;
         using Texel=pmx_model::Texel;
         struct Palette { int w{},h{};std::vector<Texel> pixels; };
@@ -777,7 +927,9 @@
         if(swapFace||swapHair){
             std::set<std::string> read{id};
             for(auto& card:{faceCard,hairCard})if(!card.empty()&&read.insert(card).second){
-                auto& lib=headMaps.emplace_back(Scsp::Library::read(HeadParts::source(manifest.parent_path(),card)));
+                auto donorFile=HeadParts::source(manifest.parent_path(),card);
+                inkCache.add(donorFile);
+                auto& lib=headMaps.emplace_back(Scsp::Library::read(donorFile));
                 for(auto& [key,value]:lib.bindings){
                     if(key=="@ring")continue;
                     for(auto& p:parts){
@@ -884,6 +1036,15 @@
                 driver.report["browClearanceMm"][p.meshName]=peak*1000;
             }
         }
+        std::vector<Outline::Routing> surfaces;
+        surfaces.reserve(parts.size());
+        bool needsDress=false;
+        for(const auto& part:parts){
+            const auto key=dressKey(part);
+            auto& route=surfaces.emplace_back(Outline::route(inkCache.surface(part,key),
+                dressBlend.contains(key),!pmx&&CutoutHint(part.meshName,textureName(part.texture.stem()))));
+            needsDress|=route.blend;
+        }
 #include "NativeAlphaSurface.inl"
         std::map<const Scsp::Plane*,void*> scspFields;
         for(auto& part:parts){
@@ -910,20 +1071,28 @@
             bool face=pmx?surfaceKind==PS::Face:oral||iris||label=="externalsclera"||!hair&&(label=="face"||label=="m_face"||label=="m_head"||label=="m_mayu");
             bool detail=pmx?(surfaceKind==PS::Detail||surfaceKind==PS::Glint||surfaceKind==PS::Shadow):label.find("eye")!=std::string::npos||label.find("line")!=std::string::npos||label.find("brow")!=std::string::npos;
             if(!pmx&&(label.starts_with("eyeglass")||label.starts_with("eyelens")))detail=false;
-            const bool boundDress=sourceBlend(part);
+            const auto& route=surfaces.at(partIndex);
+            const auto* surface=route.source;
+            const auto* sourceInk=pmx?nullptr:inkCache.find(part,dressKey(part));
+            const bool boundDress=route.blend;
             const bool translucent=!pmx&&!hair&&!face&&!detail&&!white&&!reflection&&!part.neckSurface&&
-                (boundDress||(!maskCandidates.contains(part.texture)&&SurfaceFit::blendHint(part)))&&
-                alphaSurface(part.texture,boundDress&&dressTemplate);
+                (boundDress||(!surface&&!route.probe&&SurfaceFit::blendHint(part)))&&
+                alphaSurface(part.texture,boundDress&&dressTemplate,surface!=nullptr);
             const bool litDress=translucent&&boundDress&&dressTemplate;
+            const bool blendInk=litDress&&route.blendInk(sourceInk)&&property(dressTemplate,"_InkScale");
             const bool opaqueFabric=!translucent&&!part.neckSurface&&!reflection&&!hair&&!face&&!detail&&!white&&!iris&&
                 (pmx?surfaceKind==PS::Body&&finishKind==Finish::Fabric&&!pmx_model::translucentOverlay(part,rig):
-                 !maskCandidates.contains(part.texture)&&!label.starts_with("bodyskin")&&label!="body_hand");
+                 route.opaqueFabric()&&!label.starts_with("bodyskin")&&label!="body_hand");
             FabricSides sides;
+            auto* edge=fitSourceOutline&&pmx&&partIndex<pmxOutlines.size()&&
+                pmxOutlines[partIndex].valid&&pmxOutlines[partIndex].scale.size()==part.vertices.size()?
+                &pmxOutlines[partIndex]:nullptr;
             auto panel=!strands.used.empty()&&!strands.parts.at(partIndex).links.empty()?&strands.parts.at(partIndex):
                 !cloth.used.empty()?&cloth.parts.at(partIndex):!tensile.used.empty()?&tensile.parts.at(partIndex):nullptr;
             if(opaqueFabric){
                 auto mask=skinSamples.find(&part);
-                sides.append(part,panel,cloth,mask==skinSamples.end()?nullptr:&mask->second);
+                sides.append(part,panel,cloth,mask==skinSamples.end()?nullptr:&mask->second,
+                             edge?&edge->scale:nullptr);
             }
             Pin child(*this,makeChild(rootTransform,"ExternalMesh"));
             const bool stand=part.attachment==ExternalPart::Attachment::Stand;
@@ -935,6 +1104,8 @@
                 if(!visible)invoke(child.Get(),"SetActive",1,off);
             }
             auto renderer=component(child.Get(),"SkinnedMeshRenderer");
+            auto& pmxDriver=driver.pmx;
+            bool sourceSkin=pmx&&partIndex<pmxDriver.skin.tab.sourceIndices.size();
             Pin mesh(*this,require(objectNew_(klass("Mesh")),"Mesh"));
             invoke(mesh.Get(),".ctor");track(mesh.Get());
             if(part.vertices.size()>65535){int fmt=1;void* args[]{&fmt};invoke(mesh.Get(),"set_indexFormat",1,args);}
@@ -1021,7 +1192,7 @@
             // Outline membership is independent of lighting-normal fitting.
             // Preserve legacy opt-outs and keep overlays out of the hull.
             const bool known=TranslatorFit::profiles.contains(rig.profile);
-            const bool bodyShell=translucent?false:pmx?(surfaceKind==PS::Body||surfaceKind==PS::Skin):
+            const bool bodyShell=translucent?blendInk:pmx?(surfaceKind==PS::Body||surfaceKind==PS::Skin):
                 (known||contour||entry.contains("clothOutlineWidth"))&&
                 !hair&&!face&&!detail&&!white&&!iris&&!reflection&&!line;
             const bool fine=pmx&&(finishKind==Finish::Metal||finishKind==Finish::Feather);
@@ -1029,7 +1200,8 @@
                 outline||(known&&!entry.contains("outlineWeight"))?int(vc[2]&15):0);
             const int faceWidth=entry.value("faceOutlineWidth",
                 jaw||(known&&!entry.contains("outlineWeight")&&!entry.contains("faceOutline"))?15:0);
-            const int clothWidth=entry.value("clothOutlineWidth",fine?6:finishKind==Finish::Neck?7:12);
+            const int clothWidth=route.noInk(sourceInk)?0:
+                entry.value("clothOutlineWidth",fine?6:finishKind==Finish::Neck?7:12);
             if(hairWidth<0||hairWidth>15||faceWidth<0||faceWidth>15||clothWidth<0||clothWidth>15)
                 throw std::runtime_error("Invalid outline width");
             vc[2]=ShellWidth(vc[2],hair?hairWidth:bodyShell?clothWidth:0);
@@ -1122,6 +1294,29 @@
                 auto& blue=colors.at(index)[2];
                 blue=ShellWidth(blue,0);
             }
+            // Do not reclassify the hand, neck seam, facial overlays or cloth
+            // physics. The old mask and final fold guard bound the new ink.
+            Outline::Stats inkStats;
+            const bool mixed=nativeLight&&!pmx&&(label=="body"||label=="m_body");
+            auto fitInk=[&](const std::vector<unsigned char>* skin){
+                if(!fitSourceOutline||(!bodyShell&&!hair&&!faceSkin)||translucent||line)return;
+                Outline::Options ink;
+                ink.hair=hair;
+                ink.fabric=bodyShell&&!part.neckSurface&&!label.starts_with("bodyskin")&&label!="body_hand"&&
+                    (!pmx||finishKind==Finish::Fabric)&&(!mixed||skin);
+                ink.protect=skin;
+                ink.fixedWidth=entry.contains(hair?"hairOutlineWidth":faceSkin?"faceOutlineWidth":"clothOutlineWidth");
+                ink.mask=lineMap!=nullptr;
+                ink.pmx=edge;
+                if(!pmx){
+                    ink.reference=rig.profile=="UMA"?.325f:rig.profile=="MLTD"?.0005f:.0006f;
+                    ink.source=sourceInk;
+                    ink.authoredFabric=surface!=nullptr;
+                    if(!ink.source&&(ink.hair||ink.fabric))ink.tint=inkCache.tint(part.texture);
+                }
+                inkStats=Outline::fit(part,ink,colors);
+            };
+            if(!mixed)fitInk(nullptr);
             auto hull=BuildOutline(part,colors,hair&&strandSmoothing?strandSmoothing*.01f:1.f,bodyShell);
             const bool shell=hull.active!=0;
             const bool trackSurface=panel&&panel->mesh&&!panel->links.empty()&&
@@ -1173,16 +1368,17 @@
                 {"source",shadeMap!=nullptr},{"authored",fill.authored},{"filled",sourceField?fill.filled:0},
                 {"uploaded",sourceField!=nullptr}});
             SkinLight::Body skinBand;
-            const bool mixed=nativeLight&&!pmx&&(label=="body"||label=="m_body");
             size_t handLight=0;
+            std::vector<int> rimKeys;
             auto uploadLighting=[&]{
                 if(nativeLight&&(!part.neckSurface||fitNeck)&&(pmx?(finishKind==Finish::Skin||finishKind==Finish::Neck):
                    mixed||label.starts_with("bodyskin")||label=="body_hand")){
                     auto samples=mixed?&skinSamples[&part]:nullptr;
+                    if(mixed&&samples->size()==colors.size())fitInk(samples);
                     skinBand.fit(part,plan,target,samples,!sourceField&&(fitNeck||neckResponse<0)?chin:0,adjusted,
                                  tuning.value("wristNormalStrength",.38f),tuning.value("elbowNormalStrength",.38f));
                     handLight=FitHandLight(part,plan,samples,hull,clothWidth,colors,adjusted,skinBand.coverage);
-                    if(handLight){
+                    if(handLight||inkStats.width){
                         hull.active=0;hull.peak=0;
                         for(const auto& color:colors){
                             if(color[2]&15)++hull.active;
@@ -1228,6 +1424,8 @@
                         if(g!=r)stream.vertices.push_back({static_cast<unsigned>(i),g,r});
                     }
                     if(!stream.vertices.empty()){
+                        rimKeys.assign(colors.size(),-1);
+                        for(auto& v:stream.vertices)rimKeys[v.index]=(int(v.green)<<8)|v.red;
                         stream.count=colors.size();stream.mesh=pin(mesh.Get());stream.buffer=pin(colorArray.Get());
                         stream.write=require(On(mesh.Get(),"set_colors32",1),"SCSP rim colors");
                         driver.rim.parts.push_back(std::move(stream));
@@ -1235,13 +1433,10 @@
                 }
             };
             if(!mixed)uploadLighting();
-            invoke(mesh.Get(),"RecalculateBounds");
-            set(mesh.Get(),"set_bindposes",binds.Get());
             std::vector<RigWeight> nape;
-            size_t napeCorners=pose.links.empty()&&fitNeck&&!mixed&&entry.value("joinNeckNormals",true)?
+            size_t napeCorners=!pmx&&pose.links.empty()&&fitNeck&&!mixed&&entry.value("joinNeckNormals",true)?
                 seam.easeNape(part,plan,nape):0;
-            Pin weights(*this,array(weightClass,nape.empty()?part.skin:nape));
-            set(mesh.Get(),"set_boneWeights",weights.Get());
+#include "NativeDrawStreams.inl"
             std::map<std::string,int> seen;
             for(const auto& morph:part.morphs){
                 if(FaceKey(morph.name).starts_with("mid_eye_"))continue;
@@ -1250,7 +1445,7 @@
                 Pin name(*this,NewManagedString(label.c_str()));
                 auto role=FaceKey(morph.name);
                 auto addFrame=[&](float at,const std::vector<RigPoint>& delta){
-                    Pin data(*this,array(klass("Vector3"),delta));
+                    Pin data(*this,packedArray(klass("Vector3"),delta));
                     void* args[]{name.Get(),&at,data.Get(),nullptr,nullptr};
                     invoke(mesh.Get(),"AddBlendShapeFrame",5,args);
                 };
@@ -1269,7 +1464,8 @@
                     }
                     addFrame(16.f,middle);
                 }
-                Pin positions(*this,array(klass("Vector3"),morph.delta));
+                Pin positions(*this,packedArray(klass("Vector3"),morph.delta));
+                if(sourceSkin)std::memset(arrayData(positions.Get()),0,morph.delta.size()*sizeof(RigPoint));
                 float weight=100.f;void* args[]{name.Get(),&weight,positions.Get(),nullptr,nullptr};
                 invoke(mesh.Get(),"AddBlendShapeFrame",5,args);
                 for(int side=0;side<GripChannels::count;++side)if(morph.name==GripChannels::names[side]){
@@ -1331,8 +1527,8 @@
                 if(Int(mesh.Get(),"get_blendShapeCount")==index+1)
                     driver.brows.push_back({std::move(mix),pin(renderer),index});
             }
-            auto loadTexture=[&](const std::filesystem::path& path,bool packed=false,bool fabric=false){
-            auto& texture=(packed?hairTextures:fabric?fabricTextures:textures)[path];
+            auto loadTexture=[&](const std::filesystem::path& path,bool packed=false,bool fabric=false,bool inspectCoverage=false){
+            auto& texture=(packed?hairTextures:inspectCoverage?clippedTextures:fabric?fabricTextures:textures)[path];
             if(!texture){
                 auto size=std::filesystem::file_size(path);
                 if(!size||size>32*1024*1024)throw std::runtime_error("Texture size");
@@ -1342,7 +1538,6 @@
                 Pin tex(*this,require(objectNew_(klass("Texture2D")),"Texture2D"));
                 int dim=2;void* dims[]{&dim,&dim};Call(Method(objectClass_(tex.Get()),".ctor",2,false,{8,8}),tex.Get(),dims);track(tex.Get());
                 bool dynamic=packed&&reflectionGain>0&&!gpuHair&&!driver.hair.texture;
-                bool inspectCoverage=!packed&&maskCandidates.contains(path);
                 bool faceEdge=headFit.applied()&&headFit.texture==path;
                 bool blendNeck=(faceEdge||(seamFit.applied()&&seamFit.texture==path))&&!packed;
                 bool inspectSkin=!packed&&(mixedSkin.contains(path)||blendNeck);
@@ -1391,9 +1586,12 @@
                             // fabric mask threshold. Never draw its transparent face backing.
                             const bool makeup=path.filename()==L"acce_9_face_cutout.png"&&
                                 path.parent_path().extension()==L".facewear";
-                            if(inspectCoverage&&(makeup||HasCoverageMask(pixels,size_t(w)*h))){
-                                coverageMasks.insert(path);
-                                padded=PadCutoutEdges(pixels,w,h);
+                            if(inspectCoverage){
+                                // Explicit clips may be mostly fractional alpha. Only
+                                // inferred clips need the bimodal histogram test.
+                                if(makeup||HasCoverageMask(pixels,size_t(w)*h))coverageMasks.insert(path);
+                                if(route.clip||coverageMasks.contains(path))
+                                    padded=PadCutoutEdges(pixels,w,h);
                                 if(padded)driver.report["paddedCutoutPixels"][textureName(path)]=padded;
                             }
                             if(fitted||padded||blended){
@@ -1453,7 +1651,8 @@
                 (pmx?surfaceKind==PS::Body&&finishKind==Finish::Fabric:contour);
             const bool fabric=garment&&!authoredShade&&!white&&!iris&&label.find("skin")==std::string::npos&&
                 part.attachment==ExternalPart::Attachment::None;
-            auto texture=pmx&&part.texture.empty()?surfaceControl(colorByte(part.diffuse[0]),colorByte(part.diffuse[1]),colorByte(part.diffuse[2]),colorByte(part.diffuse[3])):loadTexture(part.texture,styledHair&&(packedAlpha>=0||reflectionGain>0),fabric);
+            const bool inspectMask=(route.clip||route.probe)&&!translucent&&!hair&&!face&&!detail&&!part.neckSurface;
+            auto texture=pmx&&part.texture.empty()?surfaceControl(colorByte(part.diffuse[0]),colorByte(part.diffuse[1]),colorByte(part.diffuse[2]),colorByte(part.diffuse[3])):loadTexture(part.texture,styledHair&&(packedAlpha>=0||reflectionGain>0),fabric,inspectMask);
             void* eyeMaterial=gpuEye;
             if(gpuEye&&white&&eyeBase&&eyeHigh&&property(gpuEye,"_Highlight")&&property(gpuEye,"_Influence")&&
                size_t(eyeBase->w*eyeBase->h+eyeHigh->w*eyeHigh->h)<=uploadBudget){
@@ -1476,13 +1675,43 @@
                 }
             }
             if(mixed)uploadLighting();
-            set(renderer,"set_sharedMesh",mesh.Get());
-            set(renderer,"set_bones",boneArray.Get());
-            set(renderer,"set_rootBone",stand?parent:target.at("Hips").transform);
+            if(sourceSkin){
+#include "NativePmxMesh.inl"
+            }else{
+                set(renderer,"set_sharedMesh",mesh.Get());
+                set(renderer,"set_bones",localSkin?drawBones.Get():boneArray.Get());
+                set(renderer,"set_rootBone",stand?parent:target.at("Hips").transform);
+            }
             void* update[]{&yes};invoke(renderer,"set_updateWhenOffscreen",1,update);
             Pin verify(*this,invoke(renderer,"get_bones"));
-            if(!verify.Get()||arrayLength_(verify.Get())!=plan.bones.size()||invoke(renderer,"get_sharedMesh")!=mesh.Get())
+            if(!verify.Get()||arrayLength_(verify.Get())!=(sourceSkin?1:drawBoneCount)||invoke(renderer,"get_sharedMesh")!=mesh.Get())
                 throw std::runtime_error("Skinned renderer readback failed");
+            if(!holdBones.empty()&&!sourceSkin){
+                // get_bones returns a separate array. Never mutate the live
+                // palette or the order of the compact per-draw bind poses.
+                Pin frozen(*this,invoke(renderer,"get_bones"));
+                if(!frozen.Get()||arrayLength_(frozen.Get())!=drawBoneCount)
+                    throw std::runtime_error("Missing pause palette");
+                bool changed=false;
+                for(int j=0;j<int(drawBoneCount);++j){
+                    auto i=holdBones.find(localSkin?drawPalette.source.at(j):size_t(j));
+                    if(i==holdBones.end())continue;
+                    void* a[]{i->second,&j};Call(setter,frozen.Get(),a);
+                    changed=true;
+                }
+                if(changed)hold.draws.push_back({pin(renderer),pin(verify.Get()),pin(frozen.Get())});
+            }
+            if(localSkin){
+                Pin checkBinds(*this,invoke(mesh.Get(),"get_bindposes"));
+                if(!checkBinds.Get()||arrayLength_(checkBinds.Get())!=drawBoneCount)
+                    throw std::runtime_error("Local bind count mismatch");
+                for(size_t j=0;j<drawBoneCount;++j)
+                    if(reinterpret_cast<void**>(arrayData(verify.Get()))[j]!=plan.bones.at(drawPalette.source[j]).transform)
+                        throw std::runtime_error("Local bone order mismatch");
+                const int drawId=Int(renderer,"GetInstanceID");
+                if(!driver.renderPalettes.emplace(drawId,std::move(drawPalette)).second)
+                    throw std::runtime_error("Repeated renderer in bone palette");
+            }
             void* shade=texture;
             if(authoredShade){
                 shade=loadTexture(shadePath);
@@ -1496,8 +1725,8 @@
             }
             // Native brow and lash slots 0/3 use fcp. The ebs slot is behind the iris.
             if((brow||lash)&&templates.count("m_fcp"))kind="m_fcp";
-            const bool cutout=!translucent&&std::strcmp(kind,"m_bdy")==0&&!part.neckSurface&&
-                coverageMasks.contains(part.texture)&&CutoutHint(label,textureName(part.texture.stem()));
+            const bool cutout=inspectMask&&std::strcmp(kind,"m_bdy")==0&&
+                route.cutout(coverageMasks.contains(part.texture));
             // Enabling a keyword on opaque m_bdy can read back true while
             // the draw still writes colour/depth for transparent texels.
             // Clone the native cutout variant, keeping the body renderer,
@@ -1701,11 +1930,20 @@
                 Call(Method(materialType,"EnableKeyword",1,false,{0x0e}),material.Get(),args);
                 apply(material.Get(),"_AlphaClip",&one,true);
                 if(cutout){
-                    float cutoff=.32f;
+                    float cutoff=surface?surface->cutoff:.32f;
                     apply(material.Get(),"_Cutoff",&cutoff,true);
+                    if(surface){
+                        float cull=float(surface->cull),depth=float(surface->zwrite);
+                        apply(material.Get(),"_Cull",&cull,true);
+                        apply(material.Get(),"_ZWrite",&depth,true);
+                        // Keep cutouts in Campus' depth-writing cutout range,
+                        // even if the source game sorted them as transparent.
+                        int queue=surface->queue>=2450&&surface->queue<=2500?surface->queue:2450;
+                        set(material.Get(),"set_renderQueue",&queue);
+                    }
                     auto state=Call(require(Method(materialType,"IsKeywordEnabled",1,false,{0x0e}),"keyword readback"),material.Get(),args);
                     driver.report["coverageMasks"][label]=state&&*static_cast<bool*>(unbox_(state));
-                    driver.report["cutoutPass"][label]={{"template",materialKind},{"queue",Int(material.Get(),"get_renderQueue")}};
+                    driver.report["cutoutPass"][label]={{"template",materialKind},{"queue",Int(material.Get(),"get_renderQueue")},{"cutoff",cutoff}};
                 }
             }
             if(translucent){
@@ -1728,6 +1966,10 @@
                     float depth=value("_ZWrite",1),cull=value("_Cull",0,2);
                     float shade=value("_ShadeEffect",.3f),edge=value("_ShadowEdgeSmoothness",.05f);
                     float influence=value("_LightInfluence",1),alpha=value("_AlphaGain",1);
+                    if(surface){
+                        depth=float(surface->zwrite);cull=float(surface->cull);alpha=surface->alpha;
+                        if(surface->queue>=3000&&surface->queue<4000)queue=surface->queue;
+                    }
                     apply(material.Get(),"_MainTex",texture);
                     apply(material.Get(),"_ZWrite",&depth,true);
                     apply(material.Get(),"_Cull",&cull,true);
@@ -1758,26 +2000,42 @@
             }
             set(renderer,"set_sharedMaterial",material.Get());
             bool eyePass=gpuEye&&(iris||(label.starts_with("eyesclera_")&&part.texture.stem().string().ends_with("_eye_composite")));
-            if((gpuHair&&styledHair)||eyePass){
-                if(!eyePass&&rig.profile=="SCSP"){
+            void* secondPass=eyePass?eyeMaterial:styledHair?gpuHair:nullptr;
+            if(blendInk&&shell){
+                // A transparent garment uses the same skinned mesh for both
+                // draws. Sample the base alpha again, never draw a solid quad.
+                Pin ink(*this,require(objectNew_(materialType),"Dress outline"));
+                void* copy[]{material.Get()};Call(materialCtor,ink.Get(),copy);track(ink.Get());
+                float front=1.f,scale=std::min(sourceInk->width,.003f)/12.f;
+                apply(ink.Get(),"_InkScale",&scale,true);
+                apply(ink.Get(),"_Cull",&front,true);
+                apply(ink.Get(),"_ZWrite",&zero,true);
+                Pin name(*this,NewManagedString("_InkColor"));
+                auto color=sourceInk->color;
+                void* tint[]{name.Get(),color.data()};
+                Call(require(Method(materialType,"SetVector",2,false,{0x0e,0x11}),"Dress ink color"),ink.Get(),tint);
+                secondPass=ink.Get();
+                driver.report["dressInk"][dressKey(part)]=scale;
+            }
+            if(secondPass){
+                if(styledHair&&rig.profile=="SCSP"){
                     const auto& mapped=fieldGpu.strandUV.at(&part);
                     if(mapped.size()!=part.vertices.size())throw std::runtime_error("Hair UV count mismatch");
-                    Pin uv2(*this,array(klass("Vector2"),mapped));
+                    Pin uv2(*this,packedArray(klass("Vector2"),mapped));
                     set(mesh.Get(),"set_uv2",uv2.Get());
                 }
-                // One submesh, two passes. Both use the same skinned geometry
-                // and moving eye UVs. Only the native pass casts shadows.
+                // One submesh, two passes. Only the native pass casts shadows.
                 Pin passes(*this,require(arrayNew_(materialType,2),"Surface materials"));
                 for(int index=0;index<2;++index){
-                    void* item=index?(eyePass?eyeMaterial:gpuHair):material.Get();
+                    void* item=index?secondPass:material.Get();
                     void* args[]{item,&index};Call(setter,passes.Get(),args);
                 }
                 set(renderer,"set_sharedMaterials",passes.Get());
                 Pin result(*this,invoke(renderer,"get_sharedMaterials"));
                 if(!result.Get()||arrayLength_(result.Get())!=2||
-                   reinterpret_cast<void**>(arrayData(result.Get()))[1]!=(eyePass?eyeMaterial:gpuHair))
+                   reinterpret_cast<void**>(arrayData(result.Get()))[1]!=secondPass)
                     throw std::runtime_error("Surface pass binding mismatch");
-                auto& count=driver.report["gpuSurface"][eyePass?"eyes":"hair"];
+                auto& count=driver.report["gpuSurface"][eyePass?"eyes":blendInk?"dressInk":"hair"];
                 count=count.is_null()?1:count.get<int>()+1;
             }
             if(driver.lightKey&&property(material.Get(),"_ActorIndex"))
@@ -1865,6 +2123,20 @@
             invoke(material.Get(),"SetShaderPassEnabled",2,passArgs);
             auto passState=require(invoke(material.Get(),"GetShaderPassEnabled",1,passArgs),"ShadowCaster state");
             if(*static_cast<bool*>(unbox_(passState))!=enabled)throw std::runtime_error("ShadowCaster state mismatch");
+            // Source opt-outs have to suppress the actual shell draws too.
+            // Only change the per-renderer clone, after the final skin/fold
+            // guards. Keep the base, base depth, motion and shadow passes.
+            int mutedInkPasses=0;
+            if(!translucent&&(inkStats.removedShell(hull.active)||route.muteShell(cutout,sourceInk,lineMap!=nullptr,hull.active!=0))){
+                bool off=false;
+                for(auto tag:Outline::shellPasses){
+                    Pin key(*this,NewManagedString(tag));
+                    void* args[]{key.Get(),&off};
+                    invoke(material.Get(),"SetShaderPassEnabled",2,args);
+                    auto state=require(invoke(material.Get(),"GetShaderPassEnabled",1,args),"Outline pass state");
+                    if(!*static_cast<bool*>(unbox_(state)))++mutedInkPasses;
+                }
+            }
             if(!driver.report.contains("passes")||!driver.report["passes"].contains(materialKind)){
                 auto& names=driver.report["passes"][materialKind];names=Json::array();
                 if(On(material.Get(),"get_passCount")){
@@ -1884,19 +2156,34 @@
                 {"jawLightMatches",jawMatches},{"oralLight",oralLight},{"skinWrist",skinBand.wrists},{"skinElbow",skinBand.elbows},
                 {"seamCorners",seamCorners?seamCorners->size():0},{"seamNormals",0},{"napeCorners",napeCorners},
                 {"skinThroat",skinBand.throat},{"skinHand",handLight},{"skinField",skinField},
-                {"centralLight",central},{"faceFieldMatches",fieldMatches},{"removedInkTriangles",nose.empty()?0:(part.triangles.size()-nose.size())/3},
+                {"packedVertices",packing.source.size()},{"reusedIndices",reusedIndices},{"centralLight",central},{"faceFieldMatches",fieldMatches},{"removedInkTriangles",nose.empty()?0:(part.triangles.size()-nose.size())/3},
                 {"jawFieldNormals",jawCount},{"jawNormals",0},{"throatNormals",0},{"joinedNeckCorners",0},{"eyeReflection",reflection},
                 {"fabricBackCull",opaqueFabric},{"reverseTriangles",sides.added},{"outlineShell",shell},{"shellWidth",hull.peak},{"shellVertices",hull.active},
+                {"sourceCoverage",!surface?"legacy":route.clip?"clip":route.blend?"blend":"opaque"},
+                {"inkSource",inkStats.origin},{"inkColorVertices",inkStats.ink},{"inkWidthChanges",inkStats.width},{"inkDepthVertices",inkStats.depth},
+                {"inkDisabledPasses",mutedInkPasses},
                 {"shellRejected",hull.rejected},{"shellFoldSuppressed",hull.folds},
                 {"sourceShade",(sourceField&&shadeMap)||sourceFaces.contains(&part)},{"sourceSpec",sourceField&&specMap},
                 {"sourceLine",lineMap!=nullptr},{"sourceRim",rimMap!=nullptr},
                 {"rimLevel",vc[3]>>4},{"receive",receive},{"mouthReceiver",shadowSurface==ShadowSurface::Mouth},
                 {"layer",layerRead},{"renderMask",maskRead},{"requestedCastMode",castMode},
                 {"hairLight",styledHair},{"faceLight",styledFace},{"outline",vc[3]},{"neckSurface",part.neckSurface},{"neckVertices",neckVertices},{"receiveProperty",property(material.Get(),"_ReceiveShadows")}});
-            auto blockType=klass("MaterialPropertyBlock");
-            Pin block(*this,require(objectNew_(blockType),"MaterialPropertyBlock"));
-            invoke(block.Get(),".ctor");
-            driver.shading.push_back({pin(donor),pin(renderer),pin(block.Get())});
+            if(localSkin){
+                auto& stats=driver.report["shadowParts"].back();
+                stats["renderBones"]=drawBoneCount;
+                stats["sourceBones"]=plan.bones.size();
+            }
+            auto& groups=driver.blockSources;
+            size_t group=0;
+            while(group<groups.size()&&handleTarget_(groups[group].source)!=donor)++group;
+            if(group==groups.size()){
+                Pin block(*this,require(objectNew_(klass("MaterialPropertyBlock")),"MaterialPropertyBlock"));
+                invoke(block.Get(),".ctor");
+                groups.push_back({pin(donor),pin(block.Get())});
+                driver.blockEmpty=On(block.Get(),"get_isEmpty");
+                driver.hasBlock=On(renderer,"HasPropertyBlock");
+            }
+            driver.shading.push_back({groups[group].source,pin(renderer),group});
             driver.getBlock=require(On(donor,"GetPropertyBlock",1),"GetPropertyBlock");
             driver.setBlock=require(On(renderer,"SetPropertyBlock",1),"SetPropertyBlock");
             driver.report["renderMask"]=mask;

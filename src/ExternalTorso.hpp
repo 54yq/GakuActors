@@ -1,6 +1,10 @@
 #pragma once
 #include "ExternalCloth.hpp"
 #include <map>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <xmmintrin.h>
+#include <cstring>
+#endif
 
 namespace GakuActors {
 // Refit a bind-space triangle hierarchy with current Unity skin matrices.
@@ -12,16 +16,33 @@ struct ExternalTorso {
     static constexpr float patchLimit=.044f;
     struct Box {
         P lo,hi;
+        // Both loads stay inside the six floats. The extra lanes are ignored.
+#if defined(_M_X64) || defined(__SSE2__)
+        __m128 low()const{
+            static_assert(sizeof(Box)==6*sizeof(float));
+            __m128 v;std::memcpy(&v,this,sizeof(v));return v;
+        }
+        __m128 high()const{
+            __m128 v;std::memcpy(&v,reinterpret_cast<const char*>(this)+2*sizeof(float),sizeof(v));
+            return _mm_shuffle_ps(v,v,_MM_SHUFFLE(0,3,2,1));
+        }
+#endif
         bool overlaps(const Box& b)const{
+#if defined(_M_X64) || defined(__SSE2__)
+            return !(_mm_movemask_ps(_mm_or_ps(_mm_cmpgt_ps(low(),b.high()),_mm_cmplt_ps(high(),b.low())))&7);
+#else
             for(int k=0;k<3;++k)if(lo[k]>b.hi[k]||hi[k]<b.lo[k])return false;
             return true;
+#endif
         }
         void include(P p){
             for(int k=0;k<3;++k){lo[k]=std::min(lo[k],p[k]);hi[k]=std::max(hi[k],p[k]);}
         }
     };
-    struct Branch {Box box;size_t begin,end,left{},right{};};
+    struct Branch {Box box;size_t begin,end,left{},right{},past{};};
     std::vector<Branch> tree;
+    std::vector<Box> shellBounds;
+    std::vector<unsigned char> revisit;
     std::vector<C::Node> samples;
     std::vector<Tri> shell,locks;
     std::vector<std::vector<size_t>> adjacent;
@@ -38,8 +59,17 @@ struct ExternalTorso {
             b.box=tree[b.left].box;auto& r=tree[b.right].box;
             b.box.include(r.lo);b.box.include(r.hi);
         }else{
-            b.box=bounds(points,shell[b.begin]);
-            for(size_t i=b.begin+1;i<b.end;i++)for(auto k:shell[i])b.box.include(points[k]);
+            if(shellBounds.empty()){
+                // The initial build still partitions shell in place.
+                b.box=bounds(points,shell[b.begin]);
+                for(size_t i=b.begin+1;i<b.end;i++)for(auto k:shell[i])b.box.include(points[k]);
+            }else{
+                b.box=shellBounds[b.begin]=bounds(points,shell[b.begin]);
+                for(size_t i=b.begin+1;i<b.end;i++){
+                    auto& box=shellBounds[i];box=bounds(points,shell[i]);
+                    b.box.include(box.lo);b.box.include(box.hi);
+                }
+            }
         }
     }
     size_t build(size_t begin,size_t end){
@@ -54,6 +84,7 @@ struct ExternalTorso {
             auto left=build(begin,mid),right=build(mid,end);
             tree[n].left=left;tree[n].right=right;
         }
+        tree[n].past=tree.size();
         return n;
     }
     // With roll enabled, include only sleeve triangles that require
@@ -98,7 +129,11 @@ struct ExternalTorso {
                 shell.push_back(t);
             }
         }
-        if(!shell.empty())build(0,shell.size());
+        if(!shell.empty()){
+            build(0,shell.size());
+            shellBounds.resize(shell.size());
+            for(size_t i=0;i<shell.size();++i)shellBounds[i]=bounds(points,shell[i]);
+        }
         adjacent.resize(s.cloth.size());
         for(size_t i=0;i<locks.size();++i)for(auto v:locks[i])adjacent[v].push_back(i);
         moved.resize(s.cloth.size());shift.resize(moved.size());
@@ -115,12 +150,28 @@ struct ExternalTorso {
         }
         return false;
     }
+    // Nodes are built in preorder. Skip disjoint subtrees without recursion,
+    // retaining the exact first-hit order for normals and depth comparisons.
+    size_t firstHit(size_t n,const Tri& t,const Box& b)const{
+        const auto end=tree[n].past;
+        while(n<end){
+            auto& node=tree[n];
+            if(!node.box.overlaps(b)){n=node.past;continue;}
+            ++n;
+            if(node.left)continue;
+            for(size_t i=node.begin;i<node.end;++i){
+                auto& f=shell[i];
+                if(shellBounds.empty()?!b.overlaps(bounds(points,f)):!b.overlaps(shellBounds[i]))continue;
+                if(pierces(moved,t,points,f)||pierces(points,f,moved,t))return i;
+            }
+        }
+        return SIZE_MAX;
+    }
     bool hit(size_t n,const Tri& t,const Box& b,int pass,float scale,float* span=nullptr,size_t* face=nullptr){
-        auto& node=tree[n];if(!node.box.overlaps(b))return false;
-        if(node.left)return hit(node.left,t,b,pass,scale,span,face)||hit(node.right,t,b,pass,scale,span,face);
-        for(size_t i=node.begin;i<node.end;i++){
+        size_t i=firstHit(n,t,b);
+        if(i==SIZE_MAX)return false;
+        {
             auto& f=shell[i];
-            if(!b.overlaps(bounds(points,f))||(!pierces(moved,t,points,f)&&!pierces(points,f,moved,t)))continue;
             if(pass==14){
                 if(face)*face=i;
                 if(span){
@@ -163,7 +214,6 @@ struct ExternalTorso {
             }
             return true;
         }
-        return false;
     }
     size_t crossings(const C& s,float scale){
         if(tree.empty())return 0;
@@ -179,16 +229,25 @@ struct ExternalTorso {
         for(size_t i=tree.size();i-->0;)refit(i);
         for(size_t i=0;i<moved.size();++i)moved[i]=C::point(s.blend[i],C::add(s.cloth[i].rest,s.offset[i]));
         size_t least=SIZE_MAX;
+        // The shell is fixed during these passes. Only previous hits and
+        // faces incident to projected vertices can intersect on the next pass.
+        // Keep the original traversal order, including ties between shifts.
+        revisit.assign(locks.size(),1);
         for(int pass=0;pass<=14;pass++){
             std::fill(shift.begin(),shift.end(),P{});
             size_t count=0;
-            for(auto& t:locks)count+=hit(0,t,bounds(moved,t),pass,scale);
+            for(size_t i=0;i<locks.size();++i)if(revisit[i]){
+                auto& t=locks[i];
+                revisit[i]=hit(0,t,bounds(moved,t),pass,scale);
+                count+=revisit[i];
+            }
             if(!pass){rawHits+=count;if(count&&!splitPatches)base=s.offset;}
             if(!count){if(!pass)return;least=0;best=s.offset;break;}
             if(count<least){least=count;best=s.offset;}
             if(pass==14)break;
             for(size_t i=0;i<moved.size();++i)if(C::dot(shift[i],shift[i])>0){
                 moved[i]=project(i,shift[i]);++contacts;
+                for(auto f:adjacent[i])revisit[f]=1;
             }
         }
         s.offset=best;

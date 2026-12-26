@@ -14,10 +14,10 @@ foreach($file in 'External','ExternalModels','Wardrobe','ImportWork','Import/set
     if(Test-Path -LiteralPath "$DesktopStage/$file"){throw "Not a clean stage: $file"}
 }
 $worker=Join-Path $DesktopStage 'Import/tools/ExternalModel'
-foreach($script in 'repair.py','performance.py','apply_source_face.py','check_shoulders.py'){
+foreach($script in 'repair.py','performance.py','apply_source_face.py','check_shoulders.py','jaw_ribbons.py','limb_fit.py','foot_contacts.py'){
     if(Test-Path -LiteralPath "$worker/$script"){throw "Unexpected legacy script: $script"}
 }
-foreach($script in 'source_requirements.py','source_job.py','source_skin.py','uma_parts.py'){
+foreach($script in 'source_outline.py','source_requirements.py','source_job.py','source_skin.py','uma_parts.py'){
     if(!(Test-Path -LiteralPath "$worker/$script" -PathType Leaf)){throw "Missing source reader: $script"}
 }
 foreach($kind in 'plugin','desktop'){

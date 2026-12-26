@@ -21,6 +21,12 @@ struct PmxArmFit {
             auto v=cross(axis,p);
             return add(add(p,v),mul(cross(axis,v),inv));
         }
+        // Inverse rest rotation for source-space clips. Length scaling
+        // belongs to fitting only, never to the animated bone matrix.
+        P unrotate(P p)const{
+            auto v=cross(axis,p);
+            return add(sub(p,v),mul(cross(axis,v),inv));
+        }
     };
     std::map<int,Frame> frames;
     PmxArmFit(const ExternalRig& rig,const Joints& from,const Joints& to){
@@ -76,12 +82,15 @@ struct PmxArmFit {
                 if(!normal)q=mul(q,f.scale);
                 if(position)q=add(q,f.dst);
                 // A-pose arm weights can extend onto the neck and clavicle.
-                // Rotate position, normal and morph by the same fraction,
-                // starting outside the shoulder or below the arm pivot.
+                // Extend the fade toward the clavicle for authored arm
+                // influences. A heavily weighted cap should follow the
+                // upper arm even at its pivot, without pulling the neck.
                 float weight=w.weight[k];
                 if(f.shoulderBlend>0){
-                    float reach=std::max(std::abs(original[0])-std::abs(f.src[0]),f.src[1]-original[1]);
-                    float t=std::clamp(reach/f.shoulderBlend,0.f,1.f);
+                    float lateral=std::abs(original[0])-std::abs(f.src[0]);
+                    float reach=std::max(lateral,f.src[1]-original[1]);
+                    float cap=std::clamp(1.f+lateral/f.shoulderBlend,0.f,1.f);
+                    float t=std::clamp(std::max(reach/f.shoulderBlend,cap*weight),0.f,1.f);
                     weight*=t*t*(3-2*t);
                 }
                 out=add(out,mul(q,weight));mass+=weight;

@@ -32,14 +32,21 @@ if($LASTEXITCODE){throw 'Cannot create release fixtures'}
 foreach($file in 'GakuActors.Desktop.licenses','GakuActors.Vgmstream'){
     Copy-Item -LiteralPath "$Desktop/$file" $dst -Recurse
 }
-foreach($file in 'README.md','GakuActors.ico','GakuActors-Music.ico','Repair-Shortcuts.ps1','RESOURCE-LIBRARY.md','Open-ResourceLibrary.ps1','Update-ResourceCatalog.py','desktop-rust/Cargo.lock'){
+# Archive users need links to the matching docs without bundling example images.
+$version=(Select-String -Path "$repo/desktop-rust/Cargo.toml" -Pattern '^version = "([0-9.]+)"').Matches[0].Groups[1].Value
+if (!$version) { throw 'Missing desktop package version' }
+$docBase="https://github.com/54yq/GakuActors/blob/v$version"
+$readme=[IO.File]::ReadAllText("$repo/README.md")
+$readme=$readme -replace '\]\((?!(?:https?://|#))([^)]+)\)', ("]($docBase/" + '$1' + ')')
+[IO.File]::WriteAllText("$dst/README.md", $readme)
+foreach($file in 'GakuActors.ico','GakuActors-Music.ico','Repair-Shortcuts.ps1','RESOURCE-LIBRARY.md','Open-ResourceLibrary.ps1','Update-ResourceCatalog.py','desktop-rust/Cargo.lock'){
     Copy-Item -LiteralPath "$repo/$file" $dst
 }
 '..' | Set-Content "$dst/game-root.txt" -Encoding ascii
 foreach($file in 'scsp','mltd','cgss','uma','uma-no-eye'){
     Copy-Item -LiteralPath "$Templates/$file.hair" "$kit/Templates"
 }
-foreach($file in 'import_job','scsp_materials','wardrobe','facewear','convert_cast','live_surface','live_hair','check_surface','stage_cast','verify_cast','source_face','source_job','source_skin','uma_parts','portable_surface','jaw_ribbons','limb_fit','foot_contacts','source_requirements'){
+foreach($file in 'import_job','scsp_materials','source_outline','wardrobe','facewear','convert_cast','live_surface','live_hair','check_surface','stage_cast','verify_cast','source_face','source_job','source_skin','uma_parts','portable_surface','source_requirements'){
     Copy-Item -LiteralPath "$repo/tools/ExternalModel/$file.py" $worker
 }
 Copy-Item "$repo/tools/ExternalModel/live_profiles.json" $worker

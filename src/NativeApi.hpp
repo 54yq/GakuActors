@@ -1,5 +1,6 @@
 #pragma once
 #include "ExternalFrame.hpp"
+#include "ExternalPause.hpp"
 #include "Catalog.hpp"
 #include "ModelReadiness.hpp"
 #include "ActorOwnership.hpp"
@@ -20,13 +21,18 @@
 #include "GripChannels.hpp"
 #include <optional>
 #include "ExternalPmx.hpp"
+#include "PmxSkin.hpp"
 #include "ExternalCloth.hpp"
+#include "ContactPair.hpp"
 #include "ExternalFabric.hpp"
+#include "ExternalRenderPalette.hpp"
 #include "ExternalStrands.hpp"
 #include "ExternalPanelFit.hpp"
 #include "NativeSkirtSkin.hpp"
 #include "ExternalHair.hpp"
 #include "ExternalScsp.hpp"
+#include "ExternalOutline.hpp"
+#include "ScspJacket.hpp"
 #include "TranslatorFit.hpp"
 
 #include "ScenePropScan.hpp"

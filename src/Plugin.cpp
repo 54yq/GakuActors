@@ -5,6 +5,7 @@
 #endif
 #include <GakuPlugin.h>
 #include <GakuActorsCamera.h>
+#include <GakuActorsModelScale.h>
 #include <GakuAutoToolsRegistry.h>
 #include <cstring>
 #include <GakuPaths.h>
@@ -35,6 +36,7 @@ extern "C" GakuStatus GakuActors_CameraCoreQuery(uint32_t,uint32_t,GakuPluginDes
 
 #include "MotionAssetPanel.hpp"
 #include "MotionActorRelease.hpp"
+#include "InspectionQueue.hpp"
 namespace GakuActors {
 // Optional Loader v1 interfaces, also usable with the older bundled SDK.
 struct PoseRenderService {
@@ -49,7 +51,9 @@ struct PoseRenderStatus {uint32_t abiVersion,structSize;uint32_t (*status)();};
 struct State {
     PoseRenderService poseService{};
     PoseRenderStatus poseStatus{};
+    InspectionQueue tickInspections,renderInspections;
     bool poseBound{},inPose{};
+    ExternalPause::Api motionControl{};
     bool LatePose()const{return poseBound&&poseStatus.status&&poseStatus.status()==1;}
     GakuHostApi host{};GakuLogService log{};GakuRuntimeService runtime{};
     GakuDesktopUiService desktop{};GakuDesktopWindowService window{};GakuHotkeyService hotkeys{};
@@ -202,6 +206,15 @@ static GakuStatus PanelCameraState(void* context, GakuActorsFreeCameraStateV1* o
         return GAKU_OK;
     }catch(...){return GAKU_E_INTERNAL;}
 }
+static float ReadModelBaseScale(void* context,int controllerId) noexcept {
+    if(!context||!controllerId)return 0;
+    auto& s=*static_cast<State*>(context);
+    try{
+        if(s.stopped||!s.ready||!s.mainThread.isMainThread||
+           !s.mainThread.isMainThread(s.mainThread.context))return 0;
+        return s.native.ExternalModelBaseScale(controllerId);
+    }catch(...){return 0;}
+}
 static GakuStatus PanelCameraSetEnabled(void* context, uint32_t enabled) noexcept {
     if(enabled>1)return GAKU_E_INVALID_ARGUMENT;
     auto& s=*static_cast<State*>(context);
@@ -229,11 +242,17 @@ static GakuStatus ActorsMcp(void* ctx,const char* input,uint32_t capacity,char* 
     try {
         const auto reply=[&](const Json& value){return ActorsMcpJson(value,capacity,output,required);};
         const auto fail=[&](const char* reason){return reply(Json{{"ok",false},{"error",reason}});};
-        if(!ctx||!input||std::strlen(input)>4096)return fail("invalid_arguments");
+        if(!ctx||!input)return fail("invalid_arguments");
+        // Calibrated finger joints can need a distinct matrix for every
+        // phalanx. Only isolated pose inspection needs the larger payload.
+        const auto bytesIn=std::strlen(input);
+        if(bytesIn>(Tool==3?16384:4096))return fail("invalid_arguments");
         const auto args=Json::parse(input,nullptr,false);
         if(!args.is_object())return fail("invalid_arguments");
+        if(bytesIn>4096&&(!args.contains("inspect")||!args.contains("bake_pose")))
+            return fail("invalid_arguments");
         auto& s=*static_cast<State*>(ctx);
-        std::lock_guard<std::mutex> lock(s.mutex);
+        std::unique_lock<std::mutex> lock(s.mutex);
         if(s.stopped)return fail("shutting_down");
         const auto& snap=s.snapshot;
         if constexpr(Tool==0) {
@@ -282,20 +301,53 @@ static GakuStatus ActorsMcp(void* ctx,const char* input,uint32_t capacity,char* 
             if(result==GAKU_OK&&output)QueueCommand(s,std::move(remove));
             return result;
         } else if constexpr(Tool==3) {
+            // Registry workers may wait for a phase, Unity itself must never wait.
+            // Validate against the snapshot under lock, then pass only owned data.
+            auto dispatch=[&](bool live,auto read){
+                lock.unlock();
+                if(!s.mainThread.isMainThread)return fail("main_thread_unavailable");
+                if(s.mainThread.isMainThread(s.mainThread.context)){
+                    if(live)return fail("render_wait_on_main_thread");
+                    return reply(read());
+                }
+                auto& queue=live?s.renderInspections:s.tickInspections;
+                return reply(queue.request(std::move(read)));
+            };
             if(args.contains("inspect")){
                 for(auto& [key,value]:args.items()){
                     if(key=="geometry"){if(!value.is_boolean())return fail("invalid_arguments");}
-                    else if((key!="inspect"&&key!="offset"&&key!="limit")||!value.is_number_integer()||
+                    else if(key=="bake_pose"){
+                        if(!value.is_object()||!args.contains("bake_indices"))return fail("invalid_arguments");
+                        if(value.contains("liveFull")&&(value.size()!=1||!value.at("liveFull").is_boolean()||
+                           !value.at("liveFull").get<bool>()))return fail("invalid_arguments");
+                    }
+                    else if(key=="bake_indices"){
+                        if(!value.is_array()||value.empty()||value.size()>1024)return fail("invalid_arguments");
+                        for(const auto& i:value)if(!i.is_number_integer()||i.get<double>()<0||i.get<double>()>=250000)
+                            return fail("invalid_range");
+                    }
+                    else if((key!="inspect"&&key!="offset"&&key!="limit"&&key!="mesh_id")||!value.is_number_integer()||
                             value.get<double>()<-2147483648.||value.get<double>()>2147483647.)return fail("invalid_arguments");
                 }
                 int id=args.at("inspect").get<int>(),offset=args.value("offset",0),limit=args.value("limit",4);
                 if(!id||offset<0||offset>4096||limit<1||limit>8)return fail("invalid_range");
                 if(std::none_of(snap.actors.begin(),snap.actors.end(),[&](const auto& a){return a.instance==id;}))
                     return fail("actor_not_in_scene");
-                return reply(Json{{"ok",true},{"inspection",s.native.InspectActorRender(id,offset,limit,args.value("geometry",false))}});
+                if(args.contains("bake_indices")||args.contains("mesh_id")){
+                    if(!args.contains("bake_indices")||!args.value("mesh_id",0)||!args.contains("offset")||
+                       args.value("limit",1)!=1||args.value("geometry",false))return fail("invalid_arguments");
+                    const bool live=!args.contains("bake_pose")||args.at("bake_pose").contains("liveFull");
+                    return dispatch(live,[&s,id,offset,mesh=args.at("mesh_id").get<int>(),
+                                   indices=args.at("bake_indices"),pose=args.value("bake_pose",Json{})]{
+                        return Json{{"ok",true},{"inspection",s.native.InspectActorRender(id,offset,1,false,mesh,indices,pose)}};
+                    });
+                }
+                return dispatch(false,[&s,id,offset,limit,geometry=args.value("geometry",false)]{
+                    return Json{{"ok",true},{"inspection",s.native.InspectActorRender(id,offset,limit,geometry)}};
+                });
             }
             if(!args.empty())return fail("invalid_arguments");
-            return reply(Json{{"ok",true},{"rigs",s.native.ExternalStatus()}});
+            return dispatch(false,[&s]{return Json{{"ok",true},{"rigs",s.native.ExternalStatus()}};});
         } else if constexpr(Tool==1) {
             if(!args.empty())return fail("invalid_arguments");
             Json actors=Json::array();
@@ -359,7 +411,7 @@ static void RegisterActorsMcp(State& s) {
          R"json({"type":"object","properties":{"preset_id":{"type":"string","maxLength":96},"reference_actor":{"type":"integer"},"reference_scene":{"type":"integer"}},"required":["preset_id","reference_actor","reference_scene"],"additionalProperties":false})json",
          GAKU_AUTOTOOLS_THREAD_MAIN,0,ActorsMcp<2>,&s},
         {1,sizeof(GakuAutoToolsToolDescV1),"gakuactors","actors.external_status","Read imported skin and face diagnostics.",
-         R"json({"type":"object","properties":{"inspect":{"type":"integer"},"offset":{"type":"integer","minimum":0,"maximum":4096},"limit":{"type":"integer","minimum":1,"maximum":8},"geometry":{"type":"boolean"}},"additionalProperties":false})json",GAKU_AUTOTOOLS_THREAD_MAIN,0,ActorsMcp<3>,&s},
+         R"json({"type":"object","properties":{"inspect":{"type":"integer"},"offset":{"type":"integer","minimum":0,"maximum":4096},"limit":{"type":"integer","minimum":1,"maximum":8},"geometry":{"type":"boolean"},"mesh_id":{"type":"integer"},"bake_pose":{"type":"object","description":"Optional isolated skin matrices and morphs. Supply only liveFull=true for an actual pre-render PMX bake with local float32 xyz positions."},"bake_indices":{"type":"array","description":"Sample final world-space vertices before render after pose updates, or supply bake_pose for an isolated bake. Requires inspect, renderer offset and matching mesh_id. Single renderer, no geometry flag.","minItems":1,"maxItems":1024,"items":{"type":"integer","minimum":0,"maximum":249999}}},"additionalProperties":false})json",GAKU_AUTOTOOLS_THREAD_ANY,0,ActorsMcp<3>,&s},
         {1,sizeof(GakuAutoToolsToolDescV1),"gakuactors","actors.import_external","Import an indexed FBX using a specific preset and paused reference actor.",
          R"json({"type":"object","properties":{"external_id":{"type":"string","maxLength":64},"preset_id":{"type":"string","maxLength":96},"reference_actor":{"type":"integer"},"reference_scene":{"type":"integer"}},"required":["external_id","preset_id","reference_actor","reference_scene"],"additionalProperties":false})json",
          GAKU_AUTOTOOLS_THREAD_MAIN,0,ActorsMcp<4>,&s},
@@ -575,6 +627,9 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     if(!s.musicListener.Start([&s](const std::string& input){return DesktopMusicMessage(s,input);},{},L"GakuActors-Music-v1-"))
         Log(s,"乐库原生下载连接服务不可用",GAKU_LOG_WARNING);
     if(host->registerService){
+        const GakuActorsModelScaleV1 scale{1,sizeof(scale),&s,ReadModelBaseScale};
+        if(host->registerService(host->hostContext,GAKU_SERVICE_ACTORS_MODEL_SCALE,sizeof(scale),&scale)!=GAKU_OK)
+            Log(s,"无法注册外部人物大小查询",GAKU_LOG_WARNING);
         const GakuActorsFreeCameraV1 camera{1,sizeof(camera),&s,PanelCameraState,PanelCameraSetEnabled};
         if(host->registerService(host->hostContext,GAKU_SERVICE_ACTORS_FREE_CAMERA,sizeof(camera),&camera)!=GAKU_OK)
             Log(s,"无法注册 Stage 自由视角入口",GAKU_LOG_WARNING);
@@ -585,9 +640,12 @@ static void BoundaryError(const char* message) noexcept;
 static void BeforeActorRender(void* context,int outer) noexcept {
     auto& s=*static_cast<State*>(context);
     if(!outer||s.stopped||!s.ready.load(std::memory_order_acquire)||s.inPose||!s.LatePose()||
-       !s.native.HasExternalSurfaces())return;
+       (!s.native.HasExternalSurfaces()&&!s.renderInspections.pending()))return;
     s.inPose=true;
-    try{s.native.TickExternalFaces(true,true);}
+    try{
+        if(s.native.HasExternalSurfaces())s.native.TickExternalFaces(s.motionControl,true,true);
+        s.renderInspections.runOne();
+    }
     catch(...){BoundaryError("[GakuActors] external render pose failed");}
     s.native.EndFrame();
     s.inPose=false;
@@ -656,6 +714,7 @@ static void RefreshStageCast(State& s,uint64_t now) {
 }
 static void TickImpl(void* context,float) {
     auto& s=*static_cast<State*>(context);if(s.stopped)return;
+    s.tickInspections.runOne();
     TickMusicDownload(s);
     std::deque<Command> commands;
     {
@@ -1416,7 +1475,12 @@ static void TickImpl(void* context,float) {
         }
         s.native.PollSpawn(); // Only our own pending task; no cache or catalog load.
         s.native.PollModelEdit();
-        s.native.TickExternalFaces(s.LatePose());
+        if(s.native.HasExternalSurfaces()&&!s.motionControl.getState&&s.host.queryService){
+            ExternalPause::Api api{};
+            if(s.host.queryService(s.host.hostContext,GakuMotion::control::v1::ServiceName,1,sizeof(api),&api)==GAKU_OK)
+                s.motionControl=api;
+        }
+        s.native.TickExternalFaces(s.motionControl,s.LatePose());
         EnsureLiveUniforms(s);
         EnsureActorLights(s);
         if(s.catalogStartup.Due(observingDesktop||s.dialogOpen||next.admitted,s.native.Busy(),tickMs))readCatalog(false);
@@ -1588,6 +1652,8 @@ static void DesktopImpl(void* context) {
 }
 static void ShutdownImpl(void* context) {
     auto& s=*static_cast<State*>(context);s.stopped=true;
+    s.renderInspections.stop();
+    s.tickInspections.stop();
     if(s.poseBound){s.poseService.detach(s.poseService.context);s.poseBound=false;}
     GakuAutoToolsRegistryV1 registry{};
     if(Query(s,GAKU_SERVICE_AUTOTOOLS_REGISTRY,registry)&&registry.unregisterOwner)

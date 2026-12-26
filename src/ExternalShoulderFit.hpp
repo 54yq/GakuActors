@@ -9,6 +9,7 @@ namespace GakuActors {
 // layers or spending a fifth influence. Work in the native lateral bind.
 inline void FitShoulderBand(ExternalRig& rig,const std::map<std::string,int>& ids,
                             const std::map<std::string,RigPoint>& pivots){
+    const bool pmx=rig.profile=="PMX";
     for(std::string side:{"Left","Right"}){
         auto arm=side+"Arm",shoulder=side+"Shoulder",roll=arm+"_Roll_H";
         if(!ids.count(arm)||!ids.count(shoulder)||
@@ -39,9 +40,19 @@ inline void FitShoulderBand(ExternalRig& rig,const std::map<std::string,int>& id
                 }
                 if(other>1||mass<=0)continue;
                 float t=sat(.5f+(x-.003f)/.10f),twist=sat(x/.155f);
-                float target[]{1-t,t*(1-twist),t*twist};
-                for(int k=0;k<3;++k)
-                    result[k]={std::lerp(source[k],mass*target[k],amount),bones[k]};
+                // PMX helpers have already been resolved by their parent chain.
+                // Adjust humeral twist without changing the total arm mass.
+                if(pmx){
+                    float upper=source[1]+source[2];
+                    float axial=std::lerp(source[2],upper*twist,amount);
+                    result[0]={source[0],bones[0]};
+                    result[1]={upper-axial,bones[1]};
+                    result[2]={axial,bones[2]};
+                }else{
+                    float target[]{1-t,t*(1-twist),t*twist};
+                    for(int k=0;k<3;++k)
+                        result[k]={std::lerp(source[k],mass*target[k],amount),bones[k]};
+                }
                 std::sort(result.rbegin(),result.rend());
                 for(int k=0;k<4;++k){
                     w.weight[k]=result[k].first;w.index[k]=w.weight[k]>0?result[k].second:0;
@@ -121,7 +132,10 @@ inline void FitShoulderBand(ExternalRig& rig,const std::map<std::string,int>& id
                 for(int k=0;k<3;++k){
                     float body=rel[k]+(k?0:clavicleSpan)-clavicle[k];
                     float mixed=n.w[0]*shoulderPose[k]+n.w[1]*armPose[k]+n.w[2]*rollWorld[k]+n.w[3]*body;
-                    q.base[k]=mixed+clavicle[k];q.delta[k]=shoulderPose[k]-mixed;
+                    q.base[k]=mixed+clavicle[k];
+                    // Keep the PMX arm / roll lever intact in every probe.
+                    // Only a torso share may move to the clavicle.
+                    q.delta[k]=pmx?n.w[3]*(shoulderPose[k]-body):shoulderPose[k]-mixed;
                 }
             }
         }
@@ -154,19 +168,22 @@ inline void FitShoulderBand(ExternalRig& rig,const std::map<std::string,int>& id
             for(auto& n:nodes)n.mix=std::clamp(n.mix-.47f*n.grad/n.curve,0.f,.50f*n.limit);
         }
         for(auto& n:nodes){
-            if(n.mix<.002f)continue;
+            float share=pmx?n.w[3]*n.mix:n.mix;
+            if(share<.002f)continue;
             for(auto [part,vertex]:n.copies){
                 auto dst=&part->skin[vertex];
                 std::array<std::pair<float,int>,4> result{};
                 int slot=-1;
                 for(int k=0;k<4;++k){
-                    result[k]={dst->weight[k]*(1-n.mix),dst->index[k]};
+                    int id=dst->index[k];
+                    bool trunkBone=id==chest||id==lower||id==trunk;
+                    result[k]={pmx&&!trunkBone?dst->weight[k]:dst->weight[k]*(1-n.mix),id};
                     if(!dst->weight[k]&&slot<0)slot=k;
                     if(dst->weight[k]&&dst->index[k]==bones[0])slot=k;
                 }
                 if(slot<0)continue; // Preserve all four existing influences.
                 part->shoulderContact.try_emplace(vertex,*dst);
-                result[slot].first+=n.mix;result[slot].second=bones[0];
+                result[slot].first+=share;result[slot].second=bones[0];
                 std::sort(result.rbegin(),result.rend());
                 for(int k=0;k<4;++k){
                     dst->weight[k]=result[k].first;dst->index[k]=dst->weight[k]>0?result[k].second:0;

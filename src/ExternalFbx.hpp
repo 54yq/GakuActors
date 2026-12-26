@@ -1,4 +1,7 @@
 #pragma once
+#if defined(_MSC_VER) && defined(GAKUACTORS_LAYOUT_HASH)
+#pragma detect_mismatch("GakuActors.ExternalFbx", GAKUACTORS_LAYOUT_HASH)
+#endif
 #include <array>
 #include <vector>
 #include <map>
@@ -31,6 +34,8 @@ struct ExternalPart {
     std::string pmxEnglish;
     int pmxSpecular{};
     std::vector<float> pmxEyes;
+    struct HeadBinding {float mass,x,z;};
+    std::vector<HeadBinding> pmxHead;
     // Only the additional shoulder strain fit can change ownership of an
     // existing collision face. Preserve its classification across mesh cuts,
     // while all animated points continue to use the final skin.
@@ -71,6 +76,8 @@ struct RigPlan {
     std::vector<TargetBone> bones;
     std::vector<std::string> targets;
     size_t dynamic{},fallback{},morphs{},vertices{};
+    bool pmxSource=false;
+    std::vector<int> pmxMap;
 };
 ExternalRig ReadExternalRig(const std::filesystem::path& source);
 std::vector<ExternalPart> ReadExternalFbx(const std::filesystem::path& source);

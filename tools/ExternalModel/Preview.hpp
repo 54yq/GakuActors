@@ -76,9 +76,13 @@ inline bool RenderExternalCard(const GakuActors::ExternalRig& rig,const PreviewT
     auto visible=[&](const auto& part){
         return part.attachment==Slot::None || (mask&(part.attachment==Slot::Wings?1:2))!=0;
     };
+    // The fitter has already converted model X into carrier coordinates.
+    // Restore the PMX front view for cards without changing runtime vertices.
+    const bool pmx=rig.profile=="PMX";
+    const float screenX=pmx?float(rig.x):1.f;
     float low=1e5f,high=-1e5f,extent=0;
     for(auto& part:rig.parts)if(visible(part))for(auto& p:part.vertices){
-        if((slots&&!portrait)||part.attachment!=Slot::None)extent=std::max(extent,std::abs(p[0]));
+        if(((slots||pmx)&&!portrait)||part.attachment!=Slot::None)extent=std::max(extent,std::abs(p[0]));
         if(!std::isfinite(p[0])||!std::isfinite(p[1])||!std::isfinite(p[2]))return false;
         low=std::min(low,p[1]);high=std::max(high,p[1]);
     }
@@ -107,7 +111,7 @@ inline bool RenderExternalCard(const GakuActors::ExternalRig& rig,const PreviewT
             float x[3],y[3];
             for(int k=0;k<3;++k){
                 auto& v=part.vertices[i+k];
-                x[k]=w*.5f+v[0]*scale;y[k]=top+(high-v[1])*scale;
+                x[k]=w*.5f+screenX*v[0]*scale;y[k]=top+(high-v[1])*scale;
                 if(!(std::abs(x[k])<1e7f&&std::abs(y[k])<1e7f))return false;
             }
             float det=(x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0]);
