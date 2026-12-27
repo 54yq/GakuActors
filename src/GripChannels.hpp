@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 
 namespace GakuActors::GripChannels {
@@ -11,6 +12,28 @@ inline constexpr const char* names[]{"__GA_GripLeft","__GA_GripRight",
 inline constexpr int count=sizeof(names)/sizeof(*names);
 using Values=std::array<float,count>;
 using Mix=std::array<float,2>;
+
+// One discovery round per Unity update. Frame roots own the actual objects,
+// so only deadlines may survive the end of the update. Never advance the
+// shared deadline on a deferred tick that does not sample any driver.
+struct Discovery {
+    using Clock=std::chrono::steady_clock;
+    using Time=Clock::time_point;
+    static constexpr auto interval=std::chrono::milliseconds(250);
+    Time& shared;
+    Time now;
+    bool scheduled;
+    explicit Discovery(Time& deadline,Time at=Clock::now()) noexcept
+        :shared(deadline),now(at),scheduled(at>=deadline){}
+    bool due(Time& individual,bool lostSource) const noexcept {
+        if(!scheduled&&!lostSource&&now<individual)return false;
+        individual=now+interval;
+        // A newly joined driver may need its own initial query. It cannot
+        // postpone the next shared search for actors already on stage.
+        if(scheduled)shared=individual;
+        return true;
+    }
+};
 
 // Bound the extra fingertip travel in prop space. Piecewise envelope of
 // the native handle (metres), with a small clearance for the mesh facets.

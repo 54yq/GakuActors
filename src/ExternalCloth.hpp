@@ -3,6 +3,8 @@
 #include "ExternalPublish.hpp"
 #include "ExternalSkirtProxy.hpp"
 #include "ExternalSkirtLayers.hpp"
+#include "ExternalSkirtSupport.hpp"
+#include "ExternalClothMath.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -143,7 +145,23 @@ struct ExternalCloth {
                 for(size_t i=0;i<patches.size();++i){
                     const auto& f=patches[i];
                     auto g=add(P{},faceNormal(f));
-                    auto rotate=rotation(patchBases[i],frameUnit(g));
+                    auto rest=patchBases[i],now=frameUnit(g);
+#if defined(_M_X64) || defined(__SSE2__)
+                    // Only the distinct corner slots proved by cacheRenderFrames
+                    // can share a batch. Preserve the scalar exceptional cases.
+                    float cosine=std::clamp(dot(rest,now),-1.f,1.f);
+                    if(cosine>=-.9999f&&cosine<=.999999f&&dot(rest,rest)>=.99f&&dot(now,now)>=.99f){
+                        ClothMath::FrameRotation batch(cross(rest,now),cosine);
+                        auto& a=corners[f.corner[0]];
+                        auto& b=corners[f.corner[1]];
+                        auto& c=corners[f.corner[2]];
+                        a.now=b.now=c.now=g;
+                        batch.write(normals,a,b,c,&Corner::normal);
+                        if(tangents)batch.write(tangents,a,b,c,&Corner::tangent);
+                        continue;
+                    }
+#endif
+                    auto rotate=rotation(rest,now);
                     for(int j:f.corner){
                         corners[j].now=g;
                         write(corners[j],rotate);
@@ -420,7 +438,9 @@ struct ExternalCloth {
             for(size_t j=0;j<dst.count;j++){
                 auto v=src.vertices[j];auto w=src.skin.at(j);
                 float h=center[1]-v[1];
-                if(h<-.09f||h>.65f)continue;
+                // A long authored panel may run below the leg sample band.
+                // Cutting it at the calf would leave its last row pinned.
+                if(h<-.09f||(h>.65f&&(rig.profile=="PMX"||!plan.panels.contains(v))))continue;
                 float thigh=0,skirt=0;
                 for(int k=0;k<4;k++)if(w.weight[k]>0){
                     auto& name=plan.targets.at(w.index[k]);
@@ -447,6 +467,7 @@ struct ExternalCloth {
             }
         }
         if(legs.empty()||cloth.empty())return;
+        if(rig.profile!="PMX")ExternalSkirtBend::sew(*this);
         pairLayers(rig);
         // A closed underskirt often has a horizontal triangle fan through
         // the body. Its centre cannot be projected onto the outside wall.
@@ -519,9 +540,14 @@ struct ExternalCloth {
         }
     }
     P field(size_t i)const{
-        auto& s=stencil[i];P d{};
+        auto& s=stencil[i];
+#if defined(_M_X64) || defined(__SSE2__)
+        return ClothMath::field(grid,s,jump);
+#else
+        P d{};
         for(int k=0;k<8;k++)d=add(d,mul(grid[s.base+jump[k]],s.weights[k]));
         return d;
+#endif
     }
     // A grid sweep samples shared vertices multiple times. Only push()
     // can change the field inside a sweep. Never reuse across sweeps,
@@ -592,6 +618,52 @@ struct ExternalCloth {
     // Only the running skirt worker owns history. Single-pose replays reset it.
     std::vector<P> lastField;
     std::vector<P> lastBody;
+    // Preserve a one-to-one slope across adjacent 2 cm rings. Adding
+    // conservative support is safe on both sides of a sparse knee edge.
+    // An open end (or a missing slice) is not a new collision surface.
+    void bridgeSupport(){
+        auto extend=[&](int dst,int src){
+            if(!hull[dst].valid||!hull[src].valid)return;
+            for(int k=0;k<N;++k)
+                hull[dst].support[k]=std::max(hull[dst].support[k],hull[src].support[k]-.02f*scale);
+        };
+        for(int j=1;j<B;++j)extend(j,j-1);
+        for(int j=B-2;j>=0;--j)extend(j,j+1);
+    }
+    float releaseResponse(float response)const{
+        float length2=0;
+        for(auto v:lastField)length2=std::max(length2,dot(v,v));
+        if(length2<=1.e-6f)return 0;
+        // On a clear pose, shorten the nearly stationary tail. This
+        // voluntary return step is smaller than the contact margin and
+        // never removes more than half the field at once.
+        return std::max(response,std::min(.5f,.0075f/std::sqrt(length2)));
+    }
+    // Body-space offsets let the previous contact follow a moving or
+    // turning carrier. lastField is the history token for the whole solve.
+    std::vector<P> lastResidual;
+    void resetHistory(){
+        lastField.clear();
+        lastBody.clear();
+        lastResidual.clear();
+    }
+    static P followContact(P prev,P now,float response,bool panel){
+        auto move=sub(now,prev);
+        float approach;
+        if(panel){
+            // Flipping the knee slope reverses vertical sliding without
+            // bringing the leg closer. Only growing lateral pressure can
+            // accelerate the response. Leave hard contacts to separate().
+            auto radius=[](P v){return std::sqrt(v[0]*v[0]+v[2]*v[2]);};
+            approach=radius(now)-radius(prev);
+        }else approach=dot(move,now)/(std::sqrt(dot(now,now))+.0001f);
+        float delta=std::clamp((approach-.003f)/.025f,0.f,1.f);
+        float gain=response+(1-response)*delta*delta*(3-2*delta);
+        if(!panel)return add(prev,mul(move,gain));
+        // Bound only the extra push, below the spacing of two samples.
+        gain=response+std::min(gain-response,.017f/(std::sqrt(dot(move,move))+.0001f));
+        return add(prev,P{gain*move[0],response*move[1],gain*move[2]});
+    }
     bool continuous{};
     void solve(){solvePose<true>();}
     template<bool Cache> void solvePose(){
@@ -607,12 +679,28 @@ struct ExternalCloth {
         if(dot(x,x)<.9f||dot(z,z)<.9f)throw std::runtime_error("Invalid cloth frame");
         for(int k=0;k<N;k++)normals[k]=add(mul(x,directions()[k][0]),mul(z,directions()[k][2]));
         for(auto& s:hull){s.valid=false;s.support.fill(-1.e6f);}
+#if defined(_M_X64) || defined(__SSE2__)
+        const ExternalSkirtSupport<N> planes(normals);
+#endif
+        auto projectSlice=[&](Slice& slice,P p){
+            slice.valid=true;
+#if defined(_M_X64) || defined(__SSE2__)
+            // MAXPS returns its second argument on a tie, as required
+            // for std::max(previous,projection) with signed zero.
+            for(int k=0;k<N;k+=4){
+                auto q=planes.axes[k/4].project(p);
+                auto out=&slice.support[k];
+                _mm_storeu_ps(out,_mm_max_ps(q,_mm_loadu_ps(out)));
+            }
+#else
+            for(int k=0;k<N;k++)slice.support[k]=std::max(slice.support[k],dot(p,normals[k]));
+#endif
+        };
         auto sample=[&](P v){
             float t=level(v);if(!(t>=0&&t<B))return;
             int j=int(t);
             for(int i=j;i<=std::min(B-1,j+1);i++){
-                auto& s=hull[i];s.valid=true;
-                for(int k=0;k<N;k++)s.support[k]=std::max(s.support[k],dot(v,normals[k]));
+                projectSlice(hull[i],v);
             }
         };
         for(size_t i=0;i<legs.size();i++){
@@ -628,18 +716,18 @@ struct ExternalCloth {
             if(!(std::abs(s-t)>.8f))continue;
             for(float j=std::max(0.f,std::ceil(std::min(s,t)));j<std::min(float(B),std::max(s,t));j+=1){
                 auto p=add(u,mul(sub(v,u),(j-s)/(t-s)));
-                auto& slice=hull[int(j)];slice.valid=true;
-                for(int k=0;k<N;k++)slice.support[k]=std::max(slice.support[k],dot(p,normals[k]));
+                projectSlice(hull[int(j)],p);
             }
         }
         for(size_t i=0;i<cloth.size();i++){
             blend[i]=matrix(cloth[i].w);
             posed[i]=sub(point(blend[i],cloth[i].rest),origin);
         }
+        const bool panel=continuous&&!pmxHipWidth;
         // Rebuild the current posed geometry even on a return to rest.
         // PublishCloth must still upload cleared offsets after motion.
         if(rigidRest()){
-            lastField.clear();lastBody.clear();
+            resetHistory();
             std::fill(offset.begin(),offset.end(),P{});
             return;
         }
@@ -659,14 +747,25 @@ struct ExternalCloth {
             }
             if(lastField.size()==W*W*W)response=std::clamp(.12f+std::sqrt(moved/body.size())*7,.12f,1.f);
         }
+        const bool carry=panel&&response<1.f;
         seed(x,z);
         for(int pass=0;pass<5;pass++){
             if(!separate(false,.008f,{},bounds)&&pass==0){
                 std::fill(offset.begin(),offset.end(),P{});
-                lastField.clear();
+                // A newly clear grid still has to release its old lift.
+                // Once below 1 mm the normal free-panel path takes over.
+                if(carry){
+                    response=releaseResponse(response);
+                    if(response>0)break;
+                }
+                lastField.clear();lastResidual.clear();
                 if(repairLayers())finishLayers(true);
                 return;
             }
+            // Detect first contact on the measured leg, not on its
+            // slope extension. The remaining sweeps can then bridge
+            // sparse samples without waking a freely hanging panel.
+            if(!pass&&panel)bridgeSupport();
             for(int it=0;it<3;it++)for(int j=0;j<W*W*W;j++){
                 for(int step:{1,W,W*W}){
                     if((j/step)%W==W-1)continue;
@@ -688,16 +787,22 @@ struct ExternalCloth {
                 auto p=grid[i];
                 P now={dot(p,x)/scale,dot(p,down)/scale,dot(p,z)/scale};
                 auto& prev=lastField[i];
-                auto move=sub(now,prev);
-                float approach=dot(move,now)/(std::sqrt(dot(now,now))+.0001f);
-                float delta=std::clamp((approach-.003f)/.025f,0.f,1.f);
-                float gain=response+(1-response)*delta*delta*(3-2*delta);
-                prev=add(prev,mul(move,gain));
+                prev=followContact(prev,now,response,carry);
                 grid[i]=mul(add(add(mul(x,prev[0]),mul(down,prev[1])),mul(z,prev[2])),scale);
             }
         }
+        const bool warm=carry&&lastResidual.size()==cloth.size();
+        if(panel)lastResidual.resize(cloth.size());
         for(size_t i=0;i<cloth.size();i++){
-            offset[i]=field(i);
+            auto base=field(i);
+            offset[i]=base;
+            if(warm){
+                auto t=lastResidual[i];
+                auto v=mul(add(add(mul(x,t[0]),mul(down,t[1])),mul(z,t[2])),scale);
+                offset[i]=add(offset[i],mul(v,1-response));
+            }
+            // Save the unmodified sample for subtraction after projection.
+            if(panel)lastResidual[i]=base;
         }
         // All relaxation passes use the same posed triangle geometry.
         altitudes.resize(faces.size()*3);
@@ -726,6 +831,7 @@ struct ExternalCloth {
             constrain(.48f,visit(strain));
         }
         for(int pass=0;pass<6;pass++)if(!constrain(.48f,visit(strain)))break;
+        skirtLayers.bend.limitSpan(*this);
         // A different margin or strain limit requires a full first sweep.
         separation=strain=0;
         if(Cache&&continuous)proxy.reset();
@@ -735,6 +841,15 @@ struct ExternalCloth {
             if(!orient(nullptr,visit(orientation))&&!contact)break;
         }
         proxy.local=false;
+        if(panel){
+            // Keep only the local projection left over from the filtered
+            // grid. Never feed a lining repair or bind-space clamp back
+            // into the next pose. Every contact is solved again.
+            for(size_t i=0;i<offset.size();++i){
+                auto v=sub(offset[i],lastResidual[i]);
+                lastResidual[i]={dot(v,x)/scale,dot(v,down)/scale,dot(v,z)/scale};
+            }
+        }
         // Limit in bind space before final fold repair. An independent clamp
         // after orientation can invert neighbouring triangles at bent knees.
         if(pmxHipWidth){
@@ -764,9 +879,9 @@ struct ExternalCloth {
     // edge vulnerable when the last lining and winding corrections move
     // only one endpoint. Propagate the displacement to the less displaced
     // side, so the other vertex stays outside the body envelope.
-    bool limitStretchedEdges(){
-        constexpr float maxRatio=2.5f;
-        constexpr float recoveryRatio=2.15f; // Leave room for the next winding correction.
+    bool limitStretchedEdges(bool relaxed=true){
+        const float maxRatio=relaxed?2.5f:2.35f;
+        const float recoveryRatio=relaxed?2.15f:2.05f; // Leave room for the next winding correction.
         bool moved=false;
         float minEdge2=.000025f*scale*scale;
         for(const auto& f:faces){
@@ -786,14 +901,106 @@ struct ExternalCloth {
         }
         return moved;
     }
+    float correctionRadius(size_t i)const{
+        // Let the panel swing around the waist, with a bounded lever.
+        auto arm=sub(cloth[i].rest,center);
+        float lateral=.5f*std::sqrt(arm[0]*arm[0]+arm[2]*arm[2]);
+        return std::min(.38f,std::max({.26f,.25f+std::abs(arm[1]),.25f+lateral}));
+    }
+    // Project the inverse-skin budget while the offsets are still in world
+    // space. A final per-vertex clip alone can invert the lining or fold a
+    // strip next to a knee. Only reopen the solver on a constraint violation.
+    void foldAfterLimit(bool pending=false){
+        auto& bend=skirtLayers.bend;
+        if(bend.hinges.empty())return;
+        auto clampRadius=[&](bool record){
+            bool changed=false;
+            for(size_t i=0;i<cloth.size();++i){
+                auto& d=offset[i];
+                if(dot(d,d)<1.e-12f)continue;
+                auto local=inverseVector(blend[i],d);
+                float d2=dot(local,local);
+                if(!(d2>.26f*.26f))continue;
+                float radius=correctionRadius(i);
+                if(d2<=radius*radius*1.000002f)continue;
+                if(record)++limited;
+                d=mul(d,radius/std::sqrt(d2));changed=true;
+            }
+            return changed;
+        };
+        // Move both surfaces. Pushing the cover alone fails if the cover
+        // is the side already at its radius limit.
+        auto fixLayers=[&](){
+            bool moved=false;
+            for(auto [inner,outer,normal]:layers){
+                auto& m=blend[outer];
+                auto axis=unit(sub(point(m,normal),col(m,12)));
+                auto a=add(posed[inner],offset[inner]),b=add(posed[outer],offset[outer]);
+                float gap=dot(sub(b,a),axis);
+                if(!(gap<0))continue;
+                auto change=mul(axis,.55f*(.00008f*scale-gap));
+                offset[outer]=add(offset[outer],change);
+                offset[inner]=sub(offset[inner],change);
+                moved=true;
+            }
+            return moved;
+        };
+        // Only share contact displacement across an abrupt residual on a
+        // previously flat strip. Keep the common translation, and let the
+        // ordinary angular projection recover the authored fold.
+        auto relaxKinks=[&](){
+            bool changed=false;
+            auto at=[&](auto i){return add(posed[i],offset[i]);};
+            for(const auto& e:bend.hinges){
+                auto a=e.a,b=e.b,p=e.p,q=e.q;
+                const P edge=sub(at(b),at(a));
+                auto n=cross(edge,sub(at(p),at(a))),m=cross(sub(at(q),at(a)),edge);
+                const float nn=dot(n,n),mm=dot(m,m);
+                if(!(nn>1.e-18f&&mm>1.e-18f)||dot(n,m)>=e.rescue*std::sqrt(nn*mm))continue;
+                auto base=sub(posed[b],posed[a]);
+                auto u=cross(base,sub(posed[p],posed[a])),v=cross(sub(posed[q],posed[a]),base);
+                if(dot(u,v)<.55f*std::sqrt(dot(u,u)*dot(v,v)))continue;
+                auto mean=mul(add(add(offset[p],offset[q]),add(offset[a],offset[b])),.25f);
+                for(auto i:{a,b,p,q})offset[i]=add(offset[i],mul(sub(mean,offset[i]),.42f));
+                changed=true;
+            }
+            return changed;
+        };
+        bool clamped=clampRadius(true);
+        for(int pass=0;pass<16;++pass){
+            bool changed=fixLayers();
+            if(pass==0&&!clamped&&!changed&&!pending)return;
+            if(pass<8&&relaxKinks())changed=true;
+            if(pass==0&&!clamped&&!changed)return;
+            if(pass<9&&bend.restore(*this,true))changed=true;
+            if(limitStretchedEdges())changed=true;
+            for(int it=0;it<12;++it)if(!orient())break;
+            if(!clampRadius(false)&&!changed)break;
+        }
+    }
     void finishLayers(bool repaired){
         if(repaired){
             for(int pass=0;pass<(continuous?14:6);pass++)if(!orient())break;
         }
 
-        for(int pass=0;pass<10&&limitStretchedEdges();++pass){
-            for(int it=0;it<3;++it)if(!orient())break;
+        // Give the contact and bend projections room to converge together.
+        // The original safety pass remains the last word on edge length.
+        auto& bend=skirtLayers.bend;
+        constexpr int bendSweeps=7;
+        bool pending=false;
+        for(int pass=0;pass<(bend.hinges.empty()?10:20);++pass){
+            bool stretched=limitStretchedEdges(bend.hinges.empty()||pass>=4);
+            if(pass<bendSweeps&&bend.restore(*this,!stretched)){
+                // A last contact sweep may reintroduce a kink even when no
+                // vertex hits the inverse-skin limit. Check only on exhaustion.
+                if(pass+1==bendSweeps)pending=true;
+                bend.contacts(*this,.00015f);
+                repairLining();
+                if(!skirtLayers.pairs.empty())skirtLayers.order(*this);
+            }else if(!stretched)break;
+            for(int it=0;it<(bend.hinges.empty()?3:18);++it)if(!orient())break;
         }
+        foldAfterLimit(pending);
         for(size_t i=0;i<cloth.size();i++){
             auto& d=offset[i];
             if(dot(d,d)<1.e-12f){d={};continue;}
@@ -801,6 +1008,7 @@ struct ExternalCloth {
             float length=std::sqrt(dot(d,d));
             if(!std::isfinite(length)||length<1.e-7f){d={};++limited;continue;}
             float limit=pmxHipWidth?limitCorrection(100.f,i):limitCorrection(length,i);
+            if(!bend.hinges.empty()&&length>limit)limit=correctionRadius(i);
             if(length>limit){d=mul(d,limit/length);++limited;}
             peak=std::max(peak,std::min(length,limit));++contacts;
         }
@@ -818,6 +1026,22 @@ struct ExternalCloth {
             u=add(u,sub(offset[b],offset[a]));
             v=add(v,sub(offset[c],offset[a]));
             float error=.12f*area2-dot(cross(u,v),n);
+            // A nearly coincident edge may still have positive area before
+            // skinning. Test the absolute margin when it has contracted,
+            // leaving the uncompressed rest pose alone.
+            if(skirtLayers.bend.hinges.empty()){
+                if(error<=0)continue;
+            }else{
+                // A seam can be thinner than the precision of its world
+                // coordinates even before contact. A displaced seam needs
+                // the same absolute margin as a contracted one. Never move
+                // untouched vertices solely to inflate their rest altitude.
+                const float margin=.000015f*scale;
+                const float span2=std::max(dot(u,u),dot(v,v));
+                if(error<=-.65f*area2&&(area2>=margin*margin*span2||
+                   (offset[a]==P{}&&offset[b]==P{}&&offset[c]==P{})))continue;
+                error+=std::max(0.f,margin*std::sqrt(area2*span2)-.12f*area2);
+            }
             if(error<=0)continue;
             auto gb=cross(v,n),gc=cross(n,u),ga=mul(add(gb,gc),-1);
             float wa=mobility?(*mobility)[a]:1.f,wb=mobility?(*mobility)[b]:1.f,wc=mobility?(*mobility)[c]:1.f;
@@ -859,6 +1083,11 @@ struct ExternalCloth {
     }
     bool separate(bool local=false,float margin=.008f,Visit visit={},const Support* bounds=nullptr){
         bool changed=false;
+#if defined(_M_X64) || defined(__SSE2__)
+        const ExternalSkirtSupport<N> planes(normals);
+#endif
+        ExternalSkirtEnvelope<B,N> envelope;
+        if(continuous)envelope.prepare(hull);
         if(!local)beginFieldSweep();
         size_t index=0;
         if(proxy.local)proxy.possible+=faces.size();
@@ -878,9 +1107,13 @@ struct ExternalCloth {
                 lo=std::min(lo,t);hi=std::max(hi,t);
             }
             if(hi<0||lo>=B||!std::isfinite(lo+hi))continue;
-            int first=int(std::max(0.f,lo)),last=int(std::min(float(B-1),std::ceil(hi)));
             // Interpolate support at triangle ends, keeping all intervening rings.
             lo=std::max(0.f,lo);hi=std::min(float(B-1),hi);
+            auto normal=normals[candidate];
+            float clearance=std::min({dot(p[0],normal),dot(p[1],normal),dot(p[2],normal)})-(local?margin:.004f)*scale;
+            int first=int(lo),end=int(hi);
+            if(continuous&&envelope.clear(first,end,candidate,clearance))continue;
+            int last=end+(hi>float(end));
             auto support=[&](int k){
                 auto row=[&](float t){
                     int u=int(t),v=std::min(u+1,B-1);
@@ -893,8 +1126,6 @@ struct ExternalCloth {
                 for(int j=int(lo)+1;j<hi;++j)h=std::max(h,hull[j].support[k]);
                 return h;
             };
-            auto normal=normals[candidate];
-            float clearance=std::min({dot(p[0],normal),dot(p[1],normal),dot(p[2],normal)})-(local?margin:.004f)*scale;
             bool clear=true;
             const auto* range=bounds?bounds+rangeIndex(first,last):nullptr;
             if(continuous)clear=support(candidate)<=clearance;
@@ -916,6 +1147,14 @@ struct ExternalCloth {
             auto r=radial[index-1];
             float best=1.e6f,plane=0;int axis=-1;
             P gradient{};float sum=0;
+#if defined(_M_X64) || defined(__SSE2__)
+            if(continuous){
+                auto hit=local?planes.scan<true>(hull,lo,hi,p,r,directions(),margin,scale)
+                              :planes.scan<false>(hull,lo,hi,p,r,directions(),.004f,scale);
+                if(hit.clear>=0&&group!=SkirtChains::none)proxy.axis[group]=hit.clear;
+                axis=hit.axis;plane=hit.plane;gradient=hit.gradient;sum=hit.sum;
+            }else
+#endif
             for(int k=0;k<N;k++){
                 float bound=-1.e6f;
                 if(continuous)bound=support(k);

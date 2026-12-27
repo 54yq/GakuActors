@@ -1,8 +1,33 @@
+#include <nlohmann/json.hpp>
 #include "ExternalScsp.hpp"
 #include "ExternalFbx.hpp"
 #include <cassert>
 #include <iostream>
 using namespace GakuActors;
+
+static void checkFaceShade(){
+    using Json=nlohmann::json;
+    const std::string key="face/08_face_00_col";
+    auto legacy=Json::object();
+    auto card=Json{{"scspFaceShadeOn",{{key,false},{"face/other",true}}}};
+    assert(Scsp::maskOnlyFace(card,key,false,false));
+    assert(!Scsp::maskOnlyFace(card,key,true,true));
+    assert(!Scsp::maskOnlyFace(card,"face/other",true,false));
+    assert(!Scsp::maskOnlyFace(card,"face/09_face_00_col",true,false));
+    assert(!Scsp::maskOnlyFace(card,"bodyskin/08_face_00_col",true,false));
+    assert(Scsp::maskOnlyFace(legacy,key,true,false));
+    assert(!Scsp::maskOnlyFace(legacy,key,false,false));
+    assert(!Scsp::maskOnlyFace(legacy,key,true,true));
+    assert(!Scsp::maskOnlyFace(legacy,"face/_face_00_col",true,false));
+    assert(!Scsp::maskOnlyFace(legacy,"face/8_face_01_col",true,false));
+    for(auto value:{Json::object(),Json(false),Json(nullptr),Json{{key,0}},Json{{key,"false"}}}){
+        card["scspFaceShadeOn"]=value;
+        assert(!Scsp::maskOnlyFace(card,key,true,false));
+    }
+    assert(Scsp::shadowRed(255,0,1)==0);
+    assert(Scsp::shadowRed(255,255,1)==255);
+    assert(std::abs(Scsp::shadowRed(255,127,1)-127)<.001f);
+}
 
 static void checkNeckFill(){
     RigPlan plan;plan.targets={"Neck","Head","Spine2"};
@@ -31,6 +56,7 @@ static void checkNeckFill(){
     assert(!Scsp::missingNeck(p,plan,16,16,nullptr).filled);
 }
 int wmain(int argc,wchar_t** argv){
+    checkFaceShade();
     checkNeckFill();
     Scsp::Plane test{2,1,true,true,{0,255}};
     assert(test.level({0,0},15)==0&&test.level({1,0},15)==15);

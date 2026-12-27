@@ -3,6 +3,9 @@
 #include <chrono>
 #include "ExternalCloth.hpp"
 #include "ExternalTorso.hpp"
+#include "ExternalContactRelax.hpp"
+#include <memory>
+#include <optional>
 #include <map>
 
 namespace GakuActors {
@@ -336,25 +339,31 @@ struct ExternalStrands : ExternalCloth {
             // Use the same edge thresholds as the independent strand replay.
             // Compare uncorrected and corrected triangle winding in posed space.
             struct Quality {size_t flips{},stretch{};float excess{},travel{};};
-            auto measure=[&](){
+            auto measure=[&](const Quality* limit=nullptr){
                 Quality q{};
                 for(auto f:affected){
                     auto& t=lockFaces[f];
                     auto normal=[&](const auto& pts){return cross(sub(pts[t[1]],pts[t[0]]),sub(pts[t[2]],pts[t[0]]));};
                     auto n=normal(posed);
                     q.flips+=dot(n,n)>1.e-12f&&dot(n,normal(final))<0;
+                    if(limit&&q.flips>limit->flips)return q;
                 }
                 for(auto [i,j]:around){
                     auto d=sub(posed[i],posed[j]);float len=std::sqrt(dot(d,d));if(len<.010f)continue;
                     auto v=sub(final[i],final[j]);float now=std::sqrt(dot(v,v));
                     q.stretch+=now>1.2f*len;q.excess=std::max(q.excess,now-len);
+                    if(limit&&(q.stretch>limit->stretch||q.excess>limit->excess))return q;
                 }
                 for(auto i:island)q.travel=std::max(q.travel,dot(offset[i],offset[i]));
                 return q;
             };
-            std::vector<std::pair<size_t,size_t>> local;
+            struct EdgeCap {size_t i,j;float cap;};
+            std::vector<EdgeCap> local;
             if constexpr(FromPose)for(auto [i,j]:around)
-                if(taken[i]==1||taken[j]==1)local.emplace_back(i,j);
+                if(taken[i]==1||taken[j]==1){
+                    auto from=sub(posed[j],posed[i]);
+                    local.push_back({i,j,std::sqrt(dot(from,from))*1.09f+.0005f*scale});
+                }
             auto before=measure();
             // The capsule and body solvers have finished using their scratch buffers.
             auto& saved=correction;auto& accepted=sums;
@@ -418,8 +427,7 @@ struct ExternalStrands : ExternalCloth {
                 if constexpr(FromPose){
                     // Project excessive edge extension before applying the original
                     // capsule constraints, including the transition to pinned hair.
-                    for(int pass=0;pass<3;++pass)for(auto [i,j]:local){
-                        auto from=sub(posed[j],posed[i]);float cap=std::sqrt(dot(from,from))*1.09f+.0005f*scale;
+                    for(int pass=0;pass<3;++pass)for(auto [i,j,cap]:local){
                         auto to=sub(final[i],final[j]);float len=std::sqrt(dot(to,to));
                         if(len<=cap)continue;
                         auto diff=mul(to,(len-cap)/len);
@@ -431,7 +439,7 @@ struct ExternalStrands : ExternalCloth {
                         rollShell.moved[i]=torso.moved[i]=final[i]=project(i,dir);
                     }
                 }
-                auto q=measure();
+                auto q=measure(&before);
                 if(q.flips>before.flips||q.stretch>before.stretch||q.excess>before.excess||q.travel>before.travel+1.e-9f)continue;
                 size_t a=0,b=0;
                 for(size_t j=0;j<affected.size();++j){
@@ -476,10 +484,7 @@ struct ExternalStrands : ExternalCloth {
     // helpers may never enter either main-bone capsule. Only move a lock
     // that crosses their actual surface, keeping the sleeve on its driver.
     void refitRoll(){
-        auto& h=rollShell;
-        if(h.tree.empty())return;
-        for(size_t i=0;i<h.samples.size();++i)h.points[i]=point(matrix(h.samples[i].w),h.samples[i].rest);
-        for(size_t i=h.tree.size();i-->0;)h.refit(i);
+        rollShell.skinShell(*this);
     }
     // Small changes on crowded frames can merely uncover a neighbouring
     // crossing. Require a local majority and at least half the overall contacts
@@ -499,7 +504,7 @@ struct ExternalStrands : ExternalCloth {
     // using the two native arm segments and the posed sheet as a frame.
     template<bool Wrap=false,bool Local=false,bool Swing=false,class Project>
     void releaseRoll(Project project,bool checked,size_t mainContacts=0,bool primary=false,bool rescue=false,
-                     std::vector<size_t>* rollSeeds=nullptr){
+                     std::vector<size_t>* rollSeeds=nullptr,bool prepared=false){
         static_assert((!Local||Wrap)&&(!Swing||Local));
         if constexpr(Swing){
             if(transfer.size()!=cloth.size())return;
@@ -507,29 +512,21 @@ struct ExternalStrands : ExternalCloth {
         auto& h=primary?sleeves:rollShell;
         auto& other=primary?rollShell:sleeves;
         if(h.tree.empty())return;
-        if constexpr(!Wrap)refitRoll();
+        if constexpr(!Wrap)if(!prepared)refitRoll();
         auto& x=h.moved;
         for(size_t i=0;i<x.size();++i)x[i]=point(blend[i],add(cloth[i].rest,offset[i]));
-        auto hit=[&](ExternalTorso& m,const ExternalTorso::Tri& f){
-            return !m.tree.empty()&&m.hit(0,f,h.bounds(x,f),14,scale);
-        };
         // A failed proposal restores every offset and leaves the posed roll
         // shell untouched. Its original ordered crossing list then remains
         // exact for the next retry in this solve, regardless of patch width.
         std::vector<size_t> fresh;
         auto& seeds=rollSeeds&&!primary?*rollSeeds:fresh;
         if constexpr(!Wrap)seeds.clear();
-        if(seeds.empty())for(size_t j=0;j<h.locks.size();++j)
-            if(hit(h,h.locks[j]))seeds.push_back(j);
+        if(seeds.empty())h.remember(x,seeds);
         if constexpr(!Wrap){h.rawHits+=seeds.size();h.remainingHits+=seeds.size();}
         if(seeds.size()>h.remainingHits)return;
         const size_t prior=h.remainingHits-seeds.size();
         if(seeds.empty()||(!rescue&&seeds.size()>180))return;
-        if(!checked&&!sleeves.tree.empty()){
-            for(size_t j=0;j<sleeves.samples.size();++j)
-                sleeves.points[j]=point(matrix(sleeves.samples[j].w),sleeves.samples[j].rest);
-            for(size_t j=sleeves.tree.size();j-->0;)sleeves.refit(j);
-        }
+        if(!checked)sleeves.skinShell(*this);
         other.moved=torso.moved=x;
         // Establish the outward direction from the live arm axes. Fade
         // across adjacent triangles to avoid a kink at a fixed lock.
@@ -578,8 +575,9 @@ struct ExternalStrands : ExternalCloth {
                 for(auto f:h.adjacent[i])if(!seen[f]){
                     seen[f]=1;facesToCheck.push_back(f);
                     auto& tri=h.locks[f];float depth=0;
-                    size_t face=SIZE_MAX;
-                    if(h.hit(0,tri,h.bounds(x,tri),14,scale,&depth,&face)){
+                    size_t face=h.savedReceiver(f,x);
+                    if(face!=SIZE_MAX){
+                        depth=h.penetration(face,tri,x);
                         ++before;deep+=depth>=.005f*scale;span+=depth;
                     }
                     if constexpr(Wrap)originalFaces.push_back(face);
@@ -589,27 +587,27 @@ struct ExternalStrands : ExternalCloth {
             if(!before||facesToCheck.size()>budget){for(auto i:island)taken[i]=2;continue;}
             budget-=facesToCheck.size();
             struct Limits {size_t flips{},stretch{},arms{},body{};float excess{};};
-            auto quality=[&](const Limits* trial=nullptr){
+            auto quality=[&](const std::vector<P>& positions,const Limits* trial=nullptr){
                 Limits q{};
                 for(auto f:facesToCheck){
                     auto t=h.locks[f];
                     auto n=[&](const auto& v){return cross(sub(v[t[1]],v[t[0]]),sub(v[t[2]],v[t[0]]));};
                     auto orig=n(posed);
-                    q.flips+=dot(orig,orig)>1.e-12f&&dot(orig,n(x))<0;
+                    q.flips+=dot(orig,orig)>1.e-12f&&dot(orig,n(positions))<0;
                     // All limits grow monotonically. Pass 14 only queries
                     // geometry, so a failed trial needs no further queries.
                     if(trial&&q.flips>trial->flips)return q;
-                    auto box=h.bounds(x,t);
-                    q.arms+=!other.tree.empty()&&other.hit(0,t,box,14,scale);
+                    auto box=h.bounds(positions,t);
+                    q.arms+=!other.tree.empty()&&other.firstHit(0,t,box,positions)!=SIZE_MAX;
                     if(trial&&q.arms)return q;
-                    q.body+=!torso.tree.empty()&&torso.hit(0,t,box,14,scale);
+                    q.body+=!torso.tree.empty()&&torso.firstHit(0,t,box,positions)!=SIZE_MAX;
                     // Any torso crossing rejects the baseline. A proposed
                     // move must additionally be completely clear of arms.
                     if(q.body)return q;
                 }
                 for(auto [i,j]:around){
                     if(rescue&&taken[i]!=1&&taken[j]!=1)continue;
-                    auto a=sub(posed[i],posed[j]),b=sub(x[i],x[j]);
+                    auto a=sub(posed[i],posed[j]),b=sub(positions[i],positions[j]);
                     float length=std::sqrt(dot(a,a));if(length<.01f)continue;
                     float now=std::sqrt(dot(b,b));
                     q.stretch+=now>1.2f*length;q.excess=std::max(q.excess,now-length);
@@ -623,7 +621,7 @@ struct ExternalStrands : ExternalCloth {
                 connected.resize(h.points.size());
                 for(auto f:originalFaces)if(f!=SIZE_MAX)for(auto k:h.shell[f])connected[k]=1;
             }
-            auto base=quality();
+            auto base=quality(x);
             // Main sleeve contacts may only be removed together with the roll
             // contacts. Never accept a new main hit or an unaccounted overlap.
             if(base.body||released>mainContacts||(base.arms&&(!Local||base.arms>mainContacts-released))){
@@ -762,11 +760,7 @@ struct ExternalStrands : ExternalCloth {
             constexpr size_t trials=Swing?8:Local?32:Wrap?limit+std::size(lateral)+2:std::size(steps);
             // A narrower patch separates nearby locks at crowded elbows.
             // Keep the same face budget and try a short lift first.
-            for(size_t trial=0;trial<(rescue?14:primary?28:trials)&&least;++trial){
-                // Keep earlier successful moves. Only unresolved broad contacts
-                // near a flexed joint need additional directions in the crease frame.
-                if constexpr(Local&&!Swing)if(trial==22&&(!bent||least<before||before<10))break;
-                bool valid=true,extends=false;
+            auto initialize=[&](size_t trial,auto write) noexcept{
                 P slide{};
                 if constexpr(Wrap&&!Local)if(trial>=limit){
                     // Prefer a shorter move when both clear the same faces.
@@ -777,7 +771,7 @@ struct ExternalStrands : ExternalCloth {
                     else slide=mul(probe==std::size(lateral)?back:unit(add(back,direction)),.027f*scale);
                 }
                 for(size_t j=0;j<island.size();++j){
-                    auto i=island[j];offset[i]=correction[i];
+                    auto i=island[j];
                     auto startPoint=starts[j];
                     P delta{};
                     if constexpr(!Wrap){
@@ -843,12 +837,15 @@ struct ExternalStrands : ExternalCloth {
                         }
                         delta=mul(delta,1.f-(rescue?.24f:primary?.125f:Swing?.185f:Local?.145f:.19f)*ring[i]);
                     }
-                    x[i]=add(startPoint,delta);
+                    write(i,add(startPoint,delta));
                 }
+            };
+            auto serial=[&](size_t trial,std::vector<P>& trialPose) noexcept{
+                initialize(trial,[&](size_t i,P v){trialPose[i]=v;});
                 for(int pass=0;pass<(Local?10:Wrap?6:2);++pass){
                     bool projected=false;
                     for(const auto& [i,j,cap,squared]:local){
-                        auto to=sub(x[i],x[j]);float d=dot(to,to);
+                        auto to=sub(trialPose[i],trialPose[j]);float d=dot(to,to);
                         // Strict inequality leaves rounding ties on the
                         // original sqrt path. Caps are nonnegative lengths.
                         if(d<squared)continue;
@@ -856,10 +853,10 @@ struct ExternalStrands : ExternalCloth {
                         if(len<=cap)continue;
                         projected=true;
                         auto diff=mul(to,(len-cap)/len);
-                        if(taken[i]==1)x[i]=sub(x[i],mul(diff,taken[j]==1?.5f:1.f));
-                        if(taken[j]==1)x[j]=add(x[j],mul(diff,taken[i]==1?.5f:1.f));
+                        if(taken[i]==1)trialPose[i]=sub(trialPose[i],mul(diff,taken[j]==1?.5f:1.f));
+                        if(taken[j]==1)trialPose[j]=add(trialPose[j],mul(diff,taken[i]==1?.5f:1.f));
                     }
-                    if(!projected)break; // Repeating this pass cannot change x.
+                    if(!projected)break; // Repeating this pass cannot change trialPose.
                 }
                 // Restore a small positive signed area on folded triangles by
                 // projecting along the gradient at each unpinned vertex.
@@ -868,33 +865,43 @@ struct ExternalStrands : ExternalCloth {
                     auto& t=h.locks[f];auto a=t[0],b=t[1],c=t[2];
                     const auto& [n,area]=poseNormals[e];
                     if(area<1.e-12f)continue;
-                    float amount=.15f*area-dot(n,cross(sub(x[b],x[a]),sub(x[c],x[a])));
+                    float amount=.15f*area-dot(n,cross(sub(trialPose[b],trialPose[a]),sub(trialPose[c],trialPose[a])));
                     if(amount<=0)continue;
-                    P grads[]{cross(sub(x[b],x[c]),n),cross(sub(x[c],x[a]),n),cross(sub(x[a],x[b]),n)};
+                    P grads[]{cross(sub(trialPose[b],trialPose[c]),n),cross(sub(trialPose[c],trialPose[a]),n),cross(sub(trialPose[a],trialPose[b]),n)};
                     float denom=0;for(int corner=0;corner<3;++corner)if(taken[t[corner]]==1)denom+=dot(grads[corner],grads[corner]);
                     if(denom<1.e-19f)continue;
-                    for(int corner=0;corner<3;++corner)if(taken[t[corner]]==1)x[t[corner]]=add(x[t[corner]],mul(grads[corner],amount/denom));
+                    for(int corner=0;corner<3;++corner)if(taken[t[corner]]==1)trialPose[t[corner]]=add(trialPose[t[corner]],mul(grads[corner],amount/denom));
                 }
+            };
+            auto evaluate=[&](std::vector<P>& trialPose,std::vector<P>& result,size_t threshold,auto read) noexcept{
+                bool valid=true,extends=false;
                 for(size_t idx=0;idx<island.size();++idx){
                     auto i=island[idx];
-                    auto delta=sub(x[i],starts[idx]);
+                    auto delta=sub(read(i),starts[idx]);
                     auto size=std::sqrt(dot(delta,delta));
                     const float cap=(Swing?.037f:Wrap?.031f:.013f)*scale;
                     if(size>cap)delta=mul(delta,cap/size);
-                    other.moved[i]=torso.moved[i]=x[i]=project(i,delta);
-                    auto applied=sub(offset[i],correction[i]);
-                    extends|=dot(offset[i],offset[i])>bound+1.e-9f;
-                    valid&=dot(offset[i],offset[i])<=targetBound+1.e-9f&&dot(applied,applied)<=appliedLimit*appliedLimit;
+                    auto& value=result[idx];
+                    value=correction[i];
+                    if constexpr(ContactSearch::isolated<Project>)trialPose[i]=project.trial(i,delta,value);
+                    else{
+                        offset[i]=value;
+                        trialPose[i]=project(i,delta);
+                        value=offset[i];
+                    }
+                    auto applied=sub(value,correction[i]);
+                    extends|=dot(value,value)>bound+1.e-9f;
+                    valid&=dot(value,value)<=targetBound+1.e-9f&&dot(applied,applied)<=appliedLimit*appliedLimit;
                     // Rejected trials restore the entire island before retry.
                     if(!valid)break;
                 }
-                if(!valid)continue;
+                if(!valid)return threshold;
                 // A small reduction can still drag a shallow crossing
                 // into a deep one. Reject both kinds of trade.
                 size_t count=0,nextDeep=0,retained=0;
                 float nextSpan=0;
                 auto reject=[&]{
-                    if(count>=least||nextDeep>deep||nextSpan>span)return true;
+                    if(count>=threshold||nextDeep>deep||nextSpan>span)return true;
                     if constexpr(Swing){
                         if(primary)return 5*count>3*before;
                         // A large lock sliding across layers can expose more of
@@ -912,10 +919,12 @@ struct ExternalStrands : ExternalCloth {
                 for(size_t trialFace=0;trialFace<facesToCheck.size();++trialFace){
                     auto f=facesToCheck[trialFace];size_t face=SIZE_MAX;
                     auto& tri=h.locks[f];float depth=0;
-                    if(!h.hit(0,tri,h.bounds(x,tri),14,scale,&depth,&face))continue;
+                    face=h.firstHit(0,tri,h.bounds(trialPose,tri),trialPose);
+                    if(face==SIZE_MAX)continue;
+                    depth=h.penetration(face,tri,trialPose);
                     if constexpr(Local){
                         auto receiver=h.shell[face];
-                        if(!connected[receiver[0]]&&!connected[receiver[1]]&&!connected[receiver[2]]){count=least;break;}
+                        if(!connected[receiver[0]]&&!connected[receiver[1]]&&!connected[receiver[2]]){count=threshold;break;}
                     }
                     if constexpr(Wrap){
                         size_t old=originalFaces[trialFace];
@@ -927,13 +936,86 @@ struct ExternalStrands : ExternalCloth {
                 }
                 // A partial slide can simply move the crossing to the outer
                 // layer of a coat. Require continuity on the sleeve surface.
-                if(reject()||(Local?(count*3>before&&!retained):Wrap?3*retained<count:count&&extends))continue;
-                auto q=quality(&base);
-                if(q.arms||q.body||q.flips>base.flips||q.stretch>base.stretch||q.excess>std::max(base.excess,.0006f*scale))continue;
-                least=count;
-                for(auto i:island)sums[i]=offset[i];
-                if(!least)break;
+                if(reject()||(Local?(count*3>before&&!retained):Wrap?3*retained<count:count&&extends))return threshold;
+                auto q=quality(trialPose,&base);
+                if(q.arms||q.body||q.flips>base.flips||q.stretch>base.stretch||q.excess>std::max(base.excess,.0006f*scale))return threshold;
+                return count;
+            };
+            const size_t end=rescue?14:primary?28:trials;
+            struct Lane {
+                std::vector<P> positions,delta,accepted;
+#if defined(_M_X64) || defined(__SSE2__)
+                std::unique_ptr<ContactSearch::Quad[]> packed;
+#endif
+            };
+            // Trial positions, offsets and scores are private. The edge and
+            // signed-area projections retain the serial order within a trial.
+            size_t lanes=1;
+            if constexpr(ContactSearch::isolated<Project>)
+                if(end*local.size()>=1600)lanes=ContactSearch::width;
+            // Only wrap trials share the two signed-area passes. Group consecutive
+            // directions into one score. The earliest strict minimum still wins.
+#if defined(_M_X64) || defined(__SSE2__)
+            const bool simd=Wrap&&ContactSearch::width>1&&ContactSearch::isolated<Project>&&local.size()>=140;
+            const size_t groupSize=simd?4:1;
+#else
+            constexpr size_t groupSize=1;
+#endif
+            std::array<Lane,ContactSearch::width> states;
+            for(size_t j=0;j<lanes;++j){
+                auto& lane=states[j];
+                if(lanes>1)lane.positions=x;
+                lane.delta.resize(island.size());
+                lane.accepted.resize(island.size());
+#if defined(_M_X64) || defined(__SSE2__)
+                if(simd){
+                    // All four lanes of mobile nodes are filled by initialize().
+                    // Stationary neighbours are fixed for this entire island.
+                    lane.packed.reset(new ContactSearch::Quad[x.size()]);
+                    auto q=lane.packed.get();
+                    for(auto f:facesToCheck)for(auto i:h.locks[f])if(taken[i]!=1)q[i]=ContactSearch::Quad::splat(x[i]);
+                    for(auto& e:local)for(auto i:{e.i,e.j})if(taken[i]!=1)q[i]=ContactSearch::Quad::splat(x[i]);
+                }
+#endif
             }
+            auto probe=[&](size_t begin,size_t last){
+                const auto groups=(last-begin+groupSize-1)/groupSize;
+                auto choice=ContactSearch::choose(lanes,0,groups,least,false,
+                    [&](size_t index,size_t trial,size_t cap) noexcept{
+                        auto& lane=states[index];
+                        auto& positions=lanes==1?x:lane.positions;
+                        auto first=begin+trial*groupSize;
+                        auto score=[&](auto read){
+                            auto count=evaluate(positions,lane.delta,cap,read);
+                            if(count<cap){lane.accepted.swap(lane.delta);cap=count;}
+                        };
+#if defined(_M_X64) || defined(__SSE2__)
+                        if(auto q=lane.packed.get()){
+                            // A partial group duplicates the last input only for
+                            // projection. Never score or accept its padding.
+                            for(size_t k=0;k<4;++k)
+                                initialize(std::min(first+k,last-1),[&](size_t i,P v){q[i].set(k,v);});
+                            ContactSearch::relaxTrials(q,local,poseNormals,facesToCheck,h,taken,Local?10:6);
+                            for(size_t k=0;k<4&&first+k<last&&cap;++k)
+                                score([&](size_t i){return q[i].at(k);});
+                            return cap;
+                        }
+#endif
+                        serial(first,positions);
+                        score([&](size_t i){return positions[i];});
+                        return cap;
+                    });
+                if(choice.count<least){
+                    least=choice.count;
+                    auto& accepted=states[choice.lane].accepted;
+                    for(size_t j=0;j<island.size();++j)sums[island[j]]=accepted[j];
+                }
+            };
+            // A successful slide suppresses the crease trials, as before.
+            if constexpr(Local&&!Swing){
+                probe(0,std::min<size_t>(22,end));
+                if(end>22&&bent&&least==before&&before>=10)probe(22,end);
+            }else probe(0,end);
             for(auto i:island){
                 taken[i]=2;offset[i]=least<before?sums[i]:correction[i];
                 other.moved[i]=torso.moved[i]=x[i]=point(blend[i],add(cloth[i].rest,offset[i]));
@@ -963,14 +1045,14 @@ struct ExternalStrands : ExternalCloth {
     // Solve against the posed twist and elbow surfaces, then constrain
     // the displacement field to the topology of the original Swing pose.
     template<class Project>
-    void separateSurface(size_t baseline,Project project){
+    void separateSurface(size_t baseline,Project project,bool refitted=false){
         auto& h=rollShell;
         if(h.tree.empty()||h.remainingHits<=baseline)return;
         // This is a second proposal for the same frame. Count the original
         // intersections once, and report only the verified final geometry.
         const auto raw=h.rawHits,remaining=h.remainingHits,contactsBefore=h.contacts;
         auto saved=offset;
-        h.solve(*this,scale,project);
+        h.solve(*this,scale,project,refitted);
         h.rawHits=raw;h.remainingHits=remaining;h.contacts=contactsBefore;
         auto& x=h.moved;
         std::vector<P> initial(x.size());
@@ -978,8 +1060,11 @@ struct ExternalStrands : ExternalCloth {
         auto normal=[](const auto& v,const ExternalTorso::Tri& t){
             return cross(sub(v[t[1]],v[t[0]]),sub(v[t[2]],v[t[0]]));
         };
-        struct Link {size_t a,b;float cap;};
-        struct Face {size_t index;P n;float area;};
+        // Keep the transition limit and triangle corners next to each
+        // constraint. Both stay fixed through all relaxation/backoff passes.
+        if(x.size()>UINT32_MAX||h.locks.size()>UINT32_MAX)throw std::length_error("Strand mesh size");
+        struct Link {uint32_t a,b;float cap,limit2;};
+        struct Face {uint32_t a,b,c,index;P n;float area;};
         std::vector<Link> links;
         std::vector<Face> faces;
         std::vector<unsigned char> ring(x.size(),5);
@@ -995,29 +1080,39 @@ struct ExternalStrands : ExternalCloth {
         for(auto [a,b]:edges)if(ring[a]<5||ring[b]<5){
             auto u=sub(posed[a],posed[b]),v=sub(initial[a],initial[b]);
             float len=std::sqrt(dot(u,u));
-            links.push_back({a,b,std::max(std::sqrt(dot(v,v)),len+std::min(.12f*len+.00015f*scale,.0015f*scale))});
+            float cap=std::max(std::sqrt(dot(v,v)),len+std::min(.12f*len+.00015f*scale,.0015f*scale));
+            float limit=std::max(cap,len>.01f?len*1.195f:len*1.3f+.0006f*scale);
+            links.push_back({uint32_t(a),uint32_t(b),cap,limit*limit+1.e-9f});
         }
         for(size_t f=0;f<h.locks.size();++f){
             auto& t=h.locks[f];
             if(ring[t[0]]==5&&ring[t[1]]==5&&ring[t[2]]==5)continue;
             auto n=normal(posed,t);
-            faces.push_back({f,n,std::min(.25f*dot(n,n),dot(n,normal(initial,t)))});
+            faces.push_back({uint32_t(t[0]),uint32_t(t[1]),uint32_t(t[2]),uint32_t(f),n,std::min(.25f*dot(n,n),dot(n,normal(initial,t)))});
         }
         std::vector<unsigned char> pinned(x.size());
         auto freeVertex=[&](size_t i){return ring[i]<5&&!pinned[i];};
+#if defined(_M_X64) || defined(__SSE2__)
+        std::optional<ContactSearch::PackedRelax> packed;
+        if(links.size()>=512&&links.size()<UINT32_MAX)packed.emplace(x.size(),links,faces);
+#endif
         auto relax=[&](int passes){
+#if defined(_M_X64) || defined(__SSE2__)
+            if(packed)packed->apply(x,patch,freeVertex,passes);
+            else
+#endif
             for(int pass=0;pass<passes;++pass){
-                for(auto [i,j,cap]:links){
+                for(const auto& [i,j,cap,limit2]:links){
                     auto v=sub(x[i],x[j]);float l=dot(v,v);
                     if(l<=cap*cap)continue;
                     auto diff=mul(v,1.f-cap/std::sqrt(l));
                     if(freeVertex(i))x[i]=sub(x[i],mul(diff,freeVertex(j)?.5f:1.f));
                     if(freeVertex(j))x[j]=add(x[j],mul(diff,freeVertex(i)?.5f:1.f));
                 }
-                for(auto& [f,n,area]:faces){
-                    auto& t=h.locks[f];auto [a,b,c]=t;
-                    float amount=area-dot(n,normal(x,t));
+                for(const auto& [a,b,c,f,n,area]:faces){
+                    float amount=area-dot(n,cross(sub(x[b],x[a]),sub(x[c],x[a])));
                     if(amount<=0)continue;
+                    auto& t=h.locks[f];
                     P g[]{cross(sub(x[b],x[c]),n),cross(sub(x[c],x[a]),n),cross(sub(x[a],x[b]),n)};
                     float d=0;for(int k=0;k<3;++k)if(freeVertex(t[k]))d+=dot(g[k],g[k]);
                     if(d>1.e-20f)for(int k=0;k<3;++k)if(freeVertex(t[k]))x[t[k]]=add(x[t[k]],mul(g[k],amount/d));
@@ -1038,18 +1133,17 @@ struct ExternalStrands : ExternalCloth {
             auto mark=[&](size_t i){
                 if(offset[i]!=saved[i]){backoff[i]=1;clean=false;}
             };
-            for(auto [i,j,cap]:links){
-                auto v=sub(x[i],x[j]);auto u=sub(posed[i],posed[j]);
-                float len=std::sqrt(dot(u,u));float limit=std::max(cap,len>.01f?len*1.195f:len*1.3f+.0006f*scale);
-                if(dot(v,v)>limit*limit+1.e-9f){mark(i);mark(j);}
+            for(const auto& [i,j,cap,limit2]:links){
+                auto v=sub(x[i],x[j]);
+                if(dot(v,v)>limit2){mark(i);mark(j);}
             }
-            for(auto& [f,n,area]:faces){
+            for(const auto& [a,b,c,f,n,area]:faces){
                 auto& t=h.locks[f];
-                if(offset[t[0]]==saved[t[0]]&&offset[t[1]]==saved[t[1]]&&offset[t[2]]==saved[t[2]])continue;
-                auto b=h.bounds(x,t);
+                if(offset[a]==saved[a]&&offset[b]==saved[b]&&offset[c]==saved[c])continue;
+                auto box=h.bounds(x,t);
                 if(dot(n,normal(x,t))<std::min(area,.05f*dot(n,n))||
-                   (!torso.tree.empty()&&torso.hit(0,t,b,14,scale))||
-                   (!sleeves.tree.empty()&&sleeves.hit(0,t,b,14,scale)))
+                   (!torso.tree.empty()&&torso.hit(0,t,box,14,scale))||
+                   (!sleeves.tree.empty()&&sleeves.hit(0,t,box,14,scale)))
                     for(auto i:t)mark(i);
             }
             if(clean)break;
@@ -1254,10 +1348,7 @@ struct ExternalStrands : ExternalCloth {
     }
     void refreshShell(ExternalTorso& shell){
         if(shell.tree.empty())return;
-        for(size_t i=0;i<shell.samples.size();++i){
-            auto& a=shell.samples[i];shell.points[i]=point(matrix(a.w),a.rest);
-        }
-        for(size_t i=shell.tree.size();i-->0;)shell.refit(i);
+        shell.skinShell(*this);
         for(size_t i=0;i<shell.moved.size();++i)
             shell.moved[i]=point(blend[i],add(cloth[i].rest,offset[i]));
     }
@@ -1622,11 +1713,11 @@ struct ExternalStrands : ExternalCloth {
             improved+=before>after+.001f;
             ++tested;
         }
-        auto project=[&](size_t i,P correction){
+        auto stepVertex=[&](size_t i,P correction,P& current){
             auto& v=cloth[i];auto& m=blend[i];
-            auto delta=add(offset[i],inverseVector(m,correction));
+            auto delta=add(current,inverseVector(m,correction));
             float size=std::sqrt(dot(delta,delta));
-            if(!std::isfinite(size))return point(m,add(v.rest,offset[i]));
+            if(!std::isfinite(size))return point(m,add(v.rest,current));
             // A thick coat can already consume most of the normal motion
             // budget in bind pose. Only a verified overlap earns more room.
             float limit=ExternalTorso::patchLimit*scale+(rearClearance.empty()?0.f:rearClearance[i]*.75f);
@@ -1638,19 +1729,35 @@ struct ExternalStrands : ExternalCloth {
             // positive intrusion supplies its own direction, so never let
             // the baseline query overwrite that correction direction.
             if(intrusion>.003f*scale){
-                auto p=point(m,add(v.rest,offset[i]));
+                auto p=point(m,add(v.rest,current));
                 P unused{};
                 float allowed=std::max(.003f*scale,contact(v.rest,p,unused));
-                if(intrusion<=allowed){offset[i]=delta;return q;}
+                if(intrusion<=allowed){current=delta;return q;}
                 delta=add(delta,inverseVector(m,mul(dir,intrusion-allowed+.0001f*scale)));
                 size=std::sqrt(dot(delta,delta));
                 if(!std::isfinite(size)||size>limit)return p;
                 q=point(m,add(v.rest,delta));
                 if(contact(v.rest,q,dir)>allowed)return p;
             }
-            offset[i]=delta;
+            current=delta;
             return q;
         };
+        ContactSearch::ProjectVertex project{stepVertex,offset};
+        const bool needSleeve=(nearSleeve||rawDeep>initialRaw||remainingDeep>initialDeep)&&!sleeves.tree.empty();
+        bool prepared=false;
+#if defined(_WIN32) && defined(_M_X64)
+        // Prepare separate receivers while the torso pass runs. These jobs
+        // neither read live offsets nor write any projected hair vertices.
+        std::vector<P> input;
+        ContactShellSample arm{sleeves,*this,input},roll{rollShell,*this,input};
+        if(cloth.size()>=1024&&(needSleeve||!rollShell.tree.empty())){
+            input.resize(cloth.size());
+            for(size_t i=0;i<cloth.size();++i)input[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+            if(needSleeve)arm.start();
+            roll.start();
+            prepared=true;
+        }
+#endif
         // Rest intersections are not a standing request for a rear offset.
         // Check affected triangles against the current skinned torso first.
         bool refreshed=false;
@@ -1671,11 +1778,14 @@ struct ExternalStrands : ExternalCloth {
         // A raised arm can reach the crown where the capsule correction
         // fades. Also check near misses along the lifted arm. Never
         // trade an arm contact for a new torso intersection.
-        if((nearSleeve||rawDeep>initialRaw||remainingDeep>initialDeep)&&!sleeves.tree.empty()){
+        if(needSleeve){
+#if defined(_WIN32) && defined(_M_X64)
+            arm.join();
+#endif
             auto saved=offset;
             auto raw=sleeves.rawHits,left=sleeves.remainingHits;
             checkedSleeve=true;
-            sleeves.solve(*this,scale,project);
+            sleeves.solve(*this,scale,project,prepared);
             auto count=torso.crossings(*this,scale);
             if(count>torso.remainingHits-previous){
                 // A sleeve pressing one lock into the body must not cancel
@@ -1686,10 +1796,17 @@ struct ExternalStrands : ExternalCloth {
                 auto original=torso.remainingHits-previous;
                 auto remaining=original;
                 for(int step=0;step<6&&count>original;++step){
-                    for(auto& t:torso.locks){
-                        if(!torso.hit(0,t,torso.bounds(torso.moved,t),14,scale))continue;
-                        for(auto id:t)offset[id]=saved[id];
+                    // crossings() just classified every lock at this pose.
+                    // Reuse that immutable classification while rolling back
+                    // all incident nodes. A fixed point stays fixed on retry.
+                    bool changed=false;
+                    for(size_t f=0;f<torso.locks.size();++f)if(torso.hits[f]){
+                        for(auto id:torso.locks[f]){
+                            changed|=std::memcmp(&offset[id],&saved[id],sizeof(P))!=0;
+                            offset[id]=saved[id];
+                        }
                     }
+                    if(!changed)break;
                     count=torso.crossings(*this,scale);
                 }
                 if(count<=original){
@@ -1707,12 +1824,15 @@ struct ExternalStrands : ExternalCloth {
                 remainingDeep+=contact(cloth[i].rest,x,dir)>.005f*scale;
             }
         }
+#if defined(_WIN32) && defined(_M_X64)
+        roll.join();
+#endif
         if(checkedSleeve&&(torso.remainingHits>previous||sleeves.remainingHits>initialSleeve))
             relaxResidual(previous,initialSleeve,project);
         auto baseline=rollShell.remainingHits;
         auto searchStart=std::chrono::steady_clock::now();
         std::vector<size_t> rollSeeds;
-        releaseRoll(project,checkedSleeve,0,false,false,&rollSeeds);
+        releaseRoll(project,checkedSleeve,0,false,false,&rollSeeds,prepared);
         auto residual=[&]{return rollShell.remainingHits>baseline&&rollShell.remainingHits-baseline<=180;};
         auto mainHits=[&]{return checkedSleeve?sleeves.remainingHits-initialSleeve:0;};
         if(residual())releaseRoll<true>(project,true,0,false,false,&rollSeeds);
@@ -1728,7 +1848,9 @@ struct ExternalStrands : ExternalCloth {
             releaseRoll<true,true,true>(project,true,0,true);
         auto repairStart=std::chrono::steady_clock::now();
         sleeveSearchNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(repairStart-searchStart).count();
-        separateSurface(baseline,project);
+        // releaseRoll refits the helper once using these exact skin matrices.
+        // All intervening operations can change hair offsets, not the sleeve.
+        separateSurface(baseline,project,true);
         if(sourceContact)preserveRestPatches();
         followYaw(contact);
         if(sourceContact)easeContact();

@@ -28,6 +28,21 @@ struct UiSnapshot {
     std::string pmxStatus;std::vector<PmxAttachmentInfo> pmxAttachments;
     bool admitted{},mutationsEnabled{},faulted{},resourceControls{},cameraColorEnabled{},motionConflict{},motionHandoffAvailable{},motionHandoffRequested{},motionHandoffReleased{},resourceEnablePending{};float cameraColor[4]{0,1,0,1};std::string admissionNotice{"仅在拍摄或 Live 场景启用"};
 };
+// Both operations run under the existing snapshot mutex. Retain only the
+// previous allocation, never treat a revision number as evidence that the
+// catalog, resource enrichment or pending UI state has stopped changing.
+struct SnapshotStorage {
+    UiSnapshot spare;
+    UiSnapshot copy(const UiSnapshot& shown){
+        UiSnapshot next=std::move(spare);
+        next=shown;
+        return next;
+    }
+    void publish(UiSnapshot& shown,UiSnapshot&& next){
+        spare=std::move(shown);
+        shown=std::move(next);
+    }
+};
 inline bool ActorModelChoiceAllowed(const Catalog& catalog,const SceneActor& actor,const Preset& preset) {
     const std::array<std::pair<const char*,std::string>,3> parts{{{"body",preset.bodyAsset},{"face",preset.faceAsset},{"hair",preset.hairAsset}}};
     for(const auto& part:parts) {

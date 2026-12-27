@@ -12,6 +12,24 @@
 
 namespace GakuActors::Scsp {
 enum Channel { Shade, Rim, Line, Spec, RimGreen, EyeBase, EyeHigh, Ring, Count };
+
+// The source forward pass with _ShadeOn=0 keeps ShadeTex and stage colour,
+// excluding directional normal lighting and self-shadow from this material.
+// Only infer a missing flag for the original generated preset with a matching
+// authored face shade plane. An empty map explicitly records an unknown state.
+template<class Json>
+inline bool maskOnlyFace(const Json& card,const std::string& key,bool legacy,bool custom){
+    if(custom||!key.starts_with("face/"))return false;
+    auto fields=card.find("scspFaceShadeOn");
+    if(fields!=card.end()){
+        if(!fields->is_object())return false;
+        auto flag=fields->find(key);
+        return flag!=fields->end()&&flag->is_boolean()&&!flag->template get<bool>();
+    }
+    auto end=key.find_first_not_of("0123456789",5);
+    return legacy&&card.is_object()&&end!=key.npos&&end>5&&key.compare(end,key.npos,"_face_00_col")==0;
+}
+
 // The SCSP per-character buffer is unavailable in the host. Use projected
 // character size to drive its two endpoints, independently of native Fresnel.
 inline int rimStep(float height){

@@ -175,7 +175,7 @@ def publish(library, job, parts=None, runtime=False):
             plain_face.write_bytes(original_pixels)
         if upgrade:
             # Retain the user's display name and appearance controls during a mesh-only upgrade.
-            for field in row.keys() - {'source', 'portrait', 'full', 'game'}:
+            for field in row.keys() - {'source', 'portrait', 'full', 'game', 'scspFaceShadeOn'}:
                 if field in old:
                     row[field] = old[field]
         if attachments:

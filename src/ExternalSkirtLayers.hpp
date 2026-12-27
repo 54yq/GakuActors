@@ -1,5 +1,6 @@
 #pragma once
 #include "ExternalFbx.hpp"
+#include "ExternalSkirtBend.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,6 +16,7 @@ struct ExternalSkirtLayers {
     using Face=std::array<size_t,3>;
     struct Side {Face ids;P normal,lo,hi;};
     struct Pair {size_t over,under;};
+    ExternalSkirtBend bend;
     std::vector<Side> sides;
     std::vector<Pair> pairs;
     std::vector<size_t> nodes;
@@ -71,7 +73,8 @@ struct ExternalSkirtLayers {
 
     template<class C>void prepare(const ExternalRig& rig,const C& c){
         *this={};
-        if(rig.profile!="SCSP")return;
+        if(rig.profile=="PMX")return;
+        bend.prepare(c);
         position.resize(c.cloth.size());
         for(size_t i=0;i<position.size();++i)position[i]=c.cloth[i].rest;
         struct Panel {std::vector<Side> faces;float bottom=1.e6f,top=-1.e6f,facing{};};
@@ -129,7 +132,7 @@ struct ExternalSkirtLayers {
                     if(boxesNear(sides[x],sides[y],.05f))pairs.push_back({x,y});
             }
         }
-        if(pairs.empty()){*this={};return;}
+        if(pairs.empty()){position.clear();sides.clear();return;}
         std::vector<bool> active(position.size()),cover(position.size()),inner(position.size());
         for(auto [x,y]:pairs){
             for(auto i:sides[x].ids)cover[i]=true;
@@ -188,11 +191,25 @@ struct ExternalSkirtLayers {
         return result;
     }
     template<class C>bool repair(C& c){
-        if(pairs.empty())return false;
+        auto settle=[&](float margin,int iterations){
+            if(!bend.restore(c))return false;
+            bend.contacts(c,margin);
+            c.preserveLayers();c.repairLining();
+            for(int i=0;i<iterations;++i)if(!c.orient())break;
+            c.repairLining();
+            return true;
+        };
+        bool moved=settle(.0017f,6);
+        if(pairs.empty()||!order(c))return moved;
+        // A raised flounce can itself be bent by its lining.
+        if(settle(.0013f,4))order(c);
+        return true;
+    }
+    template<class C>bool order(C& c){
         bool moved=false;
         for(auto i:nodes)initial[i]=c.offset[i];
         float maximum=.048f*c.scale;
-        for(int pass=0;pass<4;++pass){
+        for(int pass=0;pass<7;++pass){
             for(auto i:nodes){position[i]=add(c.posed[i],c.offset[i]);push[i]={};}
             for(auto& side:sides)update(side);
             bool contact=false;
@@ -201,7 +218,7 @@ struct ExternalSkirtLayers {
                 if(!boxesNear(a,b,.03f*c.scale)||dot(a.normal,b.normal)<.1f)continue;
                 float depth=-gap(a,b);
                 if(!(depth>0&&depth<.05f*c.scale))continue;
-                auto shift=mul(b.normal,depth+std::min(depth,.0016f*c.scale));
+                auto shift=mul(b.normal,depth+std::clamp(depth,.00005f*c.scale,.0016f*c.scale));
                 for(auto i:a.ids)if(dot(shift,shift)>dot(push[i],push[i]))push[i]=shift;
                 contact=true;
             }

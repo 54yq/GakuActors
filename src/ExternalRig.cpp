@@ -1,6 +1,7 @@
 #include "ExternalFbx.hpp"
 #include "ExternalCollar.hpp"
 #include "ExternalStreamer.hpp"
+#include "ExternalJacketHem.hpp"
 #include "ExternalSole.hpp"
 #include "PmxArmFit.hpp"
 #include "ExternalThumbFit.hpp"
@@ -154,6 +155,7 @@ void SplitNeckSurface(ExternalRig& rig,const RigPlan& plan){
 
 RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkirtSkin* native){
     // Keep panel membership even when fitting moves all weight to hips or legs.
+    const bool legacySkart=rig.profile!="PMX";
     std::vector<std::pair<size_t,size_t>> panels;
     for(size_t i=0;i<rig.parts.size();++i){
         auto& part=rig.parts[i];
@@ -162,7 +164,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             for(int k=0;k<4;++k)if(w.weight[k]>0){
                 auto name=rig.bones.at(w.index[k]);
                 for(auto& c:name)c=char(std::tolower((unsigned char)c));
-                if(name.find("skirt")!=std::string::npos||name.find("apron")!=std::string::npos)amount+=w.weight[k];
+                if(ExternalPanelName(name,legacySkart))amount+=w.weight[k];
             }
             if(amount>=.5f||part.meshName=="skirt")panels.emplace_back(i,j);
         }
@@ -370,7 +372,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
     // Some exports reverse the entire normal field. Require agreement between
     // broad surfaces on both lateral and depth axes. Small internal surfaces
     // (e.g. the mouth cavity) should never drive an independent reversal.
-    size_t inward=0,outward=0,cornerCount=0;
+    size_t inward=0,outward=0,cornerCount=0,inwardCorners=0,outwardCorners=0;
     for(const auto& part:rig.parts)cornerCount+=part.vertices.size();
     for(const auto& part:rig.parts){
         const auto n=part.vertices.size();
@@ -388,10 +390,14 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             }
             if(total>1e-6 && std::abs(sum)>.15*total)vote+=sum>0?1:-1;
         }
-        if(vote==2)++outward;
-        if(vote==-2)++inward;
+        if(vote==2){++outward;outwardCorners+=n;}
+        if(vote==-2){++inward;inwardCorners+=n;}
     }
-    plan.invertedNormals=inward>=2 && outward==0;
+    // A large inward-facing lining can disagree with all outer surfaces.
+    // Require a strong majority by both part count and corner count before
+    // overriding a dissenting part. Never invert an individual lining.
+    const bool consensus=rig.profile!="PMX"&&inward>=3*outward&&inwardCorners>=3*outwardCorners;
+    plan.invertedNormals=inward>=2 && (outward==0||consensus);
     bool skirtChain=false;
     for(auto& [name,q]:to)if(name.ends_with("_S")&&name.find("Skirt")!=std::string::npos)skirtChain=true;
     // Follow the authored hierarchy along a strand instead of snapping every
@@ -428,6 +434,13 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             for(size_t i=0;i<rig.bones.size();++i)
                 if(usage[i]&&rig.bones[i]==name)armpit.emplace(i,side+"Arm");
         }
+        for(size_t i=0;i<rig.parents.size()&&i<rig.bones.size();++i){
+            const auto& name=rig.bones[i];
+            if(!usage[i]||name.find("__twist_")==name.npos||aliases.contains(name)||to.contains(name))continue;
+            const auto& parent=rig.parents[i];
+            auto joint=LimbAttachments::twist(name,parent,role(parent),to);
+            if(!joint.empty())aliases.emplace(name,joint);
+        }
     }
     if((rig.profile=="UMA"||rig.profile=="CGSS")&&to.count("Spine2")){
         for(size_t i=0;i<rig.parents.size();++i){
@@ -443,6 +456,8 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
         }
     }
     std::map<std::string,int> unique;
+    std::set<std::string> torsoDecorations;
+    const LimbAttachments limbs(rig,sourceIndex,to,role,usage);
     std::vector<std::pair<int,size_t>> order;
     for(size_t i=0;i<rig.bones.size();++i){
         int depth=0;size_t j=i;
@@ -468,12 +483,19 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             auto driver=ForearmBowBinding(rig,i,sourceIndex,to);
             if(!driver.empty())key=driver;
         }
-        if(!to.count(key)&&lower.starts_with("streamer_")){
+        if(!to.count(key)&&(lower.starts_with("streamer_")||
+                (i<rig.parents.size()&&rig.parents[i].starts_with("Streamer_")))){
             auto driver=WaistStreamerBinding(rig,i,sourceIndex,to,fit);
             if(!driver.empty()){
                 key=driver;
                 if(key.ends_with("_S")){plan.secondary[rig.bones[i]]=key;plan.dynamic++;}
             }
+        }
+        // Source limb ancestry outranks the general chest/waist ribbon
+        // heuristic. A cuff can be closer to the chest than to the elbow.
+        if(!to.count(key)&&has("ribbon")&&!has("hair")&&!has("tail")&&!has("mantle")){
+            auto anchor=limbs.anchor(rig,i,sourceIndex,to,role,plan.secondary,key);
+            if(anchor.ends_with("Arm"))key=anchor;
         }
         // Keep thigh/knee bows on their limb. A waist ribbon cannot use
         // the same driver as a hair ornament or a sleeve.
@@ -508,7 +530,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             }
         }
         if(!to.count(key)){
-            bool hair=has("hair");bool cloth=has("skirt")||has("apron");bool bust=has("bust")||has("opai");
+            bool hair=has("hair");bool cloth=ExternalPanelName(lower,legacySkart);bool bust=has("bust")||has("opai");
             if(hair||cloth||bust){
                 float best=bust?.14f*.14f:.55f*.55f;
                 std::string prior;
@@ -549,9 +571,10 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
                 if(match.empty()&&hair&&prior.ends_with("_S")&&prior.find("Hair")!=prior.npos)
                     match=prior;
                 // A floor-length panel can extend past the carrier hem. Only
-                // continue a mapped skirt ancestor on the same side, below it.
-                if(match.empty()&&cloth&&skirtChain&&prior.ends_with("_S")&&
-                   prior.find("Skirt")!=prior.npos&&p[1]<to.at(prior)[1]&&
+                // continue its mapped ancestor on the same side, below it.
+                // Some carriers offer jacket rows instead of a skirt chain.
+                if(match.empty()&&cloth&&(skirtChain||(!useNative&&legacySkart))&&prior.ends_with("_S")&&
+                   prior.find(skirtChain?"Skirt":"Jacket")!=prior.npos&&p[1]<to.at(prior)[1]&&
                    p[0]*to.at(prior)[0]>=-.0005f)
                     match=prior;
                 if(!match.empty()){
@@ -561,7 +584,9 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             }
             if(!to.count(key)){
                 plan.fallback++;
-                if(hair||has("eye")||has("mouth")||has("chin")||has("tongue")||has("nose")||has("face")||has("tooth")||has("cheek")||has("ear")||p[1]>=to.at("Neck")[1])key="Head";
+                const bool headPart=hair||has("eye")||has("mouth")||has("chin")||has("tongue")||
+                    has("nose")||has("face")||has("tooth")||has("cheek")||has("ear");
+                if(headPart||p[1]>=to.at("Neck")[1])key="Head";
                 else if(bust)key="Spine2";
                 else if(cloth||has("tail"))key="Hips";
                 else{
@@ -570,6 +595,33 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
                         if(!to.count(k))continue;
                         auto d=Distance2(p,to.at(k));if(d<best){best=d;key=k;}
                     }
+                    const bool leg=key.ends_with("Leg")||key.ends_with("Foot");
+                    if(leg||key.ends_with("Arm")||key.ends_with("Hand")||
+                       (i<rig.parents.size()&&torsoDecorations.contains(rig.parents[i]))){
+                        auto anchor=TorsoDecorationBinding(rig,i,sourceIndex,to,role);
+                        if(!anchor.empty()){
+                            key=anchor;
+                            torsoDecorations.insert(rig.bones[i]);
+                            plan.fallback=previousFallback;
+                        }
+                    }
+                    if(leg&&plan.fallback!=previousFallback){
+                        auto driver=WaistOrnamentBinding(rig,i,sourceIndex,to,fit);
+                        if(driver.empty())driver=DetachedWaistBinding(rig,i,sourceIndex,to,role,fit);
+                        if(!driver.empty()){
+                            key=driver;
+                            plan.fallback=previousFallback;
+                            if(key.ends_with("_S")){plan.secondary[rig.bones[i]]=key;plan.dynamic++;}
+                        }
+                    }
+                }
+                if(key.ends_with("Arm")&&plan.fallback!=previousFallback){
+                    auto anchor=DetachedCollarBinding(rig,i,sourceIndex,to,role,fit);
+                    if(!anchor.empty()){key=anchor;plan.fallback=previousFallback;}
+                }
+                if(!headPart&&!cloth&&!bust&&!has("tail")&&plan.fallback!=previousFallback){
+                    auto anchor=limbs.anchor(rig,i,sourceIndex,to,role,plan.secondary,key);
+                    if(!anchor.empty()){key=anchor;plan.fallback=previousFallback;}
                 }
             }
         }
@@ -780,6 +832,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             }
         }
     }
+    if(!useNative&&!skirtChain)ExternalJacketHem{}.fit(rig,plan,target,to,unique,panels);
     // Fit a chain of overlapping collision sections to the imported torso.
     // Project the contact response into carrier-local skin weights. Do not
     // mutate the native actor's shared Swing collision lists.
@@ -907,7 +960,8 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
                         float y=(h[1]-v[1])/r;
                         float t=smooth((y+.30f)/.48f)*smooth((.95f-y)/.56f)*smooth(v[0]/h[0])*
                             smooth((1.85f-std::hypot(v[0]-h[0],v[2]-h[2])/r)/.9f);
-                        blend(w,unique.at(key),.54f*t);
+                        if(legacySkart)ExternalSwing::supportPanel(w,unique.at(key),ExternalSwing::panelSupport*t);
+                        else blend(w,unique.at(key),.54f*t);
                     }
                 }
                 if(hair&&unique.count("Head"))

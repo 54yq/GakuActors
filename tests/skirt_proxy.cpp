@@ -92,6 +92,41 @@ static void chainsAndMasks(){
     check(!other.count&&!proxy.local&&sweep<true>(proxy,0,faces.size())==all,"non-SCSP fallback");
 }
 
+static void contactHistory(){
+    const RigPoint up{.03f,-.065f,0},down{.03f,.065f,0};
+    auto slide=Cloth::followContact(up,down,.15f,true);
+    check(slide[0]==up[0]&&std::abs(slide[1]+.0455f)<1.e-6f,
+          "reversing a slope applied the whole vertical slide");
+    auto press=Cloth::followContact({},RigPoint{.12f,.06f,0},.15f,true);
+    check(press[0]>.018f&&press[0]<=.035f&&std::abs(press[1]-.009f)<1.e-6f,
+          "an approaching leg lost its response or boosted the vertical correction");
+    Cloth clear;
+    clear.lastField={{.0005f,0,0}};
+    check(!clear.releaseResponse(.15f),"kept a submillimetre release alive");
+    clear.lastField.push_back({.01f,0,0});
+    check(clear.releaseResponse(.15f)==.5f,"small clear field snapped or remained active");
+    clear.lastField.push_back({.03f,0,0});
+    check(std::abs(clear.releaseResponse(.15f)-.25f)<1.e-6f,"overstepped a larger release");
+    check(clear.releaseResponse(.65f)==.65f,"delayed an actively moving carrier");
+    auto direct=Cloth::followContact(up,down,.15f,false);
+    check(std::abs(direct[1]-down[1])<1.e-6f,"changed the legacy contact path");
+    for(float scale:{.5f,1.f,2.f}){
+        Cloth c;
+        c.scale=scale;
+        for(int j=3;j<=7;++j){
+            c.hull[j].valid=true;
+            c.hull[j].support.fill(.08f*scale);
+        }
+        c.hull[5].support[2]=.16f*scale;
+        c.hull[1].valid=true;
+        c.bridgeSupport();
+        for(int j=3;j<=7;++j)
+            check(std::abs(c.hull[j].support[2]/scale-(.16f-.02f*std::abs(j-5)))<1.e-6f
+                  &&c.hull[j].support[3]==.08f*scale,"lost support or spread it across axes");
+        check(!c.hull[2].valid&&c.hull[1].support[2]==0,"extended through an empty ring");
+    }
+}
+
 static void compareSolvers(){
     auto rig=dress();
     SkirtChains chains(rig);
@@ -125,13 +160,37 @@ static void compareSolvers(){
         check(dense.contacts==sparse.contacts&&dense.offset.size()==sparse.offset.size()&&
               !std::memcmp(dense.offset.data(),sparse.offset.data(),dense.offset.size()*sizeof(RigPoint)),
               "sparse projection changed offsets");
-        check(dense.lastField==sparse.lastField&&dense.lastBody==sparse.lastBody,"different motion history");
+        check(dense.lastField==sparse.lastField&&dense.lastBody==sparse.lastBody&&
+              dense.lastResidual==sparse.lastResidual,"different motion history");
     }
     check(corrected&&proxy.visits>0&&proxy.visits<=proxy.possible,"contact sweeps did not run");
+
+    auto peak=[](const Cloth& c){
+        float p=0;
+        for(auto v:c.offset)p=std::max(p,Cloth::dot(v,v));
+        return std::sqrt(p);
+    };
+    dense.resetHistory();
+    dense.skin[1][14]=.07f;
+    dense.solve();
+    auto lift=peak(dense);
+    check(lift>.02f&&!dense.lastResidual.empty(),"no active contact to release");
+    auto wake=dense;
+    dense.skin[1][14]=0;
+    dense.solve();
+    check(peak(dense)>0&&peak(dense)<lift,"lost the last contact in a single frame");
+    for(int i=0;i<64;++i)dense.solve();
+    check(!peak(dense)&&dense.lastResidual.empty()&&dense.lastField.empty(),"free skirt never settled");
+    wake.resetHistory();
+    check(wake.lastField.empty()&&wake.lastBody.empty()&&wake.lastResidual.empty(),"retained a hidden pose");
+    wake.skin=dense.skin;
+    wake.solve();
+    check(wake.offset==dense.offset,"wake applied the last pose to a new frame");
 }
 
 int main(){
     chainsAndMasks();
+    contactHistory();
     compareSolvers();
     std::cout<<"Skirt proxy tests passed.\n";
 }

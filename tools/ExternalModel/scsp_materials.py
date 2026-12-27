@@ -278,8 +278,29 @@ def channel(flags):
     return (flags & 3) | ((flags & 16) >> 2)
 
 
+def face_shade_on(mat):
+    # In CharacterOutline this controls both N.L and the self-shadow
+    # comparison. The authored jaw mask is still read with the switch off.
+    values = [v for k, v in mat.m_SavedProperties.m_Floats if k == '_ShadeOn']
+    if len(values) != 1 or values[0] not in (0, 1):
+        return None
+    try:
+        if mat.m_Shader.read().m_ParsedForm.m_Name == 'Anim2D3D/CharacterOutline':
+            return bool(values[0])
+    except (OSError, ValueError, LookupError, AttributeError, TypeError, EOFError, struct.error):
+        pass
+    return None
+
+
+def face_shade_bindings(states):
+    # Keep an empty map when a new export is ambiguous. Missing metadata
+    # is reserved for imports predating the switch.
+    return {key: next(iter(choices)) for key, choices in sorted(states.items())
+            if len(choices) == 1 and None not in choices}
+
+
 def collect(job, blends=None, parts=None, warnings=None, outlines=None, *, outline_inputs=None,
-            surfaces=None):
+            surfaces=None, face_shades=None):
     import UnityPy
     # Upgrades can read verified prefab dependencies from different wardrobe
     # jobs, without rebuilding the model or decoding its textures again.
@@ -335,6 +356,8 @@ def collect(job, blends=None, parts=None, warnings=None, outlines=None, *, outli
                 # distinguish a cutout from a translucent garment.
                 modes = blends.setdefault(key.decode(), set())
                 modes.add(dress_state(mat))
+            if face_shades is not None and name == 'face' and len(key) <= 512:
+                face_shades.setdefault(key.decode(), set()).add(face_shade_on(mat))
             skin = name.startswith('bodyskin') or name == 'face'
             if 'hair' in name and '_AngelRingTex' in slots:
                 tint = dict(props.m_Colors).get('_AngelRingColor')
@@ -368,8 +391,12 @@ def pack(job, destination, card=None, parts=None):
     warnings=set()
     outlines = {}
     surfaces = {}
-    groups = collect(Path(job), blends, parts, warnings, outlines, surfaces=surfaces)
+    face_shades = {}
+    groups = collect(Path(job), blends, parts, warnings, outlines,
+                     surfaces=surfaces, face_shades=face_shades)
     if card is not None:
+        if face_shades:
+            card['scspFaceShadeOn'] = face_shade_bindings(face_shades)
         warnings.update(k for k,modes in blends.items() if len(modes)>1)
         if warnings:
             card['materialWarnings']=sorted(warnings)[:24]

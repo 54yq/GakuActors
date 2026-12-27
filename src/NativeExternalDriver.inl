@@ -4,11 +4,16 @@
 #include "NativePmxStage.inl"
 #include "NativeExternalPause.inl"
     struct ExternalDriver {
+#ifdef GKMS_ACTORS_INTEGRATED
+        VertexStream::Owner vertexStreams;
+#endif
         ExternalHold hold;
+        ExternalVisibility visibility;
         PmxStageDriver pmx;
         std::map<int,RenderBonePalette> renderPalettes;
         std::map<int,RenderLandmarks> renderLandmarks;
         struct ContactStats {
+            ContactCost recent;
             uint64_t frames{},sampleNs{},hairNs{},skirtNs{},publishNs{},panelNs{},batchNs{},totalNs{};
             uint64_t reads{},changedBones{},tinyChanges{},hairStageNs{},skirtStageNs{};
             uint64_t panelSolveNs{},panelStageNs{}; // Batch work, separate from Unity-side panelNs.
@@ -304,8 +309,42 @@
             r.step=step;
         }catch(...){r.failed=true;Trace("SCSP rim update stopped");}
     }
+#ifdef GKMS_ACTORS_INTEGRATED
+    // GetNativeIndexBufferPtr can synchronize with the render thread. Query
+    // once after the final mesh upload. Missing APIs and changed layouts
+    // leave the renderer on the original path.
+    void BindVertexStreams(ExternalDriver& d) noexcept {
+        if(!VertexStream::enabled()||d.vertexStreams)return;
+        try{
+            auto api=Method(Class("UnityEngine","SystemInfo"),"get_graphicsDeviceType",0,true);
+            if(!api||TypeName(result_(api))!="UnityEngine.Rendering.GraphicsDeviceType")return;
+            auto type=Call(api);
+            if(!type||*static_cast<int*>(unbox_(type))!=2)return; // Direct3D11
+            auto getIndex=Method(Class("UnityEngine","Mesh"),"GetNativeIndexBufferPtr",0);
+            if(!getIndex||TypeName(result_(getIndex))!="System.IntPtr")return;
+            auto group=std::make_shared<VertexStream::Group>();
+            for(auto& part:d.shading){
+                auto renderer=handleTarget_(part.target);
+                if(!renderer)continue;
+                Pin mesh(*this,Call(On(renderer,"get_sharedMesh"),renderer));
+                if(!mesh.Get())continue;
+                int n=Int(mesh.Get(),"get_vertexCount");
+                if(n<1024||n>65535||Int(mesh.Get(),"get_subMeshCount")!=1)continue;
+                auto value=Call(getIndex,mesh.Get());
+                auto ptr=value?*static_cast<IUnknown**>(unbox_(value)):nullptr;
+                VertexStream::ComPtr<ID3D11Buffer> buffer;
+                if(ptr&&SUCCEEDED(ptr->QueryInterface(IID_PPV_ARGS(&buffer))))
+                    group->add(buffer.Get(),UINT(n));
+            }
+            if(VertexStream::publish(group))d.vertexStreams=std::move(group);
+        }catch(...){Trace("SCSP vertex streams unavailable, using original buffers");}
+    }
+#endif
     void ForgetRig(int id){
         auto i=externalDrivers_.find(id);if(i==externalDrivers_.end())return;
+#ifdef GKMS_ACTORS_INTEGRATED
+        VertexStream::remove(i->second.vertexStreams);
+#endif
         ClearGripSource(i->second.grip);
         auto releaseBundle=[&](const std::filesystem::path& path){
             auto bundle=surfaceBundles_.find(path);
@@ -331,6 +370,12 @@
         auto rows=Json::array();
         for(auto& [id,d]:externalDrivers_){
             auto row=d.report;row["instance"]=id;row["faceTicks"]=d.ticks;row["faceWrites"]=d.writes;
+#ifdef GKMS_ACTORS_INTEGRATED
+            if(auto& g=d.vertexStreams)row["vertexStreams"]={{"registered",g->parts.size()},
+                {"draws",g->draws.load()},{"copies",g->copies.load()},{"bytes",g->bytes.load()}};
+#endif
+            row["visibility"]={{"asleep",d.visibility.asleep},{"skips",d.visibility.skips},
+                {"wakes",d.visibility.wakes},{"draws",d.shading.size()}};
             row["motionHold"]={{"active",d.hold.pose.held},{"reused",d.hold.pose.reused},
                 {"captures",d.hold.pose.captures},{"controls",d.hold.controls.size()},
                 {"bones",d.hold.bones.size()},{"draws",d.hold.draws.size()},{"failed",d.hold.failed}};
@@ -727,22 +772,87 @@
             }
         }
     };
+    const void *externalForceOff_{},*externalEnabled_{};
+    bool externalVisibilityChecked_{};
+    bool SkipHiddenSurface(ExternalDriver& d){
+        using Draw=ExternalVisibility::Draw;
+        if(!externalVisibilityChecked_){
+            if(auto renderer=Class("UnityEngine","Renderer")){
+                auto getter=[&](const char* name)->const void*{
+                    auto m=Method(renderer,name,0);
+                    return m&&typeCode_(result_(m))==2?m:nullptr;
+                };
+                externalForceOff_=getter("get_forceRenderingOff");
+                externalEnabled_=getter("get_enabled");
+                externalVisibilityChecked_=true;
+            }
+        }
+        const bool sleeping=d.visibility.asleep;
+        const bool skip=d.visibility.skip(d.shading.size(),d.capture.frame||d.probeLips,[&](size_t i){
+            if(!externalEnabled_)return Draw::Unknown;
+            try{
+                auto r=handleTarget_(d.shading[i].target);
+                if(!r)return Draw::Unknown;
+                // Stage falls back to enabled alone on stripped Unity players.
+                // isVisible may be false for a single camera and is never used.
+                auto enabled=Call(externalEnabled_,r);
+                if(!enabled)return Draw::Unknown;
+                if(!*static_cast<bool*>(unbox_(enabled)))return Draw::Disabled;
+                if(!externalForceOff_)return Draw::Unmasked;
+                auto force=Call(externalForceOff_,r);
+                if(!force)return Draw::Unknown;
+                return *static_cast<bool*>(unbox_(force))?Draw::Forced:Draw::Unmasked;
+            }catch(...){return Draw::Unknown;}
+        });
+        if(skip&&!sleeping){
+            // Restore any held Motion palette. Do not stop the live animator.
+            HoldExternal(d.hold,nullptr,{});
+        }else if(!skip&&sleeping){
+            // The next visible pose may be a different song or a seek.
+            d.cloth.resetHistory();
+            d.lip.initialized=false;d.lip.hadChannels=false;
+        }
+        return skip;
+    }
     void TickExternalFaces(const ExternalPause::Api& motion,bool defer,bool render=false){
         std::optional<std::vector<void*>> constraints;
+        GripChannels::Discovery discovery(nextGripDiscovery_);
         std::optional<ExternalPause> pause;
         std::optional<int> frameId;
         struct Pending {
-            ExternalDriver* driver;
+            ExternalDriver* driver{};
             std::optional<GripChannels::Mix> grip;
             ContactTask<ExternalStrands> hair;
             ContactTask<ExternalCloth> skirt;
             ContactTask<ExternalPanelFit> panel;
+            ContactStreams* early{};
         };
         std::vector<Pending> pending;
         pending.reserve(externalDrivers_.size());
+        // Destroy jobs before pending, including on a failed sample. Large
+        // casts keep the single bounded batch. Only SCSP has independent
+        // per-driver streams ready for upload before the global PMX pass.
+        const auto drivers=externalDrivers_.size();
+        const bool independent=(render||!defer)&&drivers>1&&drivers<=ContactBatch::maxWorkers&&
+            std::all_of(externalDrivers_.begin(),externalDrivers_.end(),[](const auto& entry){
+                const auto& d=entry.second;
+                return !d.sourcePose.links.empty()&&d.pmx.proxies.empty()&&d.pmx.streams.empty()&&
+                       d.tensile.used.empty();
+            });
+        ContactUploads uploads; // Outlives all jobs, even during unwinding.
+        std::vector<ContactStreams> groups(independent?drivers:0);
+        ContactOrder<decltype(externalDrivers_)::value_type> order;
+        if(independent){
+            // Preallocate fixed slots in map order. A hidden or already sampled
+            // driver leaves its slot empty. No job points into sorted storage.
+            pending.resize(drivers);
+            for(auto& entry:externalDrivers_)order.add(entry,entry.second.costs.recent.estimate);
+        }
         ContactBatch batch;
         batch.tasks.reserve(2*externalDrivers_.size());
-        for(auto& [id,d]:externalDrivers_){
+        auto next=externalDrivers_.begin();
+        for(size_t n=0;n<drivers;++n){
+            auto& [id,d]=independent?*order.entries[n].item:*next++;
             auto& pose=d.sourcePose;
             auto& pmx=d.pmx;
             const bool stage=!pmx.proxies.empty();
@@ -757,12 +867,9 @@
                     }catch(...){}
                 }
                 if(!render&&defer){
-                    if(!stage)try{pose.timing.observe(*frameId,SourceMatrix(pose,pose.joints[Scsp::Pivots::Head]));}catch(...){}
+                    if(!stage&&!d.visibility.asleep)try{pose.timing.observe(*frameId,SourceMatrix(pose,pose.joints[Scsp::Pivots::Head]));}catch(...){}
                     continue;
                 }
-                if(stage){
-                    if(pmx.failed||!pmx.timing.begin(*frameId,render))continue;
-                }else if(!pose.timing.begin(*frameId,render))continue;
             }
             if(!d.attachments.empty()&&std::chrono::steady_clock::now()>=d.nextAttachmentCheck){
                 d.nextAttachmentCheck=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
@@ -779,10 +886,15 @@
                     }catch(...){Trace("External attachment visibility failed");}
                 }
             }
+            if(SkipHiddenSurface(d))continue;
+            if(stage){
+                if(pmx.failed||!pmx.timing.begin(*frameId,render))continue;
+            }else if(!pose.links.empty()&&!pose.timing.begin(*frameId,render))continue;
             ++d.costs.frames;
             ContactTimer total{d.costs.totalNs};
-            auto grip=SampleGrip(d.grip,constraints);
-            auto& item=pending.emplace_back(Pending{&d,grip,{},{},{}});
+            auto grip=SampleGrip(d.grip,discovery,constraints);
+            auto& item=independent?pending[order.entries[n].ordinal]:pending.emplace_back();
+            item.driver=&d;item.grip=grip;
             if(!d.hold.controls.empty()){
                 if(!pause)pause=ExternalPause::read(motion);
                 if(HoldExternal(d.hold,pose.failed?nullptr:pause->find(id),grip.value_or(GripChannels::Mix{}))){
@@ -803,24 +915,30 @@
                 if(SampleCloth(d.tensile,d.costs,stage?&pmx.palette:nullptr))
                     item.panel={&d.tensile,&d.costs.panelSolveNs,pmx.streams.empty()?&d.costs.panelStageNs:nullptr};
             }
-            ContactTimer sample{d.costs.sampleNs};
-            if(SampleCloth(d.cloth,d.costs))item.skirt={&d.cloth,&d.costs.skirtNs,&d.costs.skirtStageNs};
-            if(SampleCloth(d.strands,d.costs))item.hair={&d.strands,&d.costs.hairNs,&d.costs.hairStageNs};
+            {
+                ContactTimer sample{d.costs.sampleNs};
+                if(SampleCloth(d.cloth,d.costs))item.skirt={&d.cloth,&d.costs.skirtNs,&d.costs.skirtStageNs};
+                if(SampleCloth(d.strands,d.costs))item.hair={&d.strands,&d.costs.hairNs,&d.costs.hairStageNs};
+            }
+            if(independent&&(item.hair.solver||item.skirt.solver)){
+                item.early=&groups[order.entries[n].ordinal];
+                uploads.start(*item.early,order.entries[n].ordinal,
+                              item.hair.solver?&item.hair:nullptr,item.skirt.solver?&item.skirt:nullptr);
+            }
         }
         if(pending.empty())return;
         // Launch expensive strand searches first. Never call Unity from a job.
-        for(auto& p:pending)if(p.hair.solver)batch.add(p.hair);
-        for(auto& p:pending)if(p.skirt.solver)batch.add(p.skirt);
-        for(auto& p:pending)if(p.panel.solver)batch.add(p.panel);
-        auto start=ContactClock::now();
-        if(!batch.tasks.empty())batch.solve();
-        auto wall=std::chrono::duration_cast<std::chrono::nanoseconds>(ContactClock::now()-start).count();
+        for(auto& p:pending)if(!p.early&&p.hair.solver)batch.add(p.hair);
+        for(auto& p:pending)if(!p.early&&p.skirt.solver)batch.add(p.skirt);
+        for(auto& p:pending)if(!p.early&&p.panel.solver)batch.add(p.panel);
+        uint64_t wall=0;
+        if(!batch.tasks.empty()){ContactTimer wait{wall};batch.solve();}
         for(auto& item:pending){
+            if(!item.driver)continue;
             auto& d=*item.driver;
             auto& grip=item.grip;
-            d.costs.batchNs+=wall; // Shared wall time. Count once, never sum across actors.
             ContactTimer total{d.costs.totalNs}; // Unity work only, excluding the batch.
-            {
+            if(!item.early){
                 ContactTimer timer{d.costs.publishNs};
                 if(item.skirt.solver&&d.pmx.streams.empty())PublishCloth(d.cloth);
                 if(item.hair.solver&&d.pmx.streams.empty())PublishCloth(d.strands);
@@ -1032,9 +1150,35 @@
                 d.ticks++;
             }catch(...){d.failed=true;Trace("External face source no longer available");}
         }
+        // SCSP grip, capture, face and material work above only uses sampled
+        // transforms and renderer state. No pending solver output is read.
+        // Join each stream before touching its arrays or managed mesh. Keep
+        // skirt before hair for every actor, even on a failed solve. No
+        // delayed publication across the render boundary or inspection.
+        auto publish=[&](ExternalDriver& d,ContactBatch& jobs,auto& solver){
+            {ContactTimer wait{wall};jobs.join();}
+            ContactTimer total{d.costs.totalNs};
+            ContactTimer timer{d.costs.publishNs};
+            PublishCloth(solver);
+        };
+        // The SCSP import creates separate Mesh objects per carrier.
+        // Use the wait for one actor to publish another actor's ready mesh.
+        while(uploads.pending){
+            ContactUploads::Item item;
+            {ContactTimer wait{wall};item=uploads.next();}
+            auto& p=pending[item.index];
+            if(item.hair)publish(*p.driver,p.early->hair,p.driver->strands);
+            else publish(*p.driver,p.early->skirt,p.driver->cloth);
+        }
+        // Shared main-thread waiting time. Count once, not per actor.
+        for(auto& item:pending)if(item.driver){
+            auto& costs=item.driver->costs;
+            costs.batchNs+=wall;
+            costs.recent.finish(costs.hairNs+costs.hairStageNs,costs.skirtNs+costs.skirtStageNs);
+        }
         // All face weights and collision workers must be committed first,
         // including drivers with no facial channels.
-        for(auto& item:pending)if(!item.driver->pmx.streams.empty())PublishPmx(*item.driver);
+        for(auto& item:pending)if(item.driver&&!item.driver->pmx.streams.empty())PublishPmx(*item.driver);
     }
 #include "NativePmxPublish.inl"
     static std::string FaceRole(std::string name){

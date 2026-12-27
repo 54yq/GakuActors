@@ -12,6 +12,33 @@ import scsp_materials as scsp
 
 
 class Controls(unittest.TestCase):
+    def test_face_lighting_is_bound_to_the_source_shader(self):
+        shader = NS(m_Name='Anim2D3D/CharacterOutline')
+        props = NS(m_Floats=[('_ShadeEffect', 1.), ('_ShadeOn', 0.)])
+        mat = NS(m_SavedProperties=props, m_Shader=NS(read=lambda: NS(m_ParsedForm=shader)))
+        self.assertIs(scsp.face_shade_on(mat), False)
+        props.m_Floats[-1] = ('_ShadeOn', 1.)
+        self.assertIs(scsp.face_shade_on(mat), True)
+        shader.m_Name = 'Universal Render Pipeline/Lit'
+        self.assertIsNone(scsp.face_shade_on(mat))
+        shader.m_Name = 'Anim2D3D/CharacterOutline'
+        for values in ([], [('_ShadeOn', .5)], [('_ShadeOn', 0.), ('_ShadeOn', 1.)]):
+            props.m_Floats = values
+            self.assertIsNone(scsp.face_shade_on(mat))
+
+    def test_ambiguous_face_lighting_does_not_override_neighbours(self):
+        hints = {'face/a': {False}, 'face/b': {True}, 'face/c': {False, True},
+                 'face/d': {None}, 'face/e': {False, None}}
+        self.assertEqual(scsp.face_shade_bindings(hints), {'face/a': False, 'face/b': True})
+        with tempfile.TemporaryDirectory() as d:
+            def fake_collect(*args, **kw):
+                kw['face_shades'].update({'face/c': {False, True}})
+                return {}
+            row = {}
+            with patch.object(scsp, 'collect', side_effect=fake_collect):
+                self.assertEqual(scsp.pack(Path(d), Path(d)/'test.scsp', row), 0)
+            self.assertEqual(row['scspFaceShadeOn'], {})
+
     def test_dress_state_preserves_depth_sort_and_coverage(self):
         values = dict(_BlendSrcFactor=5, _BlendDstFactor=10, _UseAlphaClip=0,
                       _ZWrite=0, _Cull=2, _ShadeOn=0, _LightInfluence=.8)

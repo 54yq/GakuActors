@@ -673,7 +673,7 @@ inline std::vector<int> EyeIslands(const ExternalPart& p,const std::vector<std::
         if(id.size()%3)parent[root(it->second)]=root(id.back());
         id.push_back(it->second);
     }
-    struct Group{int flags{},side{};float low=100,high=-100,u=1,U=0,t=1,T=0;};
+    struct Group{int flags{},side{};bool middle{};float low=100,high=-100,u=1,U=0,t=1,T=0;};
     std::map<int,Group> groups;
     for(size_t i=0;i<id.size();++i){
         auto& g=groups[root(id[i])];auto v=p.triangles[i];
@@ -688,12 +688,25 @@ inline std::vector<int> EyeIslands(const ExternalPart& p,const std::vector<std::
             if(k.starts_with("eye_bottom"))g.flags|=1;
             if(k.starts_with("eye_up"))g.flags|=2;
             if(k=="head")g.flags|=4;
+            if(k.starts_with("eye_middle"))g.middle=true;
         }
     }
+    // Some sclerae are weighted to the middle and upper lid plus Head,
+    // with no lower-lid influence. Only use that fallback for a bilateral
+    // pair when there is no conventional white. A lash strip can span the
+    // entire lid, but is thin in UV space or lacks the middle-lid weights.
+    int canonical=0,alternate=0;
+    for(const auto& [_,g]:groups){
+        if(g.side==3||g.high-g.low>.09f||g.T-g.t<=.5f*(g.U-g.u))continue;
+        if(g.flags==7)canonical|=g.side;
+        if(g.flags==6&&g.middle)alternate|=g.side;
+    }
+    const bool useMiddle=!canonical&&alternate==3;
     int seen[3]{};
     for(auto& i:id){
         auto& g=groups[root(i)];
-        i=g.side==3||g.high-g.low>.09f?0:g.flags==8?2:g.flags==7&&g.T-g.t>.5f*(g.U-g.u)?1:0;
+        bool white=g.flags==7||(useMiddle&&g.flags==6&&g.middle);
+        i=g.side==3||g.high-g.low>.09f?0:g.flags==8?2:white&&g.T-g.t>.5f*(g.U-g.u)?1:0;
         seen[i]|=g.side;
     }
     if(seen[1]!=3&&seen[2]!=3)return {};

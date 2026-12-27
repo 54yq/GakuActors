@@ -13,17 +13,17 @@
 </div>
 
 > [!WARNING]
-> **GakuActors v1.2.1 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
+> **GakuActors v1.3.0 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
 >
 > 遇到任何问题，请尽量[提交 Issue](https://github.com/54yq/GakuActors/issues/new)，我会根据反馈排查和修复。即使问题只出现过一次，也欢迎描述当时的操作和现象。
 
 ![摄影模式实机画面：舞台灯光下的人物近景与拍摄控件](docs/images/photography.png)
 
-## 1.2.1 更新
+## 1.3.0 更新
 
-- **多人演出**　压缩 SCSP 蒙皮顶点、合并相邻的兼容发片，复用发丝碰撞查询，降低同屏人物较多时的重复计算。
-- **服装与皮肤**　减少 SCSP 同向裙片相互穿插。PMX 根据原模型衣装的覆盖范围裁剪共面皮肤，减轻手臂等位置的闪烁。
-- **导入与换衣**　预览、导入和换衣共用随包 Python，升级时保留独立资源库的虚拟环境。
+- **多人演出**　并行计算不同人物的表情、服装和头发，跳过已停用的外部模型。SCSP 蒙皮绘制会复用 D3D11 顶点缓冲，减少重复上传。
+- **服装与饰品**　抬腿和落脚时，裙摆会随膝部接触逐步抬起、回落。改进长侧发跨肩、袖带跨肘，以及兜帽和垂饰跟随动作时的表现。
+- **SCSP 脸部**　按原材质选择阴影遮罩，保留下颌纹理和颈部受光。修正部分模型眨眼时眼白未随下眼睑移动的问题。
 
 ## 从服装库到舞台
 
@@ -53,7 +53,7 @@
 ## 安装和升级
 
 1. 准备 Windows x64 版游戏和兼容的 [GakuLoader](https://github.com/Gaku-Mod-Tools/GakuLoader)。关闭游戏、桌面端和乐库。
-2. [下载测试版 GakuActors-v1.2.1-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
+2. [下载测试版 GakuActors-v1.3.0-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
 3. 将压缩包里的两个文件夹解压到包含 `gakumas.exe` 的目录，合并同名目录。保留已有 Loader 和其他插件，确认没有多套一层文件夹。
 4. 双击 `GakuActors/GakuActors.Desktop.exe`。只想打开乐库时，可在该目录运行 `./GakuActors.Desktop.exe --music-only`。也可以在 PowerShell 中运行 `./Repair-Shortcuts.ps1 -Desktop` 创建两个快捷方式。
 

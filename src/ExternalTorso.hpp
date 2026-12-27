@@ -1,9 +1,14 @@
 #pragma once
 #include "ExternalCloth.hpp"
+#include "ExternalContactSearch.hpp"
+#include "ExternalFacet.hpp"
+#include <cstring>
+#include <exception>
+#include <bit>
+#include "ExternalContactTree.hpp"
 #include <map>
 #if defined(_M_X64) || defined(__SSE2__)
 #include <xmmintrin.h>
-#include <cstring>
 #endif
 
 namespace GakuActors {
@@ -42,9 +47,48 @@ struct ExternalTorso {
     struct Branch {Box box;size_t begin,end,left{},right{},past{};};
     std::vector<Branch> tree;
     std::vector<Box> shellBounds;
+#if defined(_M_X64) || defined(__SSE2__)
+    using Facet=ContactSearch::Facet;
+    std::vector<Facet> facets;
+    bool intersects(const Facet& lock,size_t i)const{
+        if(!facets.empty())return facets[i].intersects(lock);
+        const auto& f=shell[i];
+        return Facet(points[f[0]],points[f[1]],points[f[2]]).intersects(lock);
+    }
+#endif
+#if defined(_WIN32) && defined(_M_X64)
+    ContactSearch::FacetTree<Box> wide;
+    void accelerate(){
+        if(!facets.empty()&&shellBounds.size()==facets.size())wide.build(shellBounds);
+    }
+#else
+    void accelerate(){}
+#endif
     // First intersection per lock. A moved endpoint invalidates its incident
     // locks. Unchanged hits still receive this pass's projection rule.
     std::vector<size_t> revisit;
+    // Exact first receiver at the start of a roll retry, including misses.
+    // The same vertices may be queried by several sleeve projections. Any
+    // changed corner falls back to the ordered tree. Refit invalidates all.
+    std::vector<size_t> receivers;
+    std::vector<P> rolled;
+    void remember(const std::vector<P>& pose,std::vector<size_t>& seeds){
+        const bool reuse=receivers.size()==locks.size()&&rolled.size()==pose.size();
+        seeds.clear();receivers.resize(locks.size());
+        for(size_t i=0;i<locks.size();++i){
+            auto& t=locks[i];
+            receivers[i]=reuse?savedReceiver(i,pose):firstHit(0,t,bounds(pose,t),pose);
+            if(receivers[i]!=SIZE_MAX)seeds.push_back(i);
+        }
+        rolled=pose;
+        if(seeds.size()>=48)accelerate();
+    }
+    size_t savedReceiver(size_t i,const std::vector<P>& pose)const{
+        auto& t=locks[i];
+        if(rolled.size()==pose.size()&&receivers.size()==locks.size()&&
+           pose[t[0]]==rolled[t[0]]&&pose[t[1]]==rolled[t[1]]&&pose[t[2]]==rolled[t[2]])return receivers[i];
+        return firstHit(0,t,bounds(pose,t),pose);
+    }
     std::vector<C::Node> samples;
     std::vector<Tri> shell,locks;
     std::vector<std::vector<size_t>> adjacent;
@@ -53,10 +97,38 @@ struct ExternalTorso {
     float maxTipY{};
     size_t rawHits{},remainingHits{},contacts{};
     static Box bounds(const std::vector<P>& p,const Tri& t){
+#if defined(_M_X64) || defined(__SSE2__)
+        // Reversed operands keep the first coordinate on ties, as min/max do.
+        static_assert(sizeof(P)==3*sizeof(float));
+        auto lanes=[](const P& pt){
+            return _mm_set_ps(0.f,pt[2],pt[1],pt[0]);
+        };
+        auto a=lanes(p[t[0]]),b=lanes(p[t[1]]),c=lanes(p[t[2]]);
+        auto lo=_mm_min_ps(c,_mm_min_ps(b,a)),hi=_mm_max_ps(c,_mm_max_ps(b,a));
+        Box result;
+        std::memcpy(&result.lo,&lo,sizeof(P));
+        std::memcpy(&result.hi,&hi,sizeof(P));
+        return result;
+#else
         Box b{p[t[0]],p[t[0]]};b.include(p[t[1]]);b.include(p[t[2]]);return b;
+#endif
     }
     void refit(size_t n){
-        if(n==0)tested.clear();
+        if(n==0){
+            tested.clear();rolled.clear();
+#if defined(_WIN32) && defined(_M_X64)
+            wide.clear();
+#endif
+#if defined(_M_X64) || defined(__SSE2__)
+            // During the initial build the shell is still being partitioned.
+            // A refit freezes the receiver order until the next skin sample.
+            facets.clear();
+            if(tree[0].past&&!shellBounds.empty()){
+                facets.reserve(shell.size());
+                for(auto [a,b,c]:shell)facets.emplace_back(points[a],points[b],points[c]);
+            }
+#endif
+        }
         auto& b=tree[n];
         if(b.left){
             b.box=tree[b.left].box;auto& r=tree[b.right].box;
@@ -156,38 +228,73 @@ struct ExternalTorso {
     // Nodes are built in preorder. Skip disjoint subtrees without recursion,
     // retaining the exact first-hit order for normals and depth comparisons.
     size_t firstHit(size_t n,const Tri& t,const Box& b)const{
+        return firstHit(n,t,b,moved);
+    }
+    size_t firstHit(size_t n,const Tri& t,const Box& b,const std::vector<P>& positions)const{
         const auto end=tree[n].past;
+#if defined(_M_X64) || defined(__SSE2__)
+        if(!tree[n].box.overlaps(b))return SIZE_MAX;
+        Facet lock(positions[t[0]],positions[t[1]],positions[t[2]]);
+#if defined(_WIN32) && defined(_M_X64)
+        if(!n&&wide.depth)return wide.first(b,lock,facets.data());
+#endif
+#endif
         while(n<end){
-            auto& node=tree[n];
+            const auto& node=tree[n];
             if(!node.box.overlaps(b)){n=node.past;continue;}
             ++n;
             if(node.left)continue;
             for(size_t i=node.begin;i<node.end;++i){
                 auto& f=shell[i];
                 if(shellBounds.empty()?!b.overlaps(bounds(points,f)):!b.overlaps(shellBounds[i]))continue;
-                if(pierces(moved,t,points,f)||pierces(points,f,moved,t))return i;
+#if defined(_M_X64) || defined(__SSE2__)
+                if(intersects(lock,i))return i;
+#else
+                if(pierces(positions,t,points,f)||pierces(points,f,positions,t))return i;
+#endif
             }
         }
         return SIZE_MAX;
+    }
+    // This fast path is only for a yes/no test. A prior receiver is
+    // still a witness if the current endpoints intersect it. The ordered
+    // query remains authoritative for displacements, depth and surface IDs.
+    bool anyHit(const Tri& lock,const std::vector<P>& pose,size_t& hint)const{
+        auto b=bounds(pose,lock);
+        if(hint<shellBounds.size()&&b.overlaps(shellBounds[hint])){
+#if defined(_M_X64) || defined(__SSE2__)
+            if(intersects(Facet(pose[lock[0]],pose[lock[1]],pose[lock[2]]),hint))return true;
+#else
+            const auto& f=shell[hint];
+            if(pierces(pose,lock,points,f)||pierces(points,f,pose,lock))return true;
+#endif
+        }
+        auto found=firstHit(0,lock,b,pose);
+        if(found==SIZE_MAX)return false;
+        hint=found;return true;
     }
     bool hit(size_t n,const Tri& t,const Box& b,int pass,float scale,float* span=nullptr,size_t* face=nullptr){
         size_t i=firstHit(n,t,b);
         if(i==SIZE_MAX)return false;
         return applyHit(i,t,pass,scale,span,face);
     }
+    float penetration(size_t i,const Tri& t,const std::vector<P>& positions)const{
+        const auto& f=shell[i];
+        auto p=points[f[0]];
+        auto normal=C::unit(C::cross(C::sub(points[f[1]],p),C::sub(points[f[2]],p)));
+        float lo=0,hi=0;
+        for(auto v:t){
+            float d=C::dot(normal,C::sub(positions[v],p));
+            lo=std::min(lo,d);hi=std::max(hi,d);
+        }
+        return std::min(-lo,hi);
+    }
     bool applyHit(size_t i,const Tri& t,int pass,float scale,float* span=nullptr,size_t* face=nullptr){
         auto& f=shell[i];
         if(pass==14){
             if(face)*face=i;
             if(span){
-                auto p=points[f[0]];
-                auto normal=C::unit(C::cross(C::sub(points[f[1]],p),C::sub(points[f[2]],p)));
-                float lo=0,hi=0;
-                for(auto v:t){
-                    float d=C::dot(normal,C::sub(moved[v],p));
-                    lo=std::min(lo,d);hi=std::max(hi,d);
-                }
-                *span=std::min(-lo,hi);
+                *span=penetration(i,t,moved);
             }
             return true;
         }
@@ -246,11 +353,100 @@ struct ExternalTorso {
         for(size_t i=0;i<moved.size();++i)moved[i]=C::point(s.blend[i],C::add(s.cloth[i].rest,s.offset[i]));
         return scan();
     }
+    // Classify disjoint faces against one immutable pose. Shift selection
+    // and application, including ties, are still performed in lock order.
+    void classify(size_t unknown,const std::vector<uint64_t>& active){
+        std::atomic<size_t> cursor{};
+        ContactSearch::run(ContactSearch::width,[&](size_t) noexcept{
+            constexpr size_t block=64;
+            for(;;){
+                auto begin=cursor.fetch_add(block,std::memory_order_relaxed);
+                if(begin>=locks.size())return;
+                for(uint64_t bits=active[begin/64];bits;bits&=bits-1){
+                    auto i=begin+std::countr_zero(bits);
+                    if(revisit[i]!=unknown)continue;
+                    auto& t=locks[i];
+                    revisit[i]=firstHit(0,t,bounds(moved,t));
+                }
+            }
+        });
+    }
+
+    // Large patches can test multiple translations at once. All members of
+    // the group move together, including the transition to stationary hair.
     template<class Project>
-    void solve(C& s,float scale,Project project){
+    void search(size_t& local,const std::vector<size_t>& group,const std::vector<size_t>& affected,
+                const std::vector<unsigned char>& ring,float scale,Project& project){
+        struct Step {P correction[4];};
+        // Two 3x3x3 shells and two 5x5x5 shells.
+        constexpr size_t count=2*(27-1)+2*(125-27);
+        std::array<Step,count> steps;
+        size_t end=0;
+        for(float d:{.010f,.020f,.032f,patchLimit}){
+            int side=d<.03f?3:5;
+            for(int j=0;j<side*side*side;++j){
+                int x=j%side-side/2,y=j/side%side-side/2,z=j/side/side-side/2;
+                if(std::max({std::abs(x),std::abs(y),std::abs(z)})!=side/2)continue;
+                auto axis=C::unit({float(x),float(y),float(z)});
+                auto& step=steps[end++];
+                for(int r=0;r<4;++r)step.correction[r]=C::mul(axis,d*scale*(1-.25f*r));
+            }
+        }
+        const auto& start=splitPatches?best:base;
+        struct Lane {
+            std::vector<P> pose;
+            std::vector<unsigned> stamps;
+            std::vector<size_t> order,hints;
+            unsigned generation{};
+        };
+        std::array<Lane,ContactSearch::width> lanes;
+        for(auto& lane:lanes){
+            lane.pose=moved;
+            lane.stamps.resize(moved.size());
+            lane.order=affected;
+            lane.hints.resize(affected.size(),SIZE_MAX);
+        }
+        auto score=[&](size_t laneId,size_t index,size_t cap) noexcept{
+            auto& lane=lanes[laneId];
+            auto& delta=steps[index];
+            auto epoch=++lane.generation;
+            size_t hitsFound=0;
+            for(size_t k=0;k<lane.order.size();++k){
+                const auto& t=locks[lane.order[k]];
+                for(auto i:t)if(ring[i]<4&&lane.stamps[i]!=epoch){
+                    lane.stamps[i]=epoch;
+                    auto off=start[i];
+                    lane.pose[i]=project.trial(i,delta.correction[ring[i]],off);
+                }
+                if(!anyHit(t,lane.pose,lane.hints[k]))continue;
+                std::swap(lane.hints[k],lane.hints[hitsFound]);
+                std::swap(lane.order[k],lane.order[hitsFound++]);
+                if(hitsFound>=cap)break;
+            }
+            return hitsFound;
+        };
+        for(size_t begin=0;begin<end&&local;){
+            auto choice=ContactSearch::choose(lanes.size(),begin,end,local,splitPatches,score);
+            if(choice.index==end)break;
+            local=choice.count;
+            for(auto i:group){
+                auto offset=start[i];
+                project.trial(i,steps[choice.index].correction[ring[i]],offset);
+                best[i]=offset;
+            }
+            if(!splitPatches)break;
+            begin=choice.index+1;
+        }
+    }
+    void skinShell(const C& s){
         if(tree.empty())return;
         for(size_t i=0;i<samples.size();++i)points[i]=C::point(s.matrix(samples[i].w),samples[i].rest);
         for(size_t i=tree.size();i-->0;)refit(i);
+    }
+    template<class Project>
+    void solve(C& s,float scale,Project project,bool sameShell=false){
+        if(tree.empty())return;
+        if(!sameShell||rolled.empty())skinShell(s);
         for(size_t i=0;i<moved.size();++i)moved[i]=C::point(s.blend[i],C::add(s.cloth[i].rest,s.offset[i]));
         size_t least=SIZE_MAX;
         // The shell is fixed during these passes. Only previous hits and
@@ -258,29 +454,54 @@ struct ExternalTorso {
         // Keep the original traversal order, including ties between shifts.
         constexpr size_t unknown=SIZE_MAX-1;
         revisit.assign(locks.size(),unknown);
+        size_t previousHits=0;
+        std::fill(shift.begin(),shift.end(),P{});
+        // Iterate low bits first to retain the exact order of the projections.
+        // Keep all hits, including hits with zero shift. A changed endpoint
+        // also puts every adjacent miss back on the next pass's work list.
+        std::vector<uint64_t> active((locks.size()+63)/64,~uint64_t{});
+        std::vector<uint64_t> vertices((moved.size()+63)/64);
+        auto mark=[](auto& bits,size_t i){bits[i/64]|=uint64_t{1}<<(i%64);};
+        if(auto rem=locks.size()%64)active.back()=(uint64_t{1}<<rem)-1;
         for(int pass=0;pass<=14;pass++){
-            std::fill(shift.begin(),shift.end(),P{});
+            if(ContactSearch::width>1&&previousHits>=48)classify(unknown,active);
             size_t count=0;
-            for(size_t i=0;i<locks.size();++i){
+            for(size_t w=0;w<active.size();++w)for(auto bits=active[w];bits;bits&=bits-1){
+                auto i=w*64+std::countr_zero(bits);
                 auto& t=locks[i];
                 auto& face=revisit[i];
-                if(face==unknown)face=firstHit(0,t,bounds(moved,t));
-                if(face==SIZE_MAX)continue;
+                if(face==unknown)face=sameShell&&!pass?savedReceiver(i,moved):firstHit(0,t,bounds(moved,t));
+                if(face==SIZE_MAX){active[w]&=~(uint64_t{1}<<(i%64));continue;}
                 applyHit(face,t,pass,scale);
+                for(auto j:t)mark(vertices,j);
                 ++count;
             }
+            previousHits=count;
+            if(!pass&&splitPatches&&count>=48)accelerate();
             if(!pass){rawHits+=count;if(count&&!splitPatches)base=s.offset;}
             if(!count){
                 tested=moved;hits.assign(locks.size(),0);
                 if(!pass)return;
                 least=0;best=s.offset;break;
             }
-            if(count<least){least=count;best=s.offset;}
+            if(count<least){
+                least=count;best=s.offset;
+                // Every receiver for this exact pose is known. If rebuilding
+                // the pose later changes any corner, scan() still rechecks it.
+                tested=moved;hits.resize(revisit.size());
+                for(size_t i=0;i<revisit.size();++i)hits[i]=revisit[i]!=SIZE_MAX;
+            }
             if(pass==14)break;
-            for(size_t i=0;i<moved.size();++i)if(C::dot(shift[i],shift[i])>0){
-                auto p=moved[i];
-                moved[i]=project(i,shift[i]);++contacts;
-                if(moved[i]!=p)for(auto f:adjacent[i])revisit[f]=unknown;
+            for(size_t w=0;w<vertices.size();++w){
+                for(auto bits=vertices[w];bits;bits&=bits-1){
+                    auto i=w*64+std::countr_zero(bits);
+                    if(C::dot(shift[i],shift[i])>0){
+                        auto p=moved[i];moved[i]=project(i,shift[i]);++contacts;
+                        if(moved[i]!=p)for(auto f:adjacent[i]){mark(active,f);revisit[f]=unknown;}
+                    }
+                    shift[i]={};
+                }
+                vertices[w]=0;
             }
         }
         s.offset=best;
@@ -331,13 +552,22 @@ struct ExternalTorso {
                         if(touched[f])continue;
                         touched[f]=1;affected.push_back(f);
                         auto& t=locks[f];
-                        local+=hit(0,t,bounds(moved,t),14,scale);
+                        local+=hits[f];
                         for(auto v:t)if(!seen[v]&&ring[v]<4){seen[v]=1;group.push_back(v);}
                     }
                 }
                 if(!local)continue;
+                for(size_t k=0,n=0;k<affected.size();++k)
+                    if(hits[affected[k]])std::swap(affected[k],affected[n++]);
                 least-=local;
-                for(float d:{.010f,.020f,.032f,patchLimit}){
+                bool searched=false;
+                if constexpr(ContactSearch::width>1&&ContactSearch::isolated<Project>){
+                    if(affected.size()>=56&&local>=3){
+                        search(local,group,affected,ring,scale,project);
+                        searched=true;
+                    }
+                }
+                if(!searched)for(float d:{.010f,.020f,.032f,patchLimit}){
                     int side=d<.03f?3:5;
                     for(int j=0;j<side*side*side&&local;j++){
                         int x=j%side-side/2,y=j/side%side-side/2,z=j/side/side-side/2;
@@ -462,6 +692,9 @@ struct ExternalTorso {
             }
         }
         // Limit added strain without reintroducing surface contacts.
+        // Re-test the last blocking face first, without changing adjacency.
+        struct Witness {size_t lock=SIZE_MAX,face=SIZE_MAX;};
+        std::vector<Witness> previous(moved.size());
         for(int pass=0;pass<3;++pass)for(auto [a,b]:s.edges){
             if(s.offset[a]==s.offset[b])continue;
             auto v=C::sub(moved[b],moved[a]);
@@ -476,9 +709,15 @@ struct ExternalTorso {
                 if(size<=limit)break;
                 auto old=moved[i],saved=s.offset[i];
                 moved[i]=project(i,C::mul(delta,(size-limit)/size));
-                for(auto f:adjacent[i]){
+                auto& last=previous[i];
+                if(last.lock!=SIZE_MAX&&anyHit(locks[last.lock],moved,last.face)){
+                    moved[i]=old;s.offset[i]=saved;continue;
+                }
+                for(auto f:adjacent[i])if(f!=last.lock){
                     auto& t=locks[f];
-                    if(hit(0,t,bounds(moved,t),14,scale)){
+                    auto face=firstHit(0,t,bounds(moved,t));
+                    if(face!=SIZE_MAX){
+                        last={f,face};
                         moved[i]=old;s.offset[i]=saved;break;
                     }
                 }
@@ -487,4 +726,32 @@ struct ExternalTorso {
         remainingHits+=scan();
     }
 };
+
+#if defined(_WIN32) && defined(_M_X64)
+// The skin palette is fixed for a solve. The hair pose can still change in
+// the torso pass, so the worker reads a private snapshot. Consumers must
+// recheck every triangle whose endpoints changed before using its receiver.
+struct ContactShellSample {
+    ExternalTorso& surface;
+    const ExternalCloth& cloth;
+    const std::vector<ExternalTorso::P>& pose;
+    std::exception_ptr failure;
+    ContactBatch batch;
+    void operator()() noexcept {
+        try{
+            surface.skinShell(cloth);
+            std::vector<size_t> initial;
+            surface.remember(pose,initial);
+        }catch(...){failure=std::current_exception();}
+    }
+    void start(){
+        if(surface.tree.empty())return;
+        batch.add(*this);batch.start();
+    }
+    void join(){
+        batch.join();
+        if(failure)std::rethrow_exception(failure);
+    }
+};
+#endif
 }

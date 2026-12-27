@@ -18,6 +18,7 @@
 #include "ActorModelAssets.hpp"
 #include "CatalogStartupRead.hpp"
 #include "PmxPreview.hpp"
+#include "GripChannels.hpp"
 
 namespace GakuActors {
 struct StageLoadHookTestAccess {
@@ -36,6 +37,62 @@ struct StageLoadHookTestAccess {
 int main() {
     using namespace GakuActors;
     int checks=0;auto check=[&](bool result,std::source_location loc=std::source_location::current()){++checks;if(!result){std::cerr<<"failed check "<<checks<<" at "<<loc.file_name()<<":"<<loc.line()<<"\n";std::abort();}};
+    {
+        using namespace std::chrono_literals;
+        using Round=GripChannels::Discovery;
+        auto start=Round::Time{}+5s;
+        Round::Time deadline{};
+        std::array<Round::Time,5> next{};
+        Round deferred(deadline,start);
+        check(deadline==Round::Time{}); // no eligible sample in the early tick
+        for(int i=0;i<5;++i){
+            Round join(deadline,start+i*31ms);
+            check(join.due(next[i],false));
+            check(deadline==start+250ms);
+        }
+        Round quiet(deadline,start+190ms);
+        for(auto& slot:next)check(!quiet.due(slot,false));
+        check(quiet.due(next[4],true)); // lost the stage prop, retry immediately
+        check(deadline==start+250ms);
+        int scans=0;
+        for(int i=1;i<=40;++i){
+            Round early(deadline,start+i*250ms);
+            Round render(deadline,start+i*250ms);
+            bool scan=false;
+            for(int j=0;j<5;++j){
+                if(j==0&&i==7)continue; // temporarily hidden
+                if(j==1&&i==8)continue; // already bound
+                auto& slot=next[j];
+                check(render.due(slot,false));
+                check(slot==start+(i+1)*250ms);
+                if(!scan){scan=true;++scans;}
+            }
+            Round later(deadline,start+i*250ms+1ms);
+            check(!later.due(next[3],false));
+        }
+        check(scans==40);
+        check(Round(deadline,start+11s).due(next[0],false));
+    }
+    {
+        SnapshotStorage storage;
+        UiSnapshot shown;
+        shown.catalog.resources.push_back({"ch","body","same","stage","first"});
+        shown.catalog.revision=8;
+        auto next=storage.copy(shown);
+        next.catalog.resources[0].bundle="second";
+        next.notice="added during enrichment";
+        check(shown.catalog.resources[0].bundle=="first");
+        storage.publish(shown,std::move(next));
+        auto fresh=storage.copy(shown);
+        check(fresh.catalog.revision==8&&fresh.catalog.resources[0].bundle=="second");
+        check(fresh.notice==shown.notice);
+        fresh.catalog.resources.clear();
+        check(shown.catalog.resources.size()==1);
+        storage.publish(shown,std::move(fresh));
+        check(storage.copy(shown).catalog.resources.empty());
+        shown.catalog.resources.resize(127);
+        check(storage.copy(shown).catalog.resources.size()==127);
+    }
     {
         using namespace std::chrono_literals;
         InspectionQueue tick,render;

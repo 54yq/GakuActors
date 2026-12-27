@@ -112,11 +112,154 @@ static void testSleeveLayers(){
     panel.points.insert(panel.points.end(),{{.04f,-.04f,-.04f},{.04f,.08f,-.04f},{.04f,-.04f,.08f}});
     panel.shell.push_back({3,4,5});
     panel.tree.clear();panel.build(0,panel.shell.size());
+    panel.shellBounds.resize(2);
+    panel.refit(0);
+    size_t hint=0;
+    assert(panel.anyHit(t,panel.moved,hint)&&hint==0);
     for(auto& p:panel.moved)p[0]+=.04f;
+    assert(panel.anyHit(t,panel.moved,hint)&&hint==1);
+    auto clear=panel.moved;
+    for(auto& p:clear)p[0]+=.1f;
+    assert(!panel.anyHit(t,clear,hint));
+    auto both=panel.moved;
+    both[0][0]=-.01f;
+    assert(panel.anyHit(t,both,hint)&&hint==1);
+    assert(panel.firstHit(0,t,panel.bounds(both,t),both)==0);
     assert(touches()&&face==1);
+    panel.locks={t};
+    std::vector<size_t> seeds;
+    panel.remember(panel.moved,seeds);
+    assert(seeds.size()==1&&seeds[0]==0);
+    assert(panel.savedReceiver(0,panel.moved)==1);
+    assert(panel.savedReceiver(0,both)==0);
+    assert(panel.savedReceiver(0,clear)==SIZE_MAX);
+    panel.remember(both,seeds);
+    assert(seeds.size()==1&&panel.receivers[0]==0);
+    panel.remember(both,seeds);
+    assert(seeds.size()==1&&panel.receivers[0]==0);
+    panel.remember(clear,seeds);
+    assert(seeds.empty()&&panel.savedReceiver(0,clear)==SIZE_MAX);
+    assert(panel.savedReceiver(0,panel.moved)==1);
+    for(auto& v:panel.points)v[0]+=.1f;
+    panel.refit(0);
+    assert(panel.savedReceiver(0,clear)==1&&panel.savedReceiver(0,panel.moved)==SIZE_MAX);
+#if defined(_WIN32) && defined(_M_X64)
+    // Use an immutable pose while a live correction changes a corner.
+    // A second pass can reuse the prepared miss only at the original pose.
+    Strand body;
+    const auto initial=panel.moved;
+    ContactShellSample job{panel,body,initial};
+    job.start();
+    auto current=clear;
+    job.join();
+    assert(panel.savedReceiver(0,initial)==SIZE_MAX);
+    panel.remember(current,seeds);
+    assert(seeds.size()==1&&panel.receivers[0]==1);
+    {
+        ContactShellSample inner{panel,body,initial};
+        inner.start(); // early exit must join before the snapshot goes away
+    }
+    assert(panel.receivers.size()==1&&panel.receivers[0]==SIZE_MAX);
+#endif
     assert(!Strand::samePanel(panel.shell[0],panel.shell[1]));
     assert(Strand::samePanel(panel.shell[0],{2,6,7}));
     assert(Strand::samePanel(panel.shell[1],panel.shell[1]));
+}
+static void testOrderedSearch(){
+    constexpr size_t counts[]{8,7,2,2,5,1,5,0,0};
+    auto check=[&](size_t lanes,size_t start,size_t end,size_t limit,bool first,size_t expected){
+        std::array<size_t,ContactSearch::width> saved{};
+        auto pick=ContactSearch::choose(lanes,start,end,limit,first,
+            [&](size_t lane,size_t index,size_t cap) noexcept{
+                if(counts[index]<cap)saved[lane]=index;
+                return std::min(counts[index],cap);
+            });
+        assert(pick.index==expected);
+        assert(pick.count==(expected==end?limit:counts[expected]));
+        if(expected!=end)assert(saved[pick.lane]==expected);
+    };
+    for(auto lanes:{size_t(1),ContactSearch::width})for(int iteration=0;iteration<12;++iteration){
+        check(lanes,0,9,8,true,1);  // First improvement changes the next starting pose.
+        check(lanes,2,9,2,true,5);
+        check(lanes,0,5,8,false,2); // Equal scores retain the earlier direction.
+        check(lanes,2,9,3,false,7);
+        check(lanes,2,5,2,false,5); // No strict improvement.
+    }
+}
+static void testNewNeighbour(){
+    // All copies of the initial face cross x=0. The last face misses until
+    // vertex 0 moves to the other side. Visit it on the very next pass,
+    // including at both sides of a 64-bit work-list boundary.
+    for(size_t count:{1,47,48,63,64,65,127,128,129}){
+        auto s=trapped();
+        auto& h=s.sleeves;
+        s.edges.clear();s.skin={s.blend[0]};
+        for(auto i:{3,4})s.cloth[i].rest[0]=s.posed[i][0]=-.002f;
+        RigWeight w{};w.weight[0]=1.f;
+        for(auto p:h.points)h.samples.push_back({p,w});
+        h.locks.assign(count,{0,1,2});h.locks.push_back({0,3,4});
+        h.adjacent.assign(6,{});h.shift.resize(6);
+        for(size_t i=0;i<h.locks.size();++i)for(auto v:h.locks[i])h.adjacent[v].push_back(i);
+        h.rawHits=h.remainingHits=h.contacts=0;
+        std::vector<size_t> writes;
+        h.solve(s,1.f,[&](size_t i,V delta){
+            writes.push_back(i);
+            s.offset[i]=s.add(s.offset[i],delta);
+            return s.add(s.posed[i],s.offset[i]);
+        });
+        assert(h.rawHits==count&&h.remainingHits==0&&h.crossings(s,1)==0);
+        // The full scan projects 0 again at the rounding boundary on
+        // the second pass, then 3 and 4. Keep this last correction too.
+        assert((writes==std::vector<size_t>{0,0,3,4}));
+    }
+}
+static void testTrialStorage(){
+    for(bool split:{false,true}){
+        auto s=trapped();
+        auto& h=s.sleeves;
+        h.locks.assign(64,{0,1,2});
+        h.splitPatches=split;
+        assert(h.crossings(s,1)==64);
+        const auto initial=h.moved;
+        h.best=h.base=s.offset;
+        auto step=[&](size_t i,V d,V& value){
+            value=s.add(value,d);
+            return s.add(s.posed[i],value);
+        };
+        ContactSearch::ProjectVertex project{step,s.offset};
+        std::vector<size_t> faces;
+        for(size_t i=0;i<64;++i)faces.push_back(i);
+        size_t remaining=64;
+        h.search(remaining,{0,1,2},faces,{0,0,0,4,4,4},1.f,project);
+        assert(!remaining&&h.moved==initial&&s.offset==h.base);
+        const auto delta=s.mul(s.unit({-1,-1,-1}),.010f);
+        for(size_t i=0;i<3;++i)assert(h.best[i]==s.add(s.offset[i],delta));
+        for(size_t i=3;i<6;++i)assert(h.best[i]==s.offset[i]);
+    }
+    // Compare a full simultaneous elbow release with a legacy callback.
+    auto a=trapped();
+    a.sleeves.tree.clear();
+    auto& h=a.rollShell;
+    slab(h,0);
+    h.locks=a.sleeves.locks;
+    h.adjacent=a.sleeves.adjacent;
+    h.moved.resize(6);h.shift.resize(6);
+    a.skin={a.blend[0]};
+    a.rollAxes={{0,0,{-.03f,-.08f,0},{-.03f,.1f,0},0}};
+    for(int k=0;k<160;++k)a.edges.emplace_back(0,1);
+    auto b=a;
+    a.releaseRoll([&](size_t i,V d){
+        a.offset[i]=a.add(a.offset[i],d);
+        return a.add(a.posed[i],a.offset[i]);
+    },true);
+    auto step=[&](size_t i,V d,V& value){
+        value=b.add(value,d);
+        return b.add(b.posed[i],value);
+    };
+    b.releaseRoll(ContactSearch::ProjectVertex{step,b.offset},true);
+    assert(a.rollShell.rawHits==1&&a.rollShell.remainingHits==0);
+    assert(b.rollShell.rawHits==1&&b.rollShell.remainingHits==0);
+    assert(a.offset==b.offset&&a.rollShell.moved==b.rollShell.moved);
 }
 static void testBentArm(){
     for(bool pinned:{false,true}){
@@ -296,6 +439,9 @@ static void testPosedSurface(){
     }
 }
 int main(){
+    testOrderedSearch();
+    testTrialStorage();
+    testNewNeighbour();
     testPosedSurface();
     testDenseIndependentLocks();
     testForearmBows();

@@ -927,10 +927,16 @@
         auto scsp=rig.profile=="SCSP"?Scsp::Library::read(source):Scsp::Library{};
         // Keep the plane owners alive. Each material may belong to a different FBX.
         std::vector<Scsp::Library> headMaps;
+        Json faceDonor;
+        const Json* faceOwner=&entry;
         if(swapFace||swapHair){
             std::set<std::string> read{id};
             for(auto& card:{faceCard,hairCard})if(!card.empty()&&read.insert(card).second){
                 auto donorFile=HeadParts::source(manifest.parent_path(),card);
+                if(swapFace&&card==faceCard){
+                    faceDonor=NeckFit::read(manifest.parent_path()/(card+".json"));
+                    faceOwner=&faceDonor;
+                }
                 inkCache.add(donorFile);
                 auto& lib=headMaps.emplace_back(Scsp::Library::read(donorFile));
                 for(auto& [key,value]:lib.bindings){
@@ -970,7 +976,9 @@
             SkinLight::JawContour jawContour;
         };
         std::map<const ExternalPart*,FaceFit> faceFits;
-        std::map<const ExternalPart*,void*> sourceFaces;
+        struct FaceMap { void* field{};bool maskOnly{}; };
+        std::map<const ExternalPart*,FaceMap> sourceFaces;
+        const bool customFace=requestedFace!=128||entry.contains("faceDefRed")||tuning.contains("faceBaseRed");
         SkinLight::JawSeam seam;
         const bool fitNeck=skinNeck&&entry.value("nativeThroatSlope",false)&&chin>1&&chin<1.85f;
         for(const auto& part:parts){
@@ -980,15 +988,19 @@
             auto& [jawCount,fieldMatches,central,jawMatches,adjusted,underside,jawContour]=faceFits[&part];
             if(!scsp.bindings.empty()&&nativeLight&&liveFace&&faceControl&&templates.count("m_fce")&&
                part.uv.size()==part.vertices.size()&&entry.value("fitJawField",true)){
-                if(auto plane=scsp.find(label+"/"+textureName(part.texture.stem()))[Scsp::Shade]){
+                auto key=Wearables::lower(label+"/"+textureName(part.texture.stem()));
+                if(auto plane=scsp.find(key)[Scsp::Shade]){
+                    const bool maskOnly=Scsp::maskOnlyFace(*faceOwner,key,legacyFace,customFace);
+                    const int lit=maskOnly?255:faceResponse;
                     Palette map{plane->w,plane->h,{}};
                     map.pixels.reserve(plane->data.size());
                     float strength=tuning.value("jawDefStrength",1.f);
                     for(auto r:plane->data)map.pixels.push_back(SkinLight::definition(
-                        Scsp::shadowRed(faceResponse,r,strength),128));
+                        Scsp::shadowRed(lit,r,strength),128));
                     if(auto field=uploadMap(map,[](Texel v){return v;},plane->clampU&&plane->clampV)){
-                        sourceFaces[&part]=field;
-                        driver.report["sourceFaceShade"]={{"width",plane->w},{"height",plane->h}};
+                        sourceFaces[&part]={field,maskOnly};
+                        driver.report["sourceFaceShade"]={{"width",plane->w},{"height",plane->h},
+                            {"binding",key},{"maskOnly",maskOnly},{"base",lit}};
                         // A matched seam also protects the outline and nape weights.
                         // Locate it with original normals, without generating a jaw field.
                         auto lip=FaceLipAnchor(part);
@@ -1803,8 +1815,10 @@
             const auto shadowSurface=translucent||eyeSheet||line||reflection||overlay?ShadowSurface::Overlay:
                 mouth?ShadowSurface::Mouth:pmx&&detail?ShadowSurface::Overlay:
                 faceSkin?ShadowSurface::Face:ShadowSurface::Solid;
+            const auto faceMap=sourceFaces.find(&part);
+            const bool maskOnlyFace=faceMap!=sourceFaces.end()&&faceMap->second.maskOnly;
             auto [castMode,receive]=SurfaceShadow(shadowSurface,castShadows,twoSided&&!detail,
-                                                  entry.value("faceReceiveShadows",true));
+                                                  entry.value("faceReceiveShadows",!maskOnlyFace));
             if(overlay){
                 invoke(child.Get(),"SetActive",1,off);
                 driver.report["skippedTranslucentOverlays"].push_back(part.authoredName);
@@ -1851,8 +1865,8 @@
                     }
                 }
             }
-            if(sourceFaces.contains(&part)){
-                definitionMap=sourceFaces.at(&part);
+            if(faceMap!=sourceFaces.end()){
+                definitionMap=faceMap->second.field;
             }else if(jawMatches){
                 int side=jawContour.span?512:256;
                 auto mask=SkinLight::field(part,underside,side,seamCorners,&jawContour);
@@ -1954,6 +1968,29 @@
                 ((central||sourceFaces.contains(&part))&&entry.value("faceBackCull",true))?&back:&zero,true);
             apply(material.Get(),"_ZWrite",translucent?&zero:&one,true);
             apply(material.Get(),"_ReceiveShadows",receive?&one:&zero,true);
+            // The actor pass samples its shadow atlas independently of
+            // Renderer.receiveShadows. In the source mask-only variant the
+            // directional term is neutral and the self-shadow factor is 1.
+            // Override only this cloned face material. The neck, earrings
+            // and costume must still cast and receive their own shadows.
+            if(maskOnlyFace){
+                auto write=Method(materialType,"SetVector",2,false,{0x0e,0x11});
+                auto vec=Class("UnityEngine","Vector4");
+                bool supported=write&&vec&&fromType_(param_(write,1))==vec;
+                if(supported){
+                    auto neutralize=[&](const char* key){
+                        Pin name(*this,NewManagedString(key));
+                        std::array<float,4> value{};
+                        void* args[]{name.Get(),value.data()};
+                        Call(write,material.Get(),args);
+                    };
+                    neutralize("_MatCapMainLight");
+                    if(!receive)neutralize("_ActorShadowParams");
+                }
+                auto& sourceShade=driver.report["sourceFaceShade"];
+                sourceShade["directionNeutral"]=supported;
+                sourceShade["selfShadowNeutral"]=supported&&!receive;
+            }
             if(!receive&&!translucent){
                 Pin keyword(*this,NewManagedString("_ACTOR_SHADOWS_OFF"));void* args[]{keyword.Get()};
                 Call(Method(materialType,"EnableKeyword",1,false,{0x0e}),material.Get(),args);
@@ -2266,6 +2303,7 @@
                 }
             }
         }
+        if(rig.profile=="SCSP")BindVertexStreams(driver);
         void* on[]{&yes};
         if(wearMask){
             const auto wearer=Identify(actor);

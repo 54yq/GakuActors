@@ -104,14 +104,15 @@ void LimitGrip(GripDriver& g,GripChannels::Values& mix){
         mix[i+2]=mix[i%2]*fraction;
     }
 }
-std::optional<GripChannels::Mix> SampleGrip(GripDriver& g,std::optional<std::vector<void*>>& constraints){
+GripChannels::Discovery::Time nextGripDiscovery_{};
+std::optional<GripChannels::Mix> SampleGrip(GripDriver& g,const GripChannels::Discovery& discovery,
+                                          std::optional<std::vector<void*>>& constraints){
     if(g.links.empty()||!g.write||!g.type||!g.owner||!g.childOf||!fieldValue_)return std::nullopt;
     GripChannels::Mix raw{};
     try{
-        if(g.source&&!ReadGrip(g,handleTarget_(g.source),raw))ClearGripSource(g);
-        auto now=std::chrono::steady_clock::now();
-        if(!g.source&&now>=g.nextScan){
-            g.nextScan=now+std::chrono::milliseconds(250);
+        const bool lost=g.source&&!ReadGrip(g,handleTarget_(g.source),raw);
+        if(lost)ClearGripSource(g);
+        if(!g.source&&discovery.due(g.nextScan,lost)){
             if(!constraints)constraints=Objects(g.type);
             for(auto constraint:*constraints){
                 if(!GripAlive(g,constraint))continue;

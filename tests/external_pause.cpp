@@ -25,6 +25,23 @@ static motion::Api provider(){
     return api;
 }
 int main(){
+    using Gate=GakuActors::ExternalVisibility;
+    using Draw=Gate::Draw;
+    Gate gate;
+    std::array draws{Draw::Disabled,Draw::Forced,Draw::Disabled};
+    auto check=[&](bool diagnostic=false){
+        return gate.skip(draws.size(),diagnostic,[&](size_t i){return draws.at(i);});
+    };
+    assert(!gate.skip(0,false,[](size_t){return Draw::Disabled;}));
+    assert(check()&&check()&&gate.skips==2);
+    // Reveal just one draw or start an audit: solve on that same call.
+    draws.back()=Draw::Unmasked;assert(!check()&&gate.wakes==1);
+    draws.back()=Draw::Disabled;assert(check()&&!check(true));
+    assert(gate.wakes==2&&!gate.asleep&&check());
+    draws[1]=Draw::Unknown;assert(!check()&&!check()&&gate.wakes==3);
+    draws.fill(Draw::Forced);assert(!check());
+    draws.fill(Draw::Disabled);assert(check());
+    draws[0]=Draw::Unmasked;assert(!check()&&gate.wakes==4);
     auto api=provider();
     state.session=1;state.formationActive=state.available=1;state.playback=2;state.time=181.f;
     state.formationRevision=formation.revision=12;state.actorEpoch=formation.actorEpoch=7;

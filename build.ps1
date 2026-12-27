@@ -63,6 +63,10 @@ try {
         if($LASTEXITCODE -ne 0){throw 'External pause tests did not compile.'}
         & (Join-Path $OutputRoot 'external_pause.exe')
         if($LASTEXITCODE -ne 0){throw 'External pause tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/external_skirt_layers.cpp') "/Fo$OutputRoot/obj/external_skirt_layers.obj" "/Fe$OutputRoot/external_skirt_layers.exe"
+        if($LASTEXITCODE -ne 0){throw 'External skirt tests did not compile.'}
+        & (Join-Path $OutputRoot 'external_skirt_layers.exe')
+        if($LASTEXITCODE -ne 0){throw 'External skirt tests failed.'}
         & $compiler @common (Join-Path $repo 'tests/skirt_proxy.cpp') "/Fo$OutputRoot/obj/skirt_proxy.obj" "/Fe$OutputRoot/skirt_proxy.exe"
         if($LASTEXITCODE -ne 0){throw 'Skirt proxy tests did not compile.'}
         & (Join-Path $OutputRoot 'skirt_proxy.exe')

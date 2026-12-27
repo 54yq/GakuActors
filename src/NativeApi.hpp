@@ -27,6 +27,9 @@
 #include "ExternalFabric.hpp"
 #include "ExternalRenderPalette.hpp"
 #include "ExternalStrands.hpp"
+#ifdef GKMS_ACTORS_INTEGRATED
+#include "ExternalVertexStream.hpp"
+#endif
 #include "ExternalPanelFit.hpp"
 #include "NativeSkirtSkin.hpp"
 #include "ExternalHair.hpp"

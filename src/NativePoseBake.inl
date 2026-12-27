@@ -113,8 +113,7 @@ Json BakePose(int instance,int renderer,void* source,void* output,const void* ba
                         std::vector<RigPoint> offsets;
                         if(solve){
                             auto worker=solver;
-                            worker.lastField.clear();
-                            worker.lastBody.clear();
+                            worker.resetHistory();
                             for(auto k:worker.used)worker.skin.at(k)=skin.at(k);
                             worker.solve();
                             offsets=std::move(worker.offset);

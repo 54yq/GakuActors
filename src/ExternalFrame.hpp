@@ -4,6 +4,31 @@
 #include <cmath>
 
 namespace GakuActors {
+// A camera's frustum says nothing about another camera, reflections or a cut.
+// Only an explicit mask on every draw, with a disabled renderer as evidence
+// of the cast handoff, can suspend the private mesh work.
+struct ExternalVisibility {
+    enum class Draw { Unknown, Unmasked, Forced, Disabled };
+    bool asleep{};
+    uint64_t skips{},wakes{};
+    template<class Inspect>
+    bool skip(size_t count,bool diagnostic,Inspect inspect){
+        bool disabled=false;
+        if(!diagnostic)for(size_t i=0;i<count;++i){
+            const auto draw=inspect(i);
+            if(draw==Draw::Unknown||draw==Draw::Unmasked){
+                disabled=false;
+                break;
+            }
+            disabled|=draw==Draw::Disabled;
+        }
+        if(disabled)++skips;
+        else if(asleep)++wakes;
+        asleep=disabled;
+        return asleep;
+    }
+};
+
 // Compare the early observation with the final carrier, never interpolate either.
 struct ExternalFrame {
     using Matrix=std::array<float,16>;

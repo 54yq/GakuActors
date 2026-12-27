@@ -105,9 +105,40 @@ static void testNeckWedge(){
     other.triangles[6]=6;check(other,6);
 }
 
+static void testScleraWeights(){
+    const std::vector<std::string> bones={"Head","Eye_up_01_R","Eye_middle_01_R","Eye_bottom_R"};
+    ExternalPart part;
+    part.meshName="M_Head";
+    auto add=[&](float x,float y,int third,float height){
+        int base=int(part.vertices.size());
+        part.vertices.insert(part.vertices.end(),{{x,y,0},{x+.018f,y,0},{x,y+.01f,0}});
+        part.uv.insert(part.uv.end(),{{0,0},{.1f,0},{0,height}});
+        for(int bone:{0,1,third}){
+            part.skin.push_back(RigWeight{{1},{bone}});
+            part.triangles.push_back(base++);
+        }
+    };
+    auto check=[&](std::initializer_list<int> expected){
+        auto roles=EyeIslands(part,bones);
+        std::vector<int> want;
+        for(int role:expected)want.insert(want.end(),3,role);
+        if(roles!=want)throw std::runtime_error("Sclera or lash classification");
+    };
+    add(.02f,0,2,.08f);
+    check({});
+    add(-.04f,0,2,.08f);
+    add(.02f,.02f,2,.01f);
+    add(-.04f,.02f,2,.01f);
+    check({1,1,0,0});
+    add(.02f,.04f,3,.08f);
+    add(-.04f,.04f,3,.08f);
+    check({0,0,0,0,1,1});
+}
+
 int wmain(int argc,wchar_t** argv){
     if(argc<3)return 2;
     testNeckWedge();
+    testScleraWeights();
     ExternalPart probe;
     probe.neckSurface=true;
     probe.vertices={{0,-.025f,.015f},{0,-.001f,.015f},{0,.010f,.018f},{0,.010f,-.018f}};

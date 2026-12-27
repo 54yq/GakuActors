@@ -1,4 +1,8 @@
+#include "cloth_shape_metrics.hpp"
 #include "../src/ExternalCloth.hpp"
+#include "../src/ExternalJacketHem.hpp"
+#include "../src/ExternalStreamer.hpp"
+#include "../src/ExternalSwing.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -66,7 +70,502 @@ static void checkEdgeLimit(){
     }
 }
 
+static void checkWideSpans(){
+    for(float scale:{.5f,1.f,2.f}){
+        ExternalCloth c;c.scale=scale;
+        for(P v:{P{0,0,0},P{.12f,0,0},P{.06f,.03f,0},P{.06f,-.03f,0}}){
+            c.cloth.push_back({v,{}});
+            c.posed.push_back(c.mul(v,scale));
+        }
+        c.faces={{0,1,2},{1,0,3}};c.offset.resize(4);
+        auto& bend=c.skirtLayers.bend;
+        c.center[1]=.1f;bend.prepare(c);
+        check(bend.wide.empty(),"treated a fixed waist as a free hem");
+        c.center[1]=.4f;bend.prepare(c);
+        check(!bend.wide.empty(),"missed a wide skirt strip");
+        for(auto& p:c.offset)p={0,.08f*scale,.04f*scale};
+        auto moved=c.offset;bend.limitSpan(c);
+        check(c.offset==moved,"removed a rigid lift");
+        c.offset.assign(4,P{});c.offset[0][0]=-.11f*scale;
+        auto contact=c.offset[0];bend.limitSpan(c);
+        check(c.offset[0]==contact&&c.offset[2]==P{}&&c.offset[3]==P{},
+              "pulled the contact back or changed a short edge");
+        auto edge=c.sub(c.add(c.posed[0],c.offset[0]),c.add(c.posed[1],c.offset[1]));
+        float length=std::sqrt(c.dot(edge,edge))/scale;
+        check(length>.12f&&length<.15f,"excessive elongation across the long edge");
+    }
+}
+
+static void checkHinges(){
+    for(float scale:{.5f,1.f,2.f}){
+        ExternalCloth c;c.scale=scale;
+        for(P v:{P{0,0,0},P{.08f,0,0},P{.04f,.06f,0},P{.04f,-.06f,0},P{.25f,.25f,.04f}}){
+            c.cloth.push_back({v,{}});
+            c.posed.push_back(c.mul(v,scale));
+        }
+        c.faces={{0,1,2},{1,0,3}};
+        c.offset.resize(c.cloth.size());
+        auto& bend=c.skirtLayers.bend;
+        bend.prepare(c);
+        check(bend.hinges.size()==1,"open strip needs exactly one hinge");
+        auto rest=c.offset;
+        check(!bend.restore(c)&&c.offset==rest,"rest shape changed");
+        for(auto& p:c.offset)p={.08f*scale,.02f*scale,-.12f*scale};
+        auto translated=c.offset;
+        check(!bend.restore(c)&&c.offset==translated,"lifted as one piece");
+        c.offset[0][2]+=.06f*scale;c.offset[1][2]+=.06f*scale;
+        auto cosine=[&](){
+            auto at=[&](size_t j){return c.add(c.posed[j],c.offset[j]);};
+            auto axis=c.sub(at(1),at(0));
+            auto n=c.cross(axis,c.sub(at(2),at(0))),m=c.cross(c.sub(at(3),at(0)),axis);
+            return c.dot(c.unit(n),c.unit(m));
+        };
+        check(std::abs(cosine())<.001f,"bad right angle fixture");
+        check(bend.restore(c)&&cosine()>.82f,"right angle persisted");
+        check(c.offset[4]==translated[4],"unconnected panel moved");
+        check(!c.orient(),"folded the strip inside out");
+        // An edge-on corner still needs the skinned direction to
+        // restore its winding, when the pair is already back-folded.
+        c.offset.assign(c.offset.size(),P{});
+        c.posed[3]=c.mul({.04f,.005f,.005f},scale);
+        c.offset[3][2]=-.01f*scale;
+        check(cosine()<-.69f,"bad back-fold fixture");
+        check(bend.restore(c)&&cosine()>.7f,"failed to restore the reversed corner");
+
+        // With both faces oriented, forcing a back-folded reference
+        // through the seam instead launches the opposite vertex.
+        c.offset.assign(c.offset.size(),P{});
+        c.posed[3]=c.mul({.04f,.04f,.005f},scale);
+        c.offset[3][2]=-.045f*scale;
+        check(cosine()<-.69f,"bad oriented fold fixture");
+        check(bend.restore(c)&&cosine()>.8f&&c.offset[3][2]<0,"amplified a back-folded panel");
+        c.faces.push_back({0,1,4});bend.prepare(c);
+        check(bend.hinges.empty(),"non-manifold edge linked two layers");
+        c.faces.pop_back();
+        c.cloth[2].rest[2]=c.cloth[3].rest[2]=.06f;
+        bend.prepare(c);
+        check(bend.hinges.empty(),"flattened an authored pleat");
+    }
+}
+
+static void checkSeams(){
+    ExternalCloth c;
+    RigWeight w{},other{};w.weight[0]=other.weight[0]=1.f;other.index[0]=1;
+    c.cloth={{{0,0,0},w},{{0,1.e-8f,0},w},{{.01f,0,0},w},
+             {{.01f,1.e-8f,0},other},{{0,0,1.e-8f},w}};
+    c.parts.resize(1);
+    for(size_t j=0;j<c.cloth.size();++j)c.parts[0].links.emplace_back(j,j);
+    c.faces={{0,1,2},{1,2,3}};
+    ExternalSkirtBend::sew(c);
+    check(c.cloth.size()==4&&c.faces.size()==1,"welded a layer, weight change, or unconnected point");
+    auto& links=c.parts[0].links;
+    check(links.size()==5&&links[0].second==links[1].second&&links[0].second!=links[4].second,
+          "lost a render corner or closed an independent seam");
+    check(links[2].second!=links[3].second,"changed skinning across a seam");
+}
+
+static void checkThighBlend(){
+    // Simulate a leg crossing the fourth-strongest ring influence.
+    for(float t:{.039f,.041f}){
+        RigWeight w{};
+        for(int i=0;i<4;++i){w.index[i]=i+1;w.weight[i]=i==3?.04f:.32f;}
+        ExternalSwing::supportPanel(w,5,t);
+        float total=0,leg=0;
+        for(int i=0;i<4;++i){
+            total+=w.weight[i];
+            if(w.index[i]==5)leg+=w.weight[i];
+        }
+        check(std::abs(leg-t)<1.e-6f&&std::abs(total-1)<1.e-6f,"lost a small leg driver");
+        auto original=w;
+        ExternalSwing::supportPanel(w,5,t*.8f);
+        for(int i=0;i<4;++i)
+            check(w.index[i]==original.index[i]&&w.weight[i]==original.weight[i],"stacked leg drivers");
+    }
+    std::array<std::pair<float,int>,6> weights{{{.4f,1},{.3f,2},{.15f,3},{.08f,4},{.04f,5},{.03f,6}}};
+    ExternalSwing::retainLegs(weights,6,6,5);
+    check(weights[2].second==5&&weights[3].second==6&&weights[2].first==.04f&&
+          weights[3].first==.03f&&std::abs(weights[0].first+weights[1].first-.93f)<1.e-6f,
+          "lost support on a panel spanning two legs");
+}
+
+static void checkNarrowFace(){
+    ExternalCloth c;c.scale=1;
+    for(P v:{P{0,0,0},P{.02f,0,0},P{0,.0000002f,0},P{0,.04f,0},P{0,-.04f,0}})
+        c.cloth.push_back({v,{}});
+    for(auto& p:c.cloth)c.posed.push_back(p.rest);
+    c.offset.resize(c.posed.size());
+    c.faces={{0,1,3},{1,0,4}};
+    c.skirtLayers.bend.prepare(c);
+    c.faces={{0,1,2}};
+    check(!c.orient(),"changed a narrow face at rest");
+    // Translation alone leaves the local signed area unchanged. The seam
+    // can still invert when transformed out to a distant stage origin.
+    for(auto& d:c.offset)d={.001f,0,0};
+    check(c.orient(),"missed a displaced seam with full relative area");
+    check(c.offset[2][1]-c.offset[0][1]>.000010f,"insufficient displaced seam clearance");
+    std::fill(c.offset.begin(),c.offset.end(),P{});
+    c.offset[2][1]=-.00000015f;
+    check(c.orient(),"missed a nearly collapsed triangle before skinning");
+    auto at=[&](size_t j){return c.add(c.posed[j],c.offset[j]);};
+    auto n=c.cross(c.sub(at(1),at(0)),c.sub(at(2),at(0)));
+    check(n[2]>.000010f*.02f,"too little winding margin after inverse skinning");
+}
+
+static void checkLongPanels(){
+    const RigMatrix identity{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    RigPlan plan;
+    plan.targets={"Hips","LeftUpLeg","RightUpLeg"};
+    plan.bones.resize(3);
+    for(auto& b:plan.bones){b.bind=identity;b.bind[13]=-1;}
+    plan.bones[1].bind[12]=.075f;
+    plan.bones[2].bind[12]=-.075f;
+    ExternalRig rig;
+    rig.parts.resize(1);auto& part=rig.parts.front();
+    part.vertices={{.06f,.41f,.12f},{.06f,.32f,.12f},{.11f,.32f,.12f},
+                   {.06f,.3f,.12f},{-.07f,.87f,0},{-.07f,.31f,0}};
+    part.skin.resize(6);
+    for(int i=0;i<6;++i){
+        part.skin[i].weight[0]=1;
+        part.skin[i].index[0]=i<4?0:1;
+        if(i<3)plan.panels.insert(part.vertices[i]);
+    }
+    part.triangles={0,1,2};
+    for(auto profile:{"SCSP","MLTD","PMX"}){
+        rig.profile=profile;ExternalCloth c;c.prepare(rig,plan);
+        check(c.legs.size()==1,"extended the body collider below the leg band");
+        if(rig.profile=="PMX"){
+            check(c.cloth.size()==1&&c.faces.empty(),"changed PMX panel selection");continue;
+        }
+        check(c.cloth.size()==3&&c.faces.size()==1&&c.parts[0].links.size()==3,
+              "cut the hem or collected an unrelated vertex");
+    }
+}
+static void checkSideReach(){
+    auto weight=[](const char* profile,float z,bool fixed=false){
+        TargetRig t;
+        for(auto name:{"Hips","Head","Spine2"})t[name]={};
+        std::map<std::string,P> pivots{{"Hips",{0,.92f,0}},{"Head",{0,1.346f,-.016f}},
+            {"LeftArm",{-.14f,1.24f,0}}};
+        RigPlan plan;std::map<std::string,int> ids;
+        ExternalSwing swing(t,pivots,plan,ids,profile,false);
+        RigWeight w{};w.index[0]=ids.at("Head");w.weight[0]=1;
+        swing.fit({.28f,.93f,z},w,fixed);
+        float mass=0;
+        for(int i=0;i<4;++i)if(w.index[i]==ids.at("Spine2"))mass+=w.weight[i];
+        return mass;
+    };
+    float a=weight("MLTD",-.052f),b=weight("MLTD",-.032f);
+    check(a>.65f&&a<.9f&&std::abs(a-b)<.07f,"split a side lock at the rear support plane");
+    check(weight("MLTD",-.052f,true)==0&&weight("MLTD",.16f)==0,"changed fixed or forward hair");
+    check(weight("PMX",-.032f)<.25f,"changed PMX hair support");
+}
+
+static void checkJacket(){
+    std::map<std::string,P> pivots{{"Hips",{0,1,0}}};
+    ExternalJacketHem hem;
+    check(!hem.prepare(pivots),"bound a missing jacket");
+    int n=0;
+    for(auto side:{"Left","Right"}){
+        for(auto sector:{"Front","FrontSide","BackSide","Back"}){
+            float a=(.5f+n%4)*.78539816f*(n<4?-1.f:1.f);
+            pivots[std::string(side)+sector+"Jacket1_S"]={.14f*std::sin(a),.9f,.14f*std::cos(a)};
+            ++n;
+        }
+    }
+    check(hem.prepare(pivots),"missed a complete fallback ring");
+    n=0;for(auto& x:hem.ring)x.id=++n;
+    auto weights=[&](P v){
+        std::array<float,9> out{};
+        hem.distribute(v,1.f,[&](int i,float u){out.at(i)+=u;});
+        float sum=0;int terms=0;
+        for(auto x:out){check(x>=0,"negative hem weight");sum+=x;terms+=x>0;}
+        check(std::abs(sum-1)<1.e-5f&&terms<=4,"invalid four-bone blend");
+        return out;
+    };
+    auto a=weights({-.00001f,.80f,-.20f}),b=weights({.00001f,.80f,-.20f});
+    for(int i=0;i<9;++i)check(std::abs(a[i]-b[i])<.001f,"jacket rear seam split");
+    check(a[0]>.05f&&a[0]<.8f,"locked skirt to a single driver");
+    check(weights({0,1.10f,.20f})[0]>.9999f,"moved the belt");
+    // Limit the lever, not the distance the entire cloth can travel.
+    for(float radius:{.2f,.32f,.48f}){
+        float swing=1-weights({radius,.80f,0})[0];
+        float arm=swing*std::hypot(radius,.20f);
+        check(arm>.10f&&arm<.16f,"a long hem magnified jacket rotation or lost its swing");
+    }
+    pivots.erase("LeftFrontJacket1_S");pivots.erase("RightFrontJacket1_S");
+    check(!hem.prepare(pivots),"bridged a hole in the front anchors");
+    ExternalRig rig;rig.profile="SCSP";
+    rig.bones={"Bow_L_A","Bow_L_B"};rig.parents={"Hips","Bow_L_A"};
+    rig.origins={P{-.12f,1,-.09f},P{-.06f,.56f,-.1f}};
+    pivots["LeftBackCloth1_S"]={-.12f,1,-.09f};
+    std::map<std::string,size_t> source{{rig.bones[0],0},{rig.bones[1],1}};
+    auto pick=[&](size_t i){return WaistOrnamentBinding(rig,i,source,pivots,[](P p){return p;});};
+    check(pick(0)=="Hips"&&pick(1)=="LeftBackCloth1_S","belt bow became a thigh collider");
+    rig.parents[0]="LeftUpLeg";check(pick(1).empty(),"rebound an authored thigh bow");
+    rig.parents[0]="Hips";rig.profile="PMX";check(pick(1).empty(),"overrode a PMX binding");
+}
+
+static void checkTwist(){
+    using A=LimbAttachments;
+    std::map<std::string,RigPoint> target{{"LeftUpLeg",{}},{"LeftUpLeg_Roll_H",{}},{"RightUpLeg",{}}};
+    check(A::twist("MOMO_MD_L__twist_x50","MOMO_L","LeftUpLeg",target)=="LeftUpLeg_Roll_H",
+          "mid-thigh twist followed the shin");
+    check(A::twist("MOMO_RT_L__twist_x0","MOMO_L","LeftUpLeg",target)=="LeftUpLeg",
+          "root twist followed a roll driver");
+    check(A::twist("MOMO_MD_R__twist_x50","MOMO_R","RightUpLeg",target)=="RightUpLeg",
+          "missing roll driver lost the thigh");
+    for(const std::string name:{"MOMO_MD_R__twist_x50","MOMO_MD_L__rot_x50","OTHER_MD_L__twist_x50"})
+        check(A::twist(name,"MOMO_L","LeftUpLeg",target).empty(),"borrowed an unrelated twist");
+}
+
+static void checkCoveredWrist(){
+    for(std::string side:{"Left","Right"}){
+        const float dir=side=="Left"?-1.f:1.f;
+        const std::string hand=side+"Hand",arm=side+"ForeArm";
+        ExternalRig rig;
+        rig.profile="UMA";
+        rig.bones={hand,hand+"Middle1",hand+"Middle3","Cuff","Trim","Pin"};
+        rig.parents={arm,hand,hand+"Middle1",arm,"Cuff",arm};
+        rig.origins={{0,0,0},{dir*.06f,0,0},{dir*.12f,0,0},{dir*.04f,0,0},{dir*.2f,0,0},{dir*.05f,0,0}};
+        auto& part=rig.parts.emplace_back();
+        part.vertices={{dir*.04f,.04f,.03f},{dir*.05f,-.04f,-.03f},{dir*.14f,0,0}};
+        part.skin.assign(3,RigWeight{{1},{3}});
+        std::map<std::string,size_t> index;
+        for(size_t i=0;i<rig.bones.size();++i)index.emplace(rig.bones[i],i);
+        std::map<std::string,P> target{{hand,{}},{arm,{}}};
+        const std::map<std::string,std::string> swing;
+        auto role=[](const std::string& name){return name;};
+        std::vector<size_t> usage{0,0,0,3,1,1};
+        auto pick=[&](size_t i,const std::string& fallback){
+            LimbAttachments rules(rig,index,target,role,usage);
+            return rules.anchor(rig,i,index,target,role,swing,fallback);
+        };
+        check(pick(3,hand).empty()&&pick(4,hand).empty(),"covered hand lost its wrist driver");
+        check(pick(5,hand)==arm,"unrelated forearm trim also moved to wrist");
+        check(pick(3,side=="Left"?"RightHand":"LeftHand")==arm,"opposite hand accepted");
+        usage[0]=1;
+        check(pick(3,hand)==arm,"weighted hand promoted a sleeve");
+        usage[0]=0;usage[2]=1;
+        check(pick(4,hand)==arm,"weighted digit promoted a sleeve");
+        usage[2]=0;
+        part.vertices[2][0]=dir*.1f;
+        check(pick(3,hand)==arm,"short sleeve promoted to hand");
+        part.vertices[2][0]=dir*.14f;
+        part.vertices[1][2]=.03f;
+        check(pick(3,hand)==arm,"one-sided decoration promoted to hand");
+    }
+}
+
+static void checkLimbAttachments(){
+    checkTwist();
+    ExternalRig rig;
+    rig.profile="SCSP";
+    rig.bones={"Cord","Pendant","Mid","RightLeg","ArmTrim","Sleeve","Loop","Loop"};
+    rig.parents={"RightUpLeg","Cord","RightUpLeg","Mid","Twist","ArmTrim","RightLeg","LeftLeg"};
+    std::map<std::string,size_t> index;
+    for(size_t i=0;i<rig.bones.size();++i)index.try_emplace(rig.bones[i],i);
+    std::map<std::string,P> target;
+    for(auto n:{"RightUpLeg","RightLeg","LeftLeg","LeftArm","LeftArm_Roll_H","LeftForeArm","LeftHand","Head"})
+        target[n]={};
+    auto role=[](const std::string& name){return name=="Twist"?"LeftArm_Roll_H":name;};
+    std::map<std::string,std::string> swing;
+    LimbAttachments rules(rig,index,target,role);
+    auto pick=[&](size_t i,const std::string& fallback="RightLeg"){
+        return rules.anchor(rig,i,index,target,role,swing,fallback);
+    };
+    check(pick(0)=="RightUpLeg"&&pick(1)=="RightUpLeg","pendant crossed the knee");
+    check(pick(1,"RightUpLeg").empty(),"same limb fallback was altered");
+    check(pick(2).empty(),"intermediate joint on limb collapsed");
+    check(pick(4,"LeftForeArm")=="LeftArm"&&pick(5,"Head")=="LeftArm","bow left its upper arm");
+    check(pick(6,"LeftLeg").empty()&&pick(7).empty(),"ambiguous parent");
+    rig.bones[0]="Knee__rot_Shin__z50";
+    check(pick(0).empty(),"joint rotation helper treated as a pendant");
+    rig.bones[0]="Thigh__twist_x50";
+    check(pick(0).empty(),"joint twist helper treated as a pendant");
+    rig.bones[0]="Cord";
+    rig.parents[0]="RightLeg";
+    check(pick(1,"RightFoot")=="RightLeg","trim crossed the ankle");
+    swing["Cord"]="RightLegRibbon_S";
+    check(pick(1,"RightFoot").empty(),"simulated trim rebound");
+    rig.parents[4]="LeftHand";
+    check(pick(5,"LeftForeArm").empty(),"hand child redirected");
+    rig.parents[4]="Sleeve";
+    check(pick(5,"Head").empty(),"parent cycle was accepted");
+    rig.profile="PMX";
+    check(pick(0,"RightFoot").empty(),"PMX mount changed");
+}
+
+static void checkCollar(){
+    ExternalRig rig;rig.profile="SCSP";
+    rig.bones={"Root","Side","Tassel","Tip"};
+    rig.parents={"","Root","Side","Tassel"};
+    rig.origins={{0,1.35f,0},{.10f,1.32f,0},{.11f,1.20f,0},{.11f,1.10f,0}};
+    std::map<std::string,size_t> index{{"Root",0},{"Side",1},{"Tassel",2},{"Tip",3}};
+    std::map<std::string,P> target{{"Head",{0,1.32f,0}},{"Neck",{0,1.26f,0}},
+        {"LeftArm",{-.12f,1.20f,0}},{"RightForeArm",{.3f,1.19f,0}}};
+    auto role=[](const std::string& key){return key=="Elbow_R"?"RightForeArm":key;};
+    auto fit=[](P p){return p;};
+    auto bind=[&](size_t i){return DetachedCollarBinding(rig,i,index,target,role,fit);};
+    check(bind(2)=="Neck"&&bind(3)=="Neck","head accessory stretched towards an arm");
+    rig.parents[1]="Elbow_R";
+    check(bind(2).empty(),"sleeve attached to an unrelated neck");
+    LimbAttachments limb(rig,index,target,role);
+    check(limb.anchor(rig,3,index,target,role,std::set<std::string>{},"Spine2")=="RightForeArm",
+          "cuff ribbon followed chest instead of source elbow");
+    rig.parents[1]="Root";rig.origins[0][1]=.91f;
+    check(bind(2).empty(),"waist accessory attached to neck");
+    rig.origins[0][1]=1.35f;rig.profile="PMX";
+    check(bind(2).empty(),"PMX accessory driver changed");
+}
+
+static void checkAccessoryChains(){
+    checkCollar();
+    ExternalRig rig;
+    rig.profile="SCSP";
+    rig.bones={"Mount","Cord","Pendant"};
+    rig.parents={"Spine2","Mount","Cord"};
+    rig.origins={{.04f,1.18f,-.06f},{.08f,.84f,-.21f},{.13f,.58f,-.33f}};
+    std::map<std::string,size_t> index{{"Mount",0},{"Cord",1},{"Pendant",2}};
+    std::map<std::string,P> target{{"Spine2",{0,1.15f,0}},{"Hips",{0,.92f,0}},{"RightUpLeg",{.07f,.85f,0}}};
+    auto role=[](const std::string& name){return name;};
+    auto fit=[](P p){return p;};
+    auto chest=[&](){return TorsoDecorationBinding(rig,2,index,target,role);};
+    auto belt=[&](){return DetachedWaistBinding(rig,2,index,target,role,fit);};
+    check(chest()=="Spine2"&&belt().empty(),"back ornament became a leg collider");
+    rig.parents[0]="RightUpLeg";
+    check(chest().empty()&&belt().empty(),"authored leg chain rebound");
+    rig.parents[0]="";
+    check(belt().empty(),"unparented shoulder item attached to belt");
+    rig.origins[0]={.01f,.915f,-.06f};
+    check(belt()=="Hips","separate belt armature lost its root");
+    rig.profile="PMX";
+    check(belt().empty(),"PMX attachment overridden");
+    rig.parents[0]="Spine2";
+    check(chest().empty(),"PMX back attachment overridden");
+    rig.profile="SCSP";rig.parents={"Hips","Streamer_L_A0","Streamer_L_A1"};
+    rig.bones={"Streamer_L_A0","Streamer_L_A1","End"};
+    index={{"Streamer_L_A0",0},{"Streamer_L_A1",1}};
+    check(WaistStreamerBinding(rig,2,index,target,fit)=="Hips","weighted tip lost the waist chain");
+    check(ExternalPanelName("skart_l_a1",true)&&!ExternalPanelName("skart_l_a1",false)&&
+          !ExternalPanelName("skate",true),"panel aliases");
+}
+
+static void checkRadiusAndLining(){
+    ExternalCloth c;c.scale=1;
+    RigMatrix bind{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    for(P p:{P{0,-.22f,0},P{.08f,-.22f,0},P{.04f,-.16f,0},P{.04f,-.28f,0},
+             P{.04f,-.16f,.002f},P{.42f,-.15f,0}}){
+        c.posed.push_back(p);c.cloth.push_back({p,{}});
+        c.blend.push_back(bind);c.offset.push_back({0,0,.37f});
+    }
+    c.faces={{0,1,2},{1,0,3}};
+    c.layers.push_back({2,4,{0,0,1}});
+    c.skirtLayers.bend.prepare(c);
+    auto base=c.offset;
+    c.foldAfterLimit();
+    check(c.offset==base,"changed an admissible pose");
+    c.offset[2][2]=.401f;
+    c.foldAfterLimit();
+    check(c.offset[4][2]+.00201f>=c.offset[2][2],"cap left the lining outside");
+    check(c.limited>0&&!c.orient(),"bounded contact inverted the panel");
+    check(c.offset.back()==base.back(),"unconnected belt moved");
+    for(auto d:c.offset)check(c.dot(d,d)<=.38001f*.38001f,"displacement limit exceeded");
+}
+
+static void checkSkirtSupport(){
+    using C=ExternalCloth;
+    constexpr int B=C::B,N=C::N;
+    ExternalSkirtEnvelope<B,N> envelope;
+    C c;
+    unsigned seed=337;
+    auto random=[&](){seed=seed*1664525u+1013904223u;return float(seed>>8)/16777216.f;};
+    auto point=[&]()->P{return {random()-.5f,random()-.5f,random()-.5f};};
+    // Include missing rings, endpoints at integer heights, ties and rows
+    // that round outwards at the last representable interpolation weight.
+    for(int pose=0;pose<12;++pose){
+        for(auto& r:c.hull){
+            r.valid=random()>.12f;
+            for(auto& v:r.support)v=r.valid?.01f+.33f*random():-1.e6f;
+        }
+        for(auto& normal:c.normals)normal=C::unit(point());
+        envelope.prepare(c.hull);
+#if defined(_M_X64) || defined(__SSE2__)
+        ExternalSkirtSupport<N> batch(c.normals);
+#endif
+        for(int test=0;test<192;++test){
+            float lo=random()*(B-1),hi=std::min(float(B-1),lo+random()*10.f);
+            if(test%4==0)lo=std::floor(lo);
+            if(test%5==0)hi=lo;
+            if(test%11==0)hi=std::ceil(hi);
+            bool local=test%2!=0;
+            float margin=local?.008f:.004f,scale=.55f+random();
+            P p[]={point(),point(),point()};
+            if(test%7==0)for(auto& v:p)v={};
+            P radial=C::unit(point());
+            int axis=-1,clear=-1;
+            float best=1.e6f,plane=0,sum=0;P gradient{};
+            for(int k=0;k<N;++k){
+                auto end=[&](float t){
+                    int u=int(t),v=std::min(u+1,B-1);
+                    float a=c.hull[u].support[k],b=c.hull[v].support[k];
+                    if(!c.hull[u].valid||!c.hull[v].valid)return std::max(a,b);
+                    float y=a+(t-u)*(b-a);
+                    return local?y+.20f*(std::max(a,b)-y):y;
+                };
+                float h=std::max(end(lo),end(hi));
+                for(int j=int(lo)+1;j<hi;++j)h=std::max(h,c.hull[j].support[k]);
+                check(!envelope.clear(int(lo),int(hi),k,std::nextafter(h,-INFINITY)),"culled a possible contact");
+                if(clear>=0)continue;
+                auto n=c.normals[k];float bound=h+margin*scale;
+                float gap=bound-std::min({C::dot(p[0],n),C::dot(p[1],n),C::dot(p[2],n)});
+                if(gap<=0){clear=k;axis=-1;continue;}
+                float align=C::dot(radial,C::directions()[k]);
+                if(align<.1f)continue;
+                float cost=gap/(.4f+.6f*align);
+                if(cost<best){best=cost;axis=k;plane=bound;}
+                if(!local){
+                    float w=align/(.005f*scale+cost);w*=w;w*=w;
+                    gradient=C::add(gradient,C::mul(n,w));sum+=w;
+                }
+            }
+#if defined(_M_X64) || defined(__SSE2__)
+            auto hit=local?batch.scan<true>(c.hull,lo,hi,p,radial,C::directions(),margin,scale)
+                          :batch.scan<false>(c.hull,lo,hi,p,radial,C::directions(),margin,scale);
+            check(hit.axis==axis&&hit.clear==clear,"changed first separation or closest plane");
+            if(axis>=0)check(hit.plane==plane&&hit.gradient==gradient&&hit.sum==sum,"changed contact displacement");
+#endif
+        }
+    }
+}
+
+static void checkShapeMetrics(){
+    using namespace ClothTest;
+    Points flat{{0,0,0},{.05f,0,0},{0,.04f,0},{0,-.04f,0}};
+    std::vector<Face> panels{{0,1,2},{1,0,3}};
+    Shape sheet(flat,panels);
+    auto kink=flat;kink[3]={0,0,.04f};
+    auto bend=sheet.measure(flat,kink);
+    check(sheet.hinges.size()==1&&bend.created==1&&bend.sharp==1,"missed a right angle");
+    check(sheet.measure(kink,flat).removed==1,"missed a recovered edge");
+    check(Shape(kink,panels).hinges.empty(),"counted an authored pleat");
+    auto inverted=flat;inverted[3][1]=.04f;
+    check(sheet.measure(flat,inverted).flips==1,"missed an inverted triangle");
+    auto tiny=flat;tiny[1][0]=.001f;
+    check(Shape(tiny,panels).hinges.empty(),"included a short edge");
+    auto invalid=flat;invalid[1][1]=NAN;
+    bool rejected=false;
+    try{sheet.measure(flat,invalid);}catch(const std::invalid_argument&){rejected=true;}
+    check(rejected,"invalid vertices counted as a clean measurement");
+    Triangle plane{flat[0],flat[1],flat[2]};
+    Triangle leg{{{.01f,.01f,-.05f},{.01f,.01f,.05f},{.02f,.01f,.05f}}};
+    check(intersects(plane,leg)&&!intersects(plane,plane),"contact sample mismatch");
+}
+
 int main(){
+    checkShapeMetrics();
+    checkSkirtSupport();checkThighBlend();checkNarrowFace();
+    checkCoveredWrist();checkLimbAttachments();checkAccessoryChains();checkRadiusAndLining();
+    checkWideSpans();checkHinges();checkSeams();checkJacket();checkLongPanels();checkSideReach();
     checkEdgeLimit();
     Dress d;
     auto& c=d.cloth;auto& solver=c.skirtLayers;
@@ -93,8 +592,10 @@ int main(){
     check(Dress(.18f,true).cloth.skirtLayers.pairs.empty(),"treated a lining as a tier");
     check(Dress(.15f).cloth.skirtLayers.pairs.empty(),"reversed authored layer order");
     check(Dress(.1655f).cloth.skirtLayers.pairs.empty(),"paired nearly coincident shells");
+    d.rig.profile="UMA";solver.prepare(d.rig,c);
+    check(!solver.pairs.empty(),"limited geometry-based tiers to one source");
     d.rig.profile="PMX";solver.prepare(d.rig,c);
-    check(solver.pairs.empty()&&!solver.repair(c),"modified another rig profile");
+    check(solver.pairs.empty()&&solver.bend.wide.empty()&&!solver.repair(c),"modified another rig profile");
     d.rig.profile="SCSP";d.rig.parts[0].uv.clear();solver.prepare(d.rig,c);
     check(solver.pairs.empty(),"guessed layer order without UV charts");
     std::cout<<"external skirt layer checks passed\n";

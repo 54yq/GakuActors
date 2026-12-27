@@ -911,29 +911,38 @@ fn external_cards() {
     state.act(&ui,"external","");
     ui.show().unwrap();
     assert_eq!(ui.get_page(),5);
-    let cards=ui.get_external_models();
-    assert_eq!(cards.row_count(),ui.get_ext_total().min(8) as usize);
-    for j in 0..4 {
-        let e=cards.row_data(j).unwrap();
-        assert!(e.body_ready && e.body.size().width>0 && e.head.size().width>0);
-    }
+    // The list shows all outfits of the selected person, independent of page size.
+    let check_group = || {
+        let person=ui.get_ext_people().row_data(ui.get_ext_person_index() as usize).unwrap();
+        let cards=ui.get_external_models();
+        assert!(person.selected && person.body_count>0);
+        assert_eq!(person.label,ui.get_ext_person_name());
+        assert_eq!(person.body_count,ui.get_ext_total());
+        assert_eq!(cards.row_count(),person.body_count as usize);
+        let card=cards.row_data(ui.get_ext_index() as usize).unwrap();
+        assert!(card.selected && card.body_ready && card.body.size().width>0 && card.head.size().width>0);
+        card
+    };
+    check_group();
     let out=std::env::var_os("GAKUACTORS_VISUAL_OUTPUT").map(PathBuf::from);
     capture(&window,out.as_deref(),"external",&SIZES,None);
-    if ui.get_ext_total()>8 {
-        state.act(&ui,"ext-page","8");
-        assert_eq!(ui.get_ext_start(),8);
-        state.act(&ui,"ext-page","-8");
-    }
     for (i,title) in ["闪耀色彩","百万现场","灰姑娘女孩","赛马娘"].iter().enumerate(){
         ui.set_ext_group(i as i32+1);state.act(&ui,"ext-filter","");
-        assert_eq!(ui.get_external_models().row_data(0).unwrap().tags.as_str(),*title);
+        assert_eq!(check_group().tags.as_str(),*title);
     }
     state.act(&ui,"ext-mode","pmx");
     capture(&window,out.as_deref(),"external-pmx",&SIZES,None);
     if std::env::var_os("ACTORS_TEST_LIBRARY").is_some(){assert!(ui.get_ext_total()>0);}
     state.act(&ui,"ext-mode","fbx");
     ui.set_ext_query("甜花".into());state.act(&ui,"ext-filter","");
-    assert_eq!(ui.get_external_models().row_data(0).unwrap().label.as_str(),"大崎甜花");
+    let card=check_group();
+    assert_eq!(ui.get_ext_person_name().as_str(),"大崎甜花");
+    let path=super::external::folder().join(format!("{}.json",card.key));
+    let manifest:Value=serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest["name"],ui.get_ext_person_name().as_str());
+    let costume=manifest["costume"].as_str().unwrap().trim();
+    assert!(!costume.is_empty());
+    assert_eq!(card.label.as_str(),costume);
 }
 
 #[test]

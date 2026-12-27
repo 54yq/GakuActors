@@ -59,6 +59,7 @@ struct State {
     GakuDesktopUiService desktop{};GakuDesktopWindowService window{};GakuHotkeyService hotkeys{};
     GakuHookService hooks{};GakuMainThreadService mainThread{};StageLoadHook stageHook;PreLiveLoadHook preLiveHook;
     GakuPathsV1 paths{};NativeApi native;PresetStore store;ActorUi ui;UiSnapshot snapshot;FreeCamera freeCamera;pmx_preview::PmxPreviewManager pmx;int pmxScene{};
+    SnapshotStorage tickStorage;
     DesktopListener desktopListener,musicListener;
     std::filesystem::path gripAudit;
     std::chrono::steady_clock::time_point gripPoll{},gripDeadline{};
@@ -570,6 +571,9 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     Query(s,GAKU_SERVICE_DESKTOP_UI,s.desktop);Query(s,GAKU_SERVICE_DESKTOP_WINDOW,s.window);
     Query(s,GAKU_SERVICE_HOTKEYS,s.hotkeys);Query(s,GAKU_SERVICE_PATHS,s.paths);
     Query(s,GAKU_SERVICE_HOOKS,s.hooks);Query(s,GAKU_SERVICE_MAIN_THREAD,s.mainThread);
+#ifdef GKMS_ACTORS_INTEGRATED
+    VertexStream::hooks=s.hooks;
+#endif
     s.stageHook.Configure(&s.native,&s.gate,s.hooks,s.mainThread);
     s.preLiveHook.Configure(&s.native,s.hooks,s.mainThread);
     s.freeCamera.Configure(&s.native,s.hooks,s.mainThread);
@@ -727,7 +731,7 @@ static void TickImpl(void* context,float) {
         commands.swap(s.commands);
     }
     UiSnapshot next;
-    {std::lock_guard<std::mutex> lock(s.mutex);next=s.snapshot;}
+    {std::lock_guard<std::mutex> lock(s.mutex);next=s.tickStorage.copy(s.snapshot);}
     if(!s.ready.load(std::memory_order_acquire)) {
         // Storage is independent of IL2CPP. Never defer scene commands to a later scene.
         for(const auto& command:commands) {
@@ -743,7 +747,7 @@ static void TickImpl(void* context,float) {
         next.runtime=false;next.admitted=false;next.freeCameraCanEnable=false;next.activeSceneName.clear();next.presets=s.store.presets;
         next.storeNotice=s.store.notice;next.writable=s.store.Writable();
         std::lock_guard<std::mutex> lock(s.mutex);
-        s.panelCameraProcessing=false;s.snapshot=std::move(next);return;
+        s.panelCameraProcessing=false;s.tickStorage.publish(s.snapshot,std::move(next));return;
     }
     next.runtime=true;
     const auto now=std::chrono::steady_clock::now();
@@ -761,7 +765,7 @@ static void TickImpl(void* context,float) {
             next.pmxAttachments.push_back({item.instance,item.scene,item.path,item.format,item.state,item.error,item.vertexCount,item.frameCount,item.currentFrame,item.elapsed,item.paused});
         }
         std::lock_guard<std::mutex> lock(s.mutex);
-        s.panelCameraProcessing=false;s.snapshot=std::move(next);
+        s.panelCameraProcessing=false;s.tickStorage.publish(s.snapshot,std::move(next));
     };
     try {
         // Ordinary startup still performs no scene enumeration. Stage can
@@ -1665,6 +1669,9 @@ static void ShutdownImpl(void* context) {
     s.stageHook.Shutdown();
     if(s.photoHandoff&&s.handoff.request)s.handoff.request(0);
     s.preLiveHook.Shutdown();
+#ifdef GKMS_ACTORS_INTEGRATED
+    VertexStream::shutdown();
+#endif
     if(setupTarget&&s.hooks.release&&s.hooks.release(s.hooks.context,setupTarget)==GAKU_OK)setupTarget=nullptr;
     for(auto& target:uniformTargets)if(target&&s.hooks.release&&s.hooks.release(s.hooks.context,target)==GAKU_OK)
         target=nullptr;
@@ -1684,6 +1691,7 @@ static void RuntimeReady(void* context) noexcept {
 static void Tick(void* context,float delta) noexcept {
     try{
 #ifdef GKMS_ACTORS_INTEGRATED
+        VertexStream::Writes::boundary();
         if(state.cameraCoreActivated&&state.cameraCore.onTick)state.cameraCore.onTick(state.cameraCoreState,delta);
 #endif
         TickImpl(context,delta);

@@ -20,6 +20,7 @@ class ExternalSwing {
     int hips,head,chest;
     float waist,scalp,shoulder,back,halfWidth;
     bool supportBack=false;
+    bool continuousSupport=false;
     std::map<int,RigPoint> hairPivots;
     static float smooth(float v){v=unit(v);return v*v*(3.f-2.f*v);}
     int bind(const std::string& name){
@@ -29,6 +30,39 @@ class ExternalSwing {
     }
     static float unit(float v){return std::clamp(v,0.f,1.f);}
 public:
+    // A tiny change of angle can exchange the fourth ring bone and the
+    // thigh. Keep the leg share continuous, reduce only the other drivers.
+    static constexpr float panelSupport=.22f;
+    static void retainLegs(auto& out,int count,int left,int right){
+        if(count<=4)return; // descending positive weights
+        int n=0;
+        for(int i=0;i<count;++i)if(out[i].second==left||out[i].second==right){
+            std::rotate(out.begin()+n,out.begin()+i,out.begin()+i+1);
+            ++n;
+        }
+        if(!n)return; // Each driver occurs at most once.
+        float fixed=0,ring=0;
+        for(int i=0;i<n;++i)fixed+=out[i].first;
+        for(int i=n;i<4;++i)ring+=out[i].first;
+        if(ring>0&&fixed<1)
+            for(int i=n;i<4;++i)out[i].first*=(1-fixed)/ring;
+        std::sort(out.begin(),out.begin()+4,std::greater<>());
+    }
+    static void supportPanel(RigWeight& w,int bone,float amount){
+        float current=0;
+        for(int i=0;i<4;++i)if(w.index[i]==bone)current+=w.weight[i];
+        if(!(current<amount&&amount<1.f))return;
+        // Support is a target, not an extra layer over the ring fit.
+        float share=(1-amount)/(1-current);
+        std::array<std::pair<float,int>,5> slots{};
+        int count=1;
+        slots[0]={amount,bone};
+        for(int i=0;i<4;++i)if(w.weight[i]>0&&w.index[i]!=bone)
+            slots[count++]={w.weight[i]*share,w.index[i]};
+        std::sort(slots.begin(),slots.begin()+count,std::greater<>());
+        retainLegs(slots,count,bone,bone);
+        for(int i=0;i<4;++i){w.index[i]=slots[i].second;w.weight[i]=slots[i].first;}
+    }
     ExternalSwing(const TargetRig& t,const std::map<std::string,RigPoint>& pivots,
                   RigPlan& p,std::map<std::string,int>& ids,const std::string& profile,bool needSkirt)
         :target(t),plan(p),indices(ids){
@@ -64,6 +98,7 @@ public:
             for(auto& [name,id]:ids)if(name.starts_with(side+"Arm")&&name.ends_with("Ribbon1_S"))
                 sleeves[id]=bind(t.count(roll)?roll:side+"Arm");
         }
+        continuousSupport=profile!="PMX";
         if(!needSkirt)return;
         for(std::string side:{"Left","Right"})
             legs.push_back({pivots.at(side+"UpLeg"),pivots.at(side+"Leg"),bind(side+"UpLeg")});
@@ -123,6 +158,12 @@ public:
                 float lateral=std::abs(v[0])/scale;
                 float reach=smooth((lateral-.075f)/.105f)*smooth((hang+.103f)/.160f)
                             *smooth((rear-.004f)/.038f);
+                // A long side lock can straddle the front/back boundary.
+                // Widen the transition only well below and outside the shoulder.
+                if(continuousSupport&&!fixedHair){
+                    float side=smooth((lateral-.145f)/.12f)*smooth((hang-.07f)/.195f);
+                    reach=std::max(reach,side*smooth((rear+.15f)/.17f));
+                }
                 float support=std::max((.68f+.12f*smooth(hang/.19f))*follow,.77f*reach);
                 // Forward locks rotate through the chest when only Head follows
                 // a bow. Fade at the arm line so raised arms can pass outside.
@@ -169,8 +210,13 @@ public:
                 if(u<=0||u>=1||a[0]*v[0]<=0)continue;
                 float r=std::hypot(v[0]-std::lerp(a[0],b[0],u),v[2]-std::lerp(a[2],b[2],u));
                 float radius=std::abs(a[0])*(1.05f-.38f*u);
-                float support=.86f*unit((radius*1.75f-r)/std::max(.01f,radius*1.15f))*
-                              smooth(u/.082f)*unit((1-u)/.22f)*unit(std::abs(v[0])/.055f);
+                // Ease in over the upper thigh. A steep jump at the hip
+                // folds neighbouring cloth vertices before contact starts.
+                // PMX uses the original support with its own body solver.
+                float gain=continuousSupport?panelSupport:.86f;
+                float ramp=continuousSupport?.35f:.082f;
+                float support=gain*unit((radius*1.75f-r)/std::max(.01f,radius*1.15f))*
+                              smooth(u/ramp)*unit((1-u)/.22f)*unit(std::abs(v[0])/.055f);
                 add(leg.id,skirt*support);skirt*=1-support;
             }
             // Interpolate around the closed ring, including the rear seam,
@@ -198,6 +244,7 @@ public:
         }
         if(!count)throw std::runtime_error("Empty swing weights");
         std::sort(out.begin(),out.begin()+count,std::greater<>());
+        if(continuousSupport&&skirt>0&&legs.size()==2)retainLegs(out,count,legs[0].id,legs[1].id);
         float sum=0;
         for(int i=0;i<4;i++)sum+=out[i].first;
         for(int i=0;i<4;i++){weights.index[i]=out[i].second;weights.weight[i]=out[i].first/sum;}
