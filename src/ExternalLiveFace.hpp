@@ -1,5 +1,6 @@
 #pragma once
 #include "ExternalFbx.hpp"
+#include "ExternalCgssHead.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cctype>
@@ -71,6 +72,11 @@ struct LipTransition {
             }else if(!(rig.profile=="PMX"&&part.pmxSurface==ExternalPart::PmxSurface::Face)&&key!="face"&&key!="m_head"&&!(key=="m_face"&&rig.profile!="SCSP"))continue;
             auto it=std::find_if(part.morphs.begin(),part.morphs.end(),[](const auto& m){return FaceKey(m.name)=="mouth_024";});
             if(it==part.morphs.end())continue;
+            // The SEKAI mouth mesh also contains a folded cavity. Its inner
+            // pair moves farther for A, but stays sealed for the visible I.
+            const RigMorph* narrow=nullptr;
+            if(rig.profile=="SEKAI")for(auto& m:part.morphs)
+                if(FaceKey(m.name)=="mouth_025"&&m.delta.size()==part.vertices.size())narrow=&m;
             for(size_t i=0;i<part.vertices.size();++i){
                 auto u=part.vertices[i];
                 if(std::abs(u[0])>.005f||u[2]<.035f||it->delta[i][1]>-.002f)continue;
@@ -78,6 +84,7 @@ struct LipTransition {
                     auto v=part.vertices[j];
                     if(std::abs(v[0]-u[0])>.002f||std::abs(v[1]-u[1])>.003f||std::abs(v[2]-u[2])>.003f)continue;
                     float delta=it->delta[j][1]-it->delta[i][1];
+                    if(narrow&&narrow->delta[j][1]-narrow->delta[i][1]<.001f)continue;
                     float score=delta-.3f*std::abs(v[0])+.12f*v[2];
                     if(delta<.005f||score<=best)continue;
                     best=score;
@@ -219,7 +226,7 @@ struct PmxSpeech {
     std::set<std::string> targets;
     LipTransition::Weights measured{};
     void bind(const ExternalRig& rig,const std::map<std::string,int>& channels){
-        if(rig.profile!="PMX")return;
+        if(rig.profile!="PMX"&&rig.profile!="SEKAI")return;
         std::map<char,int> vowels{{'a',24},{'i',25},{'u',21},{'e',27},{'o',23}};
         std::set<std::string> authored;
         for(auto& p:rig.parts)for(auto& m:p.morphs)authored.insert(FaceKey(m.name));
@@ -253,6 +260,18 @@ struct PmxSpeech {
                 tracks.push_back({it->second,key,std::min(1.f,spec.gap/gap)-mix});
             }
         }
+        // Missing closed poses still convey a deliberate closed sample.
+        // Keep this signal for LipTransition without adding dummy geometry
+        // or treating the separate tongue/teeth tracks as lip motion.
+        if(rig.profile=="SEKAI"&&!targets.empty())for(int n=1;n<=33;++n){
+            const auto& spec=native_lips::lips[n];
+            if(spec.gap>0||(!spec.corner&&!spec.width))continue;
+            auto key=NumberedRole("mouth",n);
+            auto it=channels.find(key);
+            if(it==channels.end()||authored.contains(key))continue;
+            targets.insert(key);
+            tracks.push_back({it->second,key,1.f});
+        }
     }
     template<class Read>
     void update(std::map<std::string,float>& values,Read read)const{
@@ -260,10 +279,43 @@ struct PmxSpeech {
         for(auto& t:tracks)values[t.target]+=read(t.index)*t.scale;
     }
 };
+// Earlier MLTD exports baked 77% of a blink into a full-closure slot.
+// Recognize the complete old delta fields, including an independent partial
+// channel, before replacing any values. Preserve authored and one-eye keys.
+inline bool RestoreMltdClosure(ExternalPart& part){
+    if(FaceKey(part.meshName)!="face")return false;
+    RigMorph *left=nullptr,*right=nullptr,*closed=nullptr,*partial=nullptr;
+    for(auto& m:part.morphs){
+        auto key=FaceKey(m.name);
+        auto slot=key=="e_metoji_l"?&left:key=="e_metoji_r"?&right:
+                  key=="eye_003"?&closed:key=="eye_013"?&partial:nullptr;
+        if(!slot)continue;
+        if(*slot||m.delta.size()!=part.vertices.size())return false;
+        *slot=&m;
+    }
+    if(!left||!right||!closed||!partial)return false;
+    constexpr float tolerance=1.e-7f;
+    bool l=false,r=false;
+    for(size_t i=0;i<part.vertices.size();++i){
+        const auto& a=left->delta[i];const auto& b=right->delta[i];
+        l|=std::abs(a[1])>tolerance;
+        r|=std::abs(b[1])>tolerance;
+        for(int j=0;j<3;++j){
+            const float full=a[j]+b[j];
+            if(!(std::abs(closed->delta[i][j]-.77f*full)<=tolerance&&
+                 std::abs(partial->delta[i][j]-.70f*full)<=tolerance))return false;
+        }
+    }
+    if(!l||!r)return false;
+    for(size_t i=0;i<part.vertices.size();++i)for(int j=0;j<3;++j)
+        closed->delta[i][j]=left->delta[i][j]+right->delta[i][j];
+    return true;
+}
 inline size_t RefineLiveFace(ExternalRig& rig,bool* sourceVowels=nullptr){
     using native_lips::lips;
     const bool sc=rig.profile=="SCSP",ml=rig.profile=="MLTD";
     const bool cg=rig.profile=="CGSS";
+    if(cg)CgssHead::lightEyeSheets(rig);
     if(!sc&&!ml&&!cg&&rig.profile!="UMA")return 0;
     // Measure one pair on the face, never separately on teeth, ink or
     // tongue. Their displacement is not a measurement of the lip aperture.
@@ -282,6 +334,7 @@ inline size_t RefineLiveFace(ExternalRig& rig,bool* sourceVowels=nullptr){
         return true;
     };
     std::array<float,5> aperture{};
+    bool faceAperture=false;
     float best=0;
     for(const auto& part:rig.parts){
         auto key=FaceKey(part.meshName);
@@ -299,6 +352,7 @@ inline size_t RefineLiveFace(ExternalRig& rig,bool* sourceVowels=nullptr){
                 float score=gap+.12f*v[2]-.3f*std::abs(v[0]);
                 if(score<=best||gap<.005f||gap>.045f)continue;
                 best=score;
+                faceAperture=key=="face";
                 for(size_t c=0;c<5;++c){
                     const auto& delta=part.morphs.at(names.at(std::string(1,"aiueo"[c]))).delta;
                     float size=(delta.at(j)[1]-delta.at(i)[1])*1000;
@@ -307,10 +361,32 @@ inline size_t RefineLiveFace(ExternalRig& rig,bool* sourceVowels=nullptr){
             }
         }
     }
+    // SCSP's fitted jaw ink may have A/I/E/O only. source_job.channels
+    // repeats these as provisional numbered keys, including A on closed
+    // 026/028. Accept only the exporter's aliases behind a measured face.
+    auto sparseJawInk=[&](const ExternalPart& part,const auto& names){
+        if(!sc||!faceAperture||FaceKey(part.meshName)!="faceline"||names.count("u")||
+           part.vertices.empty()||names.size()!=part.morphs.size())return false;
+        for(auto key:{"a","i","e","o"})
+            if(!names.count(key)||part.morphs[names.at(key)].delta.size()!=part.vertices.size())return false;
+        for(int n:{3,6,14,26,28})if(!names.count(NumberedRole("mouth",n)))return false;
+        for(auto& [key,i]:names)if(key.starts_with("mouth_0")){
+            const char* basis=nullptr;
+            switch(LipTransition::role(key)){
+            case 1:case 3:case 9:case 11:case 13:case 17:case 26:case 28:case 29:basis="a";break;
+            case 2:case 5:case 6:case 14:case 16:case 31:case 33:basis="i";break;
+            case 4:case 12:case 22:basis="e";break;
+            default:return false;
+            }
+            if(part.morphs[i].delta!=part.morphs[names.at(basis)].delta)return false;
+        }
+        return true;
+    };
     size_t changed=0;
     for(auto& part:rig.parts){
         auto names=channels(part);
         const bool authored=names.count("sourcepose_a")!=0;
+        if(ml&&RestoreMltdClosure(part))++changed;
         // Resolve left/right after axis conversion, including split eyelash parts.
         for(auto& m:part.morphs){
             auto key=FaceKey(m.name);
@@ -324,12 +400,19 @@ inline size_t RefineLiveFace(ExternalRig& rig,bool* sourceVowels=nullptr){
                 ++changed;
             }
         }
-        if(!complete(names)||(!sc&&!best))continue;
+        const bool sparse=!complete(names);
+        if((sparse&&!sparseJawInk(part,names))||(!sc&&!best))continue;
         if(sc&&sourceVowels&&FaceKey(part.meshName)=="face")*sourceVowels=true;
         std::vector<RigMorph> out;
         for(int n=1;n<=33;++n){
             const auto& spec=lips[n];
             std::string base=spec.gap>0?spec.basis:"a";
+            // The jaw line follows its authored vowels only. Bind position
+            // is the original pose for missing U and sealed visemes.
+            if(sparse&&(!spec.gap||!names.count(base))){
+                out.push_back({NumberedRole("mouth",n),std::vector<RigPoint>(part.vertices.size())});
+                continue;
+            }
             const auto& shape=part.morphs.at(names.at(base));
             // SCSP exports real vowel deltas for lips, teeth, ink and tongue.
             // The live track selects a vowel and already supplies its weight.

@@ -309,7 +309,7 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
         for(auto key:{"_ShaderType","_ReceiveShadows","_Cull","_ZWrite","_ZTest","_StencilComp","_StencilPass",
                       "_AlphaClip","_Cutoff","_LayerWeight","_EnableLayerMap","_SpecularThreshold","_OutlineWidth"})
             if(has(key,"HasFloat"))j[key]=scalar(readName(obj,"GetFloat",key));
-        for(auto key:{"_BaseColor","_Color","_ShadeColor","_BaseMap_ST","_MatCapMainLight","_ActorShadowParams","_OutlineParam"})
+        for(auto key:{"_BaseColor","_Color","_ShadeColor","_BaseMap_ST","_MatCapMainLight","_MatCapParam","_ActorShadowParams","_OutlineParam"})
             if(has(key,"HasVector"))j[key]=scalar(readName(obj,"GetVector",key));
         for(auto key:{"_BaseMap","_DefMap","_ShadeMap","_LayerMap","_RampMap","_RampAddMap","_HighlightMap","_EmissionMap","_AnisotropicMap"})
             if(has(key,"HasTexture"))j[key]=texture(readName(obj,"GetTexture",key));
@@ -414,6 +414,10 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
                         void* args[]{&z};auto name=String(Call(pass,mat,args));
                         slot["passFlags"][name]=scalar(readName(mat,"GetShaderPassEnabled",name.c_str()));
                     }
+                    // ShaderLab display names differ from the LightMode tags
+                    // toggled on the cloned materials by NativeStaticFbx.
+                    for(auto tag:Outline::shellPasses)
+                        slot["passFlags"][tag]=scalar(readName(mat,"GetShaderPassEnabled",tag));
                 }
                 row["slots"].push_back(slot);
             }

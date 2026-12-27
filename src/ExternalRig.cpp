@@ -1,11 +1,14 @@
 #include "ExternalFbx.hpp"
+#include "ExternalSourceScale.hpp"
 #include "ExternalCollar.hpp"
 #include "ExternalStreamer.hpp"
+#include "ExternalDrapeSource.hpp"
 #include "ExternalJacketHem.hpp"
 #include "ExternalSole.hpp"
 #include "PmxArmFit.hpp"
 #include "ExternalThumbFit.hpp"
 #include "ExternalFingerFit.hpp"
+#include "ExternalScspPads.hpp"
 #include "ExternalShoulderFit.hpp"
 #include "ExternalSwing.hpp"
 #include "NativeSkirtSkin.hpp"
@@ -191,6 +194,8 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
     for(auto k:{"Hips","Head","Neck","LeftArm","RightArm","LeftForeArm","RightForeArm","LeftHand","RightHand","LeftUpLeg","RightUpLeg","LeftLeg","RightLeg","LeftFoot","RightFoot","LeftToeBase","RightToeBase"}){
         if(!from.count(k)||!to.count(k))throw std::runtime_error(std::string("Missing joint: ")+k);
     }
+    SourceScale::normalize(rig,from,to);
+    const ExternalDrapeSource drapeSource(rig);
     // Match numbering to the actual chain, including exports numbered from the tip.
     for(std::string side:{"Left","Right"})for(std::string digit:{"Thumb","Index","Middle","Ring","Pinky"}){
         auto wrist=side+"Hand",base=wrist+digit,first=base+"1",last=base+"3";
@@ -499,7 +504,11 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
         }
         // Keep thigh/knee bows on their limb. A waist ribbon cannot use
         // the same driver as a hair ornament or a sleeve.
-        if(!to.count(key)&&!has("hair")&&(has("ribbon")||has("mantle")||has("tail"))){
+        // Skirt ribbons follow the panel's Swing chain, including on older
+        // imports missing an unweighted intermediate joint. Keep the arm
+        // ancestry check above and leave separate apron/waist bows alone.
+        const bool ribbonAccessory=has("ribbon")&&!has("skirt");
+        if(!to.count(key)&&!has("hair")&&(ribbonAccessory||has("mantle")||has("tail"))){
             const std::string side=p[0]<0?"Left":"Right";
             if(has("mantle")&&std::abs(p[0])>.14f){
                 key=side+"Arm";
@@ -649,6 +658,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
     }
     // Material cuts duplicate skin corners. Resolve each coincident arm
     // group once, retaining independent UVs and hard edges.
+    const auto handSeams=FingerFit::scspHandSeams(rig);
     struct Cut {RigWeight* skin;RigPoint *position,*normal;};
     std::map<std::array<int,3>,std::vector<Cut>> cuts;
     std::set<const ExternalPart*> pinned;
@@ -1467,6 +1477,9 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
                 }
         }
     }
+    // The finger-web test measures edges across materials. Seed it
+    // from the aligned seam, not from two different joint offsets.
+    FingerFit::matchScspHandSeams(rig,handSeams,true);
     FingerFit::fit(rig,unique,to);
     // Shoulder and finger-web fitting can separate shared UV corners.
     // Merge only divergent arm weights, preserving bind geometry and normals.
@@ -1500,6 +1513,9 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             it->second=plan.targets[id];best=mass;
         }
     }
+    FingerFit::fitScspPads(rig,plan);
+    FingerFit::matchScspHandSeams(rig,handSeams);
+    plan.drapes=drapeSource.fitted(rig);
     for(auto [i,j]:panels)plan.panels.insert(rig.parts.at(i).vertices.at(j));
     return plan;
 }

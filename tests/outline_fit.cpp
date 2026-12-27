@@ -110,6 +110,10 @@ static void invariants(){
     FabricSides sides;ExternalCloth cloth;
     sides.append(p,nullptr,cloth,nullptr,&pmx.scale);
     assert(sides.added==1&&(pmx.scale==std::vector<float>{0,1,2,0,2,1}));
+    // A legacy body can start with no outline, before fit has changed any widths.
+    assert(Stats{}.removedShell(0,sides.added));
+    assert(!Stats{}.removedShell(1,sides.added));
+    assert(!Stats{}.removedShell(0,0));
     pmx.valid=true;pmx.enabled=false;pmx.color[3]=1;
     o.pmx=&pmx;c.assign(p.vertices.size(),initial);
     a=fit(p,o,c);

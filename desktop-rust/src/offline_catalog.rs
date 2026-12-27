@@ -2,6 +2,8 @@
 //! last authoritative in-game catalog. Never touches Unity outside a scene.
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 fn path(game:&Path)->std::path::PathBuf { game.join("GakuLoader/Cache/gakuactors") }
 fn read(p:&Path)->Option<Value> { serde_json::from_slice(&std::fs::read(p).ok()?).ok() }
@@ -22,7 +24,75 @@ pub fn needs_prefetch(game:&Path)->bool {
     let stamp=manifest(game);if stamp.is_empty(){return true;}
     let base=path(game).join("model-icons");let index=read(&base.join("index.json"));let report=read(&base.join("prefetch-report.json"));
     let total=index.as_ref().and_then(|v|v["records"].as_array()).map(|a|a.len() as u64);
-    !matches!((total,report), (Some(n),Some(r)) if n>0 && r["total"].as_u64()==Some(n) && r["ready"].as_u64()==Some(n) && r["failed"].as_u64()==Some(0) && r["manifest"]==stamp)
+    !matches!((total,report), (Some(n),Some(r)) if r["total"].as_u64()==Some(n) && r["ready"].as_u64()==Some(n) && r["failed"].as_u64()==Some(0) && r["manifest"]==stamp)
+        || super::legacy::icons::Cache::load(game).has_missing_png()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refresh { Startup, Manual, Manifest, Images }
+
+fn retry_delay(round: u32, progressed: bool) -> Duration {
+    Duration::from_secs(if progressed { 10 } else { match round { 0 => 60, 1 => 300, _ => 1800 } })
+}
+
+// Only the Actors window owns this watcher. CLI scans, thumbnail reads and
+// the game pipe stay offline. One download at a time, even on manual refresh.
+pub fn watch(game: &Path, requests: Receiver<bool>, mut refresh: impl FnMut(Refresh) -> bool) {
+    let mut loaded = None;
+    let mut first = true;
+    let mut job: Option<(String, std::thread::JoinHandle<bool>)> = None;
+    let mut due = None;
+    let mut round = 0u32;
+    loop {
+        let manual = if first { false } else {
+            match requests.recv_timeout(Duration::from_secs(if job.is_some() { 1 } else { 10 })) {
+                Ok(manual) => manual,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => false,
+            }
+        };
+        let stamp = latest_manifest(game);
+        let changed = stamp != loaded;
+        let mut completed = false;
+        if job.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
+            let (target, handle) = job.take().unwrap();
+            let progressed = handle.join().unwrap_or(false);
+            if stamp.as_ref() == Some(&target) {
+                completed = progressed;
+                due = Some(Instant::now() + retry_delay(round, progressed));
+                round = if progressed { 0 } else { round.saturating_add(1) };
+            }
+        }
+        let cause = if manual { Some(Refresh::Manual) }
+            else if first { Some(Refresh::Startup) }
+            else if changed { Some(Refresh::Manifest) }
+            else if completed { Some(Refresh::Images) }
+            else { None };
+        first = false;
+        if let Some(cause) = cause {
+            let ok = refresh(cause);
+            if stamp.is_none() {
+                loaded = None;
+                due = None;
+                continue;
+            }
+            if !ok || latest_manifest(game) != stamp { continue; }
+            if changed || manual {
+                round = 0;
+                due = Some(Instant::now());
+            }
+            loaded = stamp.clone();
+        }
+        if job.is_none() && due.is_some_and(|time| time <= Instant::now()) {
+            due = None;
+            let Some(target) = stamp else { continue };
+            if !needs_prefetch(game) || manifest(game) != target { continue; }
+            let root = game.to_owned();
+            job = Some((target.clone(), std::thread::spawn(move || {
+                super::legacy::icons::fetch_missing(&root, &target, round).is_ok()
+            })));
+        }
+    }
 }
 fn load_cached(game:&Path)->Value {
     let base=path(game); let stamp=manifest(game);
@@ -115,17 +185,30 @@ pub fn refresh_mode(game:&Path,full:bool,progress:&dyn Fn(String))->Result<(Valu
     }
 
     // Local bundles are sufficient. A cache miss must never delay the game pipe.
-    if full || needs_prefetch(game) {
+    let checked_sources = full || needs_prefetch(game);
+    if checked_sources {
         progress("检查本地缩略图源文件，重建缺失图片…".into());
         let _ = icons::background_prefetch(game);
     }
+    read_ready(game, &latest, full, progress, !checked_sources)
+}
+
+// A completed batch already tried local sources. Publish its available images
+// without running the offline scanner again or overwriting the download report.
+pub fn read_ready(game:&Path,latest:&str,full:bool,progress:&dyn Fn(String),repair:bool)->Result<(Value,super::legacy::icons::Cache,String),String>{
+    use super::legacy::icons;
     let catalog = load(game);
     let count = |key| catalog[key].as_array().map_or(0, Vec::len);
     if count("bodies") == 0 || count("heads") == 0 {
         return Err("游戏安装目录中没有可用的身体和头部目录。".into());
     }
     let cache = icons::Cache::load(game);
-    let (ready, total) = cache.check_pixels(full,progress)?;
+    let (mut ready, total) = cache.check_pixels(full,progress)?;
+    if repair && ready < total && manifest(game) == latest {
+        // A stale success report must not suppress recovery of a broken image.
+        let _ = icons::background_prefetch(game);
+        ready = cache.check_pixels(false,progress)?.0;
+    }
     if manifest(game) != latest {
         return Err("游戏资源清单正在变更，请更新完成后重新读取。".into());
     }
@@ -169,6 +252,52 @@ fn with_preset_characters(mut snapshot: Value) -> Value {
 
 #[cfg(test)] mod filesystem_tests {
     use super::*;
+    #[test]
+    fn window_detects_changes_and_preserves_manual_requests() {
+        let root = std::env::temp_dir().join(format!("actors-watch-{}", std::process::id()));
+        let file = root.join("octo/pdb/400/1/octocacheevai");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Drive ticks without sleeping. No index exists, so no downloader can run.
+        for request in [false, false, true, false] { tx.send(request).unwrap(); }
+        drop(tx);
+        let mut seen = Vec::new();
+        watch(&root, rx, |cause| {
+            seen.push(cause);
+            if cause == Refresh::Startup { std::fs::write(&file, b"one").unwrap(); }
+            if cause == Refresh::Manual { std::fs::write(&file, b"two updated").unwrap(); }
+            true
+        });
+        assert_eq!(seen, [Refresh::Startup, Refresh::Manifest, Refresh::Manual, Refresh::Manifest]);
+        assert_eq!([0, 1, 2, 10].map(|n|retry_delay(n,false).as_secs()), [60, 300, 1800, 1800]);
+        assert_eq!(retry_delay(5,true).as_secs(), 10);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn reports_match_current_manifest_and_existing_files() {
+        let root = std::env::temp_dir().join(format!("actors-icon-report-{}", std::process::id()));
+        let file = root.join("octo/pdb/400/1/octocacheevai");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"test").unwrap();
+        let stamp = latest_manifest(&root).unwrap();
+        let base = path(&root).join("model-icons");
+        std::fs::create_dir_all(base.join("png")).unwrap();
+        let name = "img_cos_demo-cstm-0001_body";
+        let digest = "0123456789abcdef0123456789abcdef";
+        let index = json!({"manifest":stamp,"records":[{"name":name,"md5":digest}]});
+        let report = json!({"manifest":stamp,"total":1,"ready":1,"failed":0});
+        std::fs::write(base.join("index.json"),index.to_string()).unwrap();
+        std::fs::write(base.join("prefetch-report.json"),report.to_string()).unwrap();
+        assert!(needs_prefetch(&root));
+        let key = format!("{digest}-d465ccb3dacb4e90"); // SHA-256 prefix of name
+        for ext in ["png","json"] {
+            std::fs::write(base.join("png").join(format!("{key}.{ext}")), b"present").unwrap();
+        }
+        assert!(!needs_prefetch(&root));
+        std::fs::write(&file,b"changed").unwrap();
+        assert!(needs_prefetch(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn reads_installed_costume_tables_without_a_game_catalog_cache() {
         let dir = std::env::temp_dir().join(format!("gakuactors-master-test-{}", std::process::id()));

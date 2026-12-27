@@ -8,6 +8,7 @@ struct HairField {
     // and look up their original UV/position in the shared GLH1 table.
     static std::string scspSlot(const std::string& mesh){
         auto name=FaceKey(mesh);
+        if(name.starts_with("hairdetail_"))return "backhair";
         auto end=name.find_last_not_of("0123456789");
         if(end!=name.npos&&end+1<name.size()){
             if(name[end]!='_'&&name[end]!='-')++end;

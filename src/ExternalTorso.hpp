@@ -5,6 +5,7 @@
 #include <cstring>
 #include <exception>
 #include <bit>
+#include <optional>
 #include "ExternalContactTree.hpp"
 #include <map>
 #if defined(_M_X64) || defined(__SSE2__)
@@ -38,6 +39,18 @@ struct ExternalTorso {
 #else
             for(int k=0;k<3;++k)if(lo[k]>b.hi[k]||hi[k]<b.lo[k])return false;
             return true;
+#endif
+        }
+        void enclose(const Box& other){
+#if defined(_M_X64) || defined(__SSE2__)
+            // Reverse operands to retain the original endpoint on ties.
+            // Include both endpoints in the same order as the scalar path.
+            auto a=other.low(),b=other.high();
+            auto front=_mm_min_ps(b,_mm_min_ps(a,low()));
+            auto back=_mm_max_ps(b,_mm_max_ps(a,high()));
+            std::memcpy(&lo,&front,sizeof(P));std::memcpy(&hi,&back,sizeof(P));
+#else
+            include(other.lo);include(other.hi);
 #endif
         }
         void include(P p){
@@ -132,7 +145,7 @@ struct ExternalTorso {
         auto& b=tree[n];
         if(b.left){
             b.box=tree[b.left].box;auto& r=tree[b.right].box;
-            b.box.include(r.lo);b.box.include(r.hi);
+            b.box.enclose(r);
         }else{
             if(shellBounds.empty()){
                 // The initial build still partitions shell in place.
@@ -142,7 +155,7 @@ struct ExternalTorso {
                 b.box=shellBounds[b.begin]=bounds(points,shell[b.begin]);
                 for(size_t i=b.begin+1;i<b.end;i++){
                     auto& box=shellBounds[i];box=bounds(points,shell[i]);
-                    b.box.include(box.lo);b.box.include(box.hi);
+                    b.box.enclose(box);
                 }
             }
         }
@@ -273,6 +286,42 @@ struct ExternalTorso {
         if(found==SIZE_MAX)return false;
         hint=found;return true;
     }
+#if defined(_M_X64) || defined(__SSE2__)
+    // A strain trial rejects on any contact. Traverse the union of the
+    // incident boxes once, retaining each individual box and exact facet
+    // test. The witness only accelerates later boolean queries.
+    bool fanBlocked(size_t id,size_t& lastLock,size_t& lastFace)const{
+        std::array<size_t,10> active;
+        std::array<Box,10> boxes;
+        std::array<std::optional<Facet>,10> shapes;
+        size_t count=0;Box all;
+        for(auto f:adjacent[id])if(f!=lastLock){
+            auto b=bounds(moved,locks[f]);
+            if(!count)all=b;
+            else all.enclose(b);
+            active[count]=f;boxes[count++]=b;
+        }
+        if(!count)return false;
+        for(size_t n=0;n<tree.size();){
+            auto& node=tree[n];
+            if(!node.box.overlaps(all)){n=node.past;continue;}
+            ++n;
+            if(node.left)continue;
+            for(size_t f=node.begin;f<node.end;++f){
+                auto& b=shellBounds[f];
+                if(!b.overlaps(all))continue;
+                for(size_t j=0;j<count;++j)if(boxes[j].overlaps(b)){
+                    auto& t=locks[active[j]];auto& q=shapes[j];
+                    if(!q)q.emplace(moved[t[0]],moved[t[1]],moved[t[2]]);
+                    if(intersects(*q,f)){
+                        lastLock=active[j];lastFace=f;return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+#endif
     bool hit(size_t n,const Tri& t,const Box& b,int pass,float scale,float* span=nullptr,size_t* face=nullptr){
         size_t i=firstHit(n,t,b);
         if(i==SIZE_MAX)return false;
@@ -440,7 +489,30 @@ struct ExternalTorso {
     }
     void skinShell(const C& s){
         if(tree.empty())return;
+#if defined(_M_X64) || defined(__SSE2__)
+        // Accumulate the four columns in the original weight order.
+        // Match C::point's parenthesization without reassociation.
+        for(size_t i=0;i<samples.size();++i){
+            const auto& w=samples[i].w;
+            __m128 u=_mm_setzero_ps(),v=u,n=u,t=u;
+            for(int j=0;j<4;++j)if(w.weight[j]>0){
+                auto mass=_mm_set1_ps(w.weight[j]);
+                auto a=s.skin[w.index[j]].data();
+                u=_mm_add_ps(u,_mm_mul_ps(mass,_mm_loadu_ps(a)));
+                v=_mm_add_ps(v,_mm_mul_ps(mass,_mm_loadu_ps(a+4)));
+                n=_mm_add_ps(n,_mm_mul_ps(mass,_mm_loadu_ps(a+8)));
+                t=_mm_add_ps(t,_mm_mul_ps(mass,_mm_loadu_ps(a+12)));
+            }
+            const auto& p=samples[i].rest;
+            auto z=_mm_mul_ps(n,_mm_set1_ps(p[2]));
+            auto yz=_mm_add_ps(_mm_mul_ps(v,_mm_set1_ps(p[1])),z);
+            auto xyz=_mm_add_ps(_mm_mul_ps(u,_mm_set1_ps(p[0])),yz);
+            auto result=_mm_add_ps(t,xyz);
+            std::memcpy(&points[i],&result,sizeof(P));
+        }
+#else
         for(size_t i=0;i<samples.size();++i)points[i]=C::point(s.matrix(samples[i].w),samples[i].rest);
+#endif
         for(size_t i=tree.size();i-->0;)refit(i);
     }
     template<class Project>
@@ -464,7 +536,8 @@ struct ExternalTorso {
         auto mark=[](auto& bits,size_t i){bits[i/64]|=uint64_t{1}<<(i%64);};
         if(auto rem=locks.size()%64)active.back()=(uint64_t{1}<<rem)-1;
         for(int pass=0;pass<=14;pass++){
-            if(ContactSearch::width>1&&previousHits>=48)classify(unknown,active);
+            if(ContactSearch::width>1&&(previousHits>=48||(!pass&&!sameShell&&locks.size()>=4096)))
+                classify(unknown,active);
             size_t count=0;
             for(size_t w=0;w<active.size();++w)for(auto bits=active[w];bits;bits&=bits-1){
                 auto i=w*64+std::countr_zero(bits);
@@ -713,13 +786,27 @@ struct ExternalTorso {
                 if(last.lock!=SIZE_MAX&&anyHit(locks[last.lock],moved,last.face)){
                     moved[i]=old;s.offset[i]=saved;continue;
                 }
+                bool clear=true;
+#if defined(_M_X64) || defined(__SSE2__)
+                if(adjacent[i].size()<=10&&!shellBounds.empty()){
+                    clear=!fanBlocked(i,last.lock,last.face);
+                    if(!clear){moved[i]=old;s.offset[i]=saved;}
+                }else
+#endif
                 for(auto f:adjacent[i])if(f!=last.lock){
                     auto& t=locks[f];
                     auto face=firstHit(0,t,bounds(moved,t));
                     if(face!=SIZE_MAX){
-                        last={f,face};
+                        clear=false;last={f,face};
                         moved[i]=old;s.offset[i]=saved;break;
                     }
+                }
+                // Every accepted projection verified all incident locks. Later
+                // accepted moves recheck their own incident locks, and rejected
+                // ones restore their input. Reuse those exact negative answers.
+                if constexpr(ContactSearch::isolated<Project>)if(clear){
+                    tested[i]=moved[i];
+                    for(auto f:adjacent[i])hits[f]=0;
                 }
             }
         }

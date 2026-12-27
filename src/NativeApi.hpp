@@ -35,6 +35,8 @@
 #include "ExternalHair.hpp"
 #include "ExternalScsp.hpp"
 #include "ExternalOutline.hpp"
+#include "ExternalEyeHighlight.hpp"
+#include "ExternalSekaiFace.hpp"
 #include "ExternalHairDraw.hpp"
 #include "ScspJacket.hpp"
 #include "TranslatorFit.hpp"

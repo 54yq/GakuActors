@@ -3,6 +3,7 @@
 #include "ExternalPublish.hpp"
 #include "ExternalSkirtProxy.hpp"
 #include "ExternalSkirtLayers.hpp"
+#include "ExternalDrape.hpp"
 #include "ExternalSkirtSupport.hpp"
 #include "ExternalClothMath.hpp"
 #include <algorithm>
@@ -183,6 +184,7 @@ struct ExternalCloth {
     };
     ExternalSkirtProxy proxy;
     ExternalSkirtLayers skirtLayers;
+    ExternalDrape drape;
     std::vector<Panel> parts;
     std::vector<Node> legs,cloth;
     std::vector<std::array<size_t,3>> faces;
@@ -427,12 +429,14 @@ struct ExternalCloth {
             auto width=sub(pivot(left),pivot(right));
             pmxHipWidth=std::clamp(std::sqrt(dot(width,width)),.08f,.22f);
         }
+        ExternalDrape::Pieces pieces(parts.size());
         std::map<P,size_t> sewn;
         std::map<P,size_t> samples;
         std::set<std::pair<size_t,size_t>> segments;
         for(size_t i=0;i<parts.size();i++){
             auto& src=rig.parts[i];auto& dst=parts[i];
             dst.count=src.vertices.size();
+            pieces[i]=ExternalDrape::classify(src,plan);
             std::vector<size_t> ids(dst.count,SIZE_MAX);
             std::vector<size_t> legIds(dst.count,SIZE_MAX);
             for(size_t j=0;j<dst.count;j++){
@@ -447,7 +451,7 @@ struct ExternalCloth {
                     if(name.ends_with("UpLeg")||name=="LeftLeg"||name=="RightLeg")thigh+=w.weight[k];
                     if(name.find("Skirt")!=std::string::npos)skirt+=w.weight[k];
                 }
-                if(plan.panels.count(v)||(skirt>.05f&&thigh<=.55f)){
+                if(!pieces[i].owns(j)&&(plan.panels.count(v)||(skirt>.05f&&thigh<=.55f))){
                     auto [it,fresh]=sewn.emplace(v,cloth.size());
                     if(fresh)cloth.push_back({v,w});
                     ids[j]=it->second;dst.links.emplace_back(j,it->second);
@@ -485,6 +489,7 @@ struct ExternalCloth {
 
         prepareLining();
         skirtLayers.prepare(rig,*this);
+        drape.prepare(rig,plan,*this,pieces);
         // A pleat usually stays near its rest sector. Try this separating
         // plane first, falling back to the full search for contacts.
         for(auto ids:faces){
@@ -760,6 +765,7 @@ struct ExternalCloth {
                 }
                 lastField.clear();lastResidual.clear();
                 if(repairLayers())finishLayers(true);
+                drape.solve(*this);
                 return;
             }
             // Detect first contact on the measured leg, not on its
@@ -794,7 +800,7 @@ struct ExternalCloth {
         const bool warm=carry&&lastResidual.size()==cloth.size();
         if(panel)lastResidual.resize(cloth.size());
         for(size_t i=0;i<cloth.size();i++){
-            auto base=field(i);
+            auto base=drape.ribbons.empty()||i<drape.boundary?field(i):P{};
             offset[i]=base;
             if(warm){
                 auto t=lastResidual[i];
@@ -869,6 +875,7 @@ struct ExternalCloth {
         }
         preserveLayers();
         finishLayers(repairLayers());
+        drape.solve(*this);
     }
     bool repairLayers(){
         bool repaired=repairLining();
@@ -948,7 +955,7 @@ struct ExternalCloth {
         // Only share contact displacement across an abrupt residual on a
         // previously flat strip. Keep the common translation, and let the
         // ordinary angular projection recover the authored fold.
-        auto relaxKinks=[&](){
+        auto relaxKinks=[&](bool checkFold=false){
             bool changed=false;
             auto at=[&](auto i){return add(posed[i],offset[i]);};
             for(const auto& e:bend.hinges){
@@ -956,26 +963,60 @@ struct ExternalCloth {
                 const P edge=sub(at(b),at(a));
                 auto n=cross(edge,sub(at(p),at(a))),m=cross(sub(at(q),at(a)),edge);
                 const float nn=dot(n,n),mm=dot(m,m);
-                if(!(nn>1.e-18f&&mm>1.e-18f)||dot(n,m)>=e.rescue*std::sqrt(nn*mm))continue;
+                if(!(nn>1.e-18f&&mm>1.e-18f)||dot(n,m)>=(checkFold?0.f:e.rescue*std::sqrt(nn*mm)))continue;
                 auto base=sub(posed[b],posed[a]);
                 auto u=cross(base,sub(posed[p],posed[a])),v=cross(sub(posed[q],posed[a]),base);
                 if(dot(u,v)<.55f*std::sqrt(dot(u,u)*dot(v,v)))continue;
+                if(checkFold)return true;
                 auto mean=mul(add(add(offset[p],offset[q]),add(offset[a],offset[b])),.25f);
                 for(auto i:{a,b,p,q})offset[i]=add(offset[i],mul(sub(mean,offset[i]),.42f));
                 changed=true;
             }
             return changed;
         };
-        bool clamped=clampRadius(true);
+        bool clamped=clampRadius(true),reopen=false;
+        const std::array<size_t,3>* recovering=nullptr;
         for(int pass=0;pass<16;++pass){
             bool changed=fixLayers();
             if(pass==0&&!clamped&&!changed&&!pending)return;
             if(pass<8&&relaxKinks())changed=true;
             if(pass==0&&!clamped&&!changed)return;
-            if(pass<9&&bend.restore(*this,true))changed=true;
+            if((pass<9||reopen)&&bend.restore(*this,true))changed=true;
             if(limitStretchedEdges())changed=true;
-            for(int it=0;it<12;++it)if(!orient())break;
-            if(!clampRadius(false)&&!changed)break;
+            // If only one clipped fold remains, propagate from its three
+            // corners. Any further constraint write needs a full sweep.
+            bool local=recovering&&!clamped&&!changed&&bend.touched.size()==cloth.size();
+            if(local){
+                std::fill(bend.touched.begin(),bend.touched.end(),0u);
+                for(auto i:*recovering)bend.touched[i]=1;
+            }
+            bool winding=false;
+            for(int it=0;it<12;++it){
+                if(!(winding=local?bend.winding(*this,1):orient()))break;
+            }
+            clamped=clampRadius(false);
+            if(clamped||changed)continue;
+            // Strain can rotate a short hinge after the last bend pass.
+            // Reopen only on opposing normals in a previously flat strip.
+            if(pass>=9&&!reopen&&relaxKinks(true)){reopen=true;continue;}
+            // A clipped sliver can need several sweeps to regain winding.
+            // Only retry inversions, then keep the skinning margin on
+            // the recovering face rather than stopping at round-off.
+            if(!winding)break;
+            for(const auto& f:faces){
+                auto [a,b,c]=f;
+                auto u=sub(posed[b],posed[a]),v=sub(posed[c],posed[a]);
+                auto x=add(u,sub(offset[b],offset[a])),y=add(v,sub(offset[c],offset[a]));
+                auto n=cross(u,v);
+                float area=dot(cross(x,y),n);
+                if(area>=0){
+                    if(recovering!=&f)continue;
+                    float span2=std::max(dot(x,x),dot(y,y));
+                    if(area>=windingMargin()*std::sqrt(dot(n,n)*span2))continue;
+                }
+                recovering=&f;changed=true;break;
+            }
+            if(!changed)break;
         }
     }
     void finishLayers(bool repaired){
@@ -990,7 +1031,9 @@ struct ExternalCloth {
         bool pending=false;
         for(int pass=0;pass<(bend.hinges.empty()?10:20);++pass){
             bool stretched=limitStretchedEdges(bend.hinges.empty()||pass>=4);
-            if(pass<bendSweeps&&bend.restore(*this,!stretched)){
+            // Give ordinary contact time to converge before projecting
+            // the residual bend along a nearly pinned supporting surface.
+            if(pass<bendSweeps&&bend.restore(*this,!stretched,pass>=3)){
                 // A last contact sweep may reintroduce a kink even when no
                 // vertex hits the inverse-skin limit. Check only on exhaustion.
                 if(pass+1==bendSweeps)pending=true;
@@ -1013,6 +1056,7 @@ struct ExternalCloth {
             peak=std::max(peak,std::min(length,limit));++contacts;
         }
     }
+    float windingMargin()const{return .000015f*scale;}
     // Project signed area on the uncorrected posed normal. Use a fraction
     // of its area so narrow pleats keep their original winding.
     bool orient(const std::vector<float>* mobility=nullptr,Visit visit={}){
@@ -1036,7 +1080,7 @@ struct ExternalCloth {
                 // coordinates even before contact. A displaced seam needs
                 // the same absolute margin as a contracted one. Never move
                 // untouched vertices solely to inflate their rest altitude.
-                const float margin=.000015f*scale;
+                const float margin=windingMargin();
                 const float span2=std::max(dot(u,u),dot(v,v));
                 if(error<=-.65f*area2&&(area2>=margin*margin*span2||
                    (offset[a]==P{}&&offset[b]==P{}&&offset[c]==P{})))continue;

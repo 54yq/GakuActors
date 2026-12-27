@@ -631,6 +631,14 @@ static GakuStatus ActivateImpl(const GakuHostApi* host,void** output) {
     if(!s.musicListener.Start([&s](const std::string& input){return DesktopMusicMessage(s,input);},{},L"GakuActors-Music-v1-"))
         Log(s,"乐库原生下载连接服务不可用",GAKU_LOG_WARNING);
     if(host->registerService){
+#ifdef GKMS_ACTORS_INTEGRATED
+        if(VertexStream::enabled()){
+            const GakuIndexedDrawV1 draws{1,sizeof(draws),VertexStream::attach,VertexStream::detach};
+            auto rc=host->registerService(host->hostContext,GAKU_SERVICE_INDEXED_DRAW,sizeof(draws),&draws);
+            Log(s,rc==GAKU_OK?"Indexed draw service ready":"Indexed draw service unavailable",
+                rc==GAKU_OK?GAKU_LOG_INFO:GAKU_LOG_WARNING);
+        }
+#endif
         const GakuActorsModelScaleV1 scale{1,sizeof(scale),&s,ReadModelBaseScale};
         if(host->registerService(host->hostContext,GAKU_SERVICE_ACTORS_MODEL_SCALE,sizeof(scale),&scale)!=GAKU_OK)
             Log(s,"无法注册外部人物大小查询",GAKU_LOG_WARNING);

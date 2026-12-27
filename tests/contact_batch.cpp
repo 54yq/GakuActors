@@ -105,6 +105,27 @@ int main(){
             assert(!active||(p.staged==7*p.input&&p.rounding==_MM_ROUND_DOWN));
         }
     }
+    // The single visible SCSP actor follows the same overlap path after
+    // the other actors leave the scene. It must never publish the hair
+    // before the skirt, or let the next pose reuse either job too early.
+    for(int pass=0;pass<100;++pass){
+        ContactUploads uploads;
+        ContactStreams streams;
+        Solver hair,skirt;
+        hair.input=pass+1;skirt.input=pass+2;
+        const bool h=(pass%4)!=1,s=(pass%4)!=2;
+        uploads.start(streams,0,h?&hair:nullptr,s?&skirt:nullptr);
+        int count=0;
+        while(uploads.pending){
+            auto item=uploads.next();
+            assert(item.index==0&&item.hair==(!s||count!=0));
+            auto& job=item.hair?hair:skirt;
+            (item.hair?streams.hair:streams.skirt).join();
+            assert(job.calls==1&&job.staged==7*job.input);
+            ++count;
+        }
+        assert(count==int(h)+int(s)&&hair.calls==int(h)&&skirt.calls==int(s));
+    }
     // The fastest job may be hair, but it must not jump over that
     // driver's skirt. No unstarted callback is needed for progress.
     {

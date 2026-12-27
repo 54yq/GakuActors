@@ -1,4 +1,4 @@
-"""Persistent official icon cache. Offline reads; explicit prefetch may download.
+"""Persistent official icon cache. Reading is offline; prefetch may download.
 
 The Octo cache is read-only. Verified bundles and PNGs are stored in the plugin
 cache using the manifest MD5 and an exact asset name as their identity.
@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -72,6 +73,8 @@ def icon_index(game, cache=None, manifest=None):
         if number != 2:
             continue
         item = dict(fields(value))
+        if item.get(9) == 4:
+            continue
         name, rid = item.get(3, b'').decode('utf-8'), item.get(1)
         digest = item.get(10, b'').decode('ascii')
         if not name.startswith('img_') or not isinstance(rid, int) or not re.fullmatch(r'[a-f0-9]{32}', digest):
@@ -273,9 +276,13 @@ def download_bundle(record, limit=MAX_BUNDLE):
         time.sleep(0.5 * (attempt + 1))
 
 
+def costume_records(index):
+    return sorted((items[0] for name, items in index.items()
+                   if MODEL_ICON.fullmatch(name) and len(items) == 1), key=lambda r: r['name'])
+
+
 def inventory(index):
-    records = [items[0] for name, items in index.items() if MODEL_ICON.fullmatch(name) and len(items) == 1]
-    records.sort(key=lambda r: r['name'])
+    records = costume_records(index)
     report = {'total': len(records), 'png_ready': 0, 'game_cached': 0, 'plugin_bundles': 0,
               'missing': 0, 'missing_bytes': 0,
               'ambiguous': sum(1 for name, items in index.items() if MODEL_ICON.fullmatch(name) and len(items) != 1)}
@@ -306,14 +313,49 @@ def prepare_record(index, record, download):
     return {'kind': 'downloaded' if count else 'local_extracted', 'bytes': count}
 
 
-def prefetch(index, records, download, workers=4, manifest=None):
+def prefetch(index, records, download, workers=4, manifest=None, auto_game=None, auto_round=0):
     report = {'total': len(records), 'ready': 0, 'failed': 0, 'downloaded': 0,
               'downloaded_bytes': 0, 'png_cache': 0, 'local_extracted': 0,
               'failures': [], 'cache': str(records[0]['cache']) if records else '', 'manifest': manifest}
     started = time.monotonic()
+    # The desktop refreshes its local catalog first. Prioritize recent costume
+    # icons, bound unattended transfers and stop on an unavailable network.
+    lock = threading.Lock()
+    failures = 0
+    if auto_game is not None:
+        # Keep the full count, but do not enqueue verified hits. Rotate after
+        # failures so a few unavailable recent images cannot starve older ones.
+        missing = [r for r in records if cached_png(r) is None]
+        report['ready'] = report['png_cache'] = len(records) - len(missing)
+        missing.sort(key=lambda r: r['id'], reverse=True)
+        offset = (4 * auto_round) % max(1, len(missing))
+        missing = missing[offset:] + missing[:offset]
+        report['failures'] = [{'name': r['name'], 'error': '等待下一轮自动补图'} for r in missing[24:]]
+        report['failed'] = len(report['failures'])
+        missing = missing[:24]
+        workers = min(workers, 2)
+    else:
+        missing = records
+
+    def prepare(record):
+        nonlocal failures
+        if auto_game is None:
+            return prepare_record(index, record, download)
+        with lock:
+            if failures >= 4:
+                raise ValueError('等待下一轮自动补图')
+        if not MODEL_ICON.fullmatch(record['name']) or manifest_stamp(auto_game) != manifest:
+            raise ValueError('资源清单或图标记录已变更')
+        try:
+            return prepare_record(index, record, download)
+        except Exception:
+            with lock:
+                failures += 1
+            raise
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = {pool.submit(prepare_record, index, r, download): r for r in records}
-        for done, future in enumerate(concurrent.futures.as_completed(pending), 1):
+        pending = {pool.submit(prepare, r): r for r in missing}
+        for done, future in enumerate(concurrent.futures.as_completed(pending), report['ready'] + report['failed'] + 1):
             record = pending[future]
             try:
                 result = future.result()
@@ -328,6 +370,8 @@ def prefetch(index, records, download, workers=4, manifest=None):
                                   'failed': report['failed'], 'downloaded': report['downloaded']}, ensure_ascii=False), flush=True)
     report['seconds'] = round(time.monotonic() - started, 2)
     report['failures'].sort(key=lambda x: x['name'])
+    if auto_game is not None and manifest_stamp(auto_game) != manifest:
+        raise ValueError('资源清单已变更，放弃旧报告')
     if records:
         atomic_write(records[0]['cache'] / 'prefetch-report.json', json.dumps(report, ensure_ascii=False, indent=2).encode('utf-8'))
     return report
@@ -335,6 +379,7 @@ def prefetch(index, records, download, workers=4, manifest=None):
 
 def serve(game):
     try:
+        stamp = manifest_stamp(game)
         index = fast_index(game)
         full_index = not index
         if full_index:
@@ -349,7 +394,8 @@ def serve(game):
             request = json.loads(line)
             if problem:
                 raise ValueError(problem)
-            if request['name'] not in index and (not full_index or not request.get('inspect', False)):
+            if request['name'] not in index and (not full_index or manifest_stamp(game) != stamp):
+                stamp = manifest_stamp(game)
                 index = icon_index(game)
                 full_index = True
             if request.get('inspect') and request['name'] not in index:
@@ -370,6 +416,8 @@ def main():
     parser.add_argument('--index-only', action='store_true')
     parser.add_argument('--prefetch', action='store_true')
     parser.add_argument('--download', action='store_true')
+    parser.add_argument('--auto-manifest', help=argparse.SUPPRESS)
+    parser.add_argument('--auto-round', type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument('--only-missing', action='store_true')
     parser.add_argument('--limit', type=int)
     parser.add_argument('--workers', type=int, default=4, choices=range(1, 9))
@@ -379,25 +427,34 @@ def main():
         return
     manifest = latest_manifest(args.game)
     stamp = manifest_stamp(args.game, manifest)
+    if args.auto_manifest is not None and args.auto_manifest != stamp:
+        raise ValueError('资源清单已变更，跳过旧任务')
     index = icon_index(args.game, manifest=manifest)
     if manifest_stamp(args.game) != stamp:
         raise ValueError('游戏资源清单正在变更，请更新完成后重新读取')
     if args.index_only:
         write_index(args.game, index, stamp)
         return
-    records, report = inventory(index)
-    print(json.dumps(report, ensure_ascii=False), flush=True)
+    if args.auto_manifest is not None:
+        records = costume_records(index)
+    else:
+        records, report = inventory(index)
+        print(json.dumps(report, ensure_ascii=False), flush=True)
     if args.prefetch:
         if args.only_missing:
             records = [r for r in records if not r['game_path'].is_file() and not r['bundle'].is_file() and cached_png(r) is None]
         if args.limit is not None:
             records = records[:max(0, args.limit)]
-        result = prefetch(index, records, args.download, args.workers, stamp)
+        result = prefetch(index, records, args.download, args.workers, stamp,
+                          args.game if args.auto_manifest is not None else None, args.auto_round)
         if manifest_stamp(args.game) != stamp:
             raise ValueError('游戏资源清单正在变更，请更新完成后重新读取')
-        write_index(args.game, index, stamp)
+        if args.auto_manifest is None:
+            write_index(args.game, index, stamp)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if result['failed']:
+            if args.auto_manifest is not None and (result['downloaded'] or result['local_extracted']):
+                sys.exit(3)  # This batch made progress, but there is more to fetch.
             sys.exit(2)
 
 

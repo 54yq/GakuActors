@@ -1521,6 +1521,199 @@ struct ExternalStrands : ExternalCloth {
         }
         for(auto h:surfaces)if(!h->tree.empty())h->moved=original;
     }
+
+    // A dense lock can catch the lip of a collar. Three topological rings
+    // then move only a few millimetres, leaving the transition in the cloth.
+    // Retry only a verified residual without concurrent sleeve contacts.
+    // Use the receiver's moving frame and a physical falloff from the patch.
+    template<class Project>
+    void releaseCollar(size_t previous,bool checkedSleeve,Project project){
+        auto& t=torso;
+        const auto count=t.remainingHits-previous;
+        if(!count||count>64||t.tree.empty()||t.crossings(*this,scale)!=count)return;
+        constexpr int span=18;
+        std::vector<unsigned char> ring(cloth.size(),span),seen(t.locks.size());
+        std::vector<size_t> patch,faces;
+        auto& initial=t.moved;
+        M carrier{};
+        for(size_t j=0;j<t.locks.size();++j)if(t.hits[j]){
+            auto& f=t.locks[j];
+            auto k=t.firstHit(0,f,t.bounds(initial,f),initial);
+            if(k==SIZE_MAX)return;
+            auto m=matrix(t.samples[t.shell[k][0]].w);
+            for(size_t z=0;z<16;z++)carrier[z]+=m[z]/float(count);
+            for(auto i:f)if(ring[i]){patch.push_back(i);ring[i]=0;}
+            seen[j]=1;faces.push_back(j);
+        }
+        if(patch.empty())return;
+        P middle{},rest{};
+        for(auto i:patch){middle=add(middle,posed[i]);rest=add(rest,cloth[i].rest);}
+        middle=mul(middle,1.f/patch.size());
+        // Disconnected contacts outside the falloff cannot be treated as
+        // a single translation. Leave them to the existing island solver.
+        for(auto i:patch){
+            auto d=sub(posed[i],middle);
+            if(dot(d,d)>.055f*.055f*scale*scale)return;
+        }
+        const float radius=.08f*scale;
+        for(size_t j=0;j<patch.size();++j){
+            auto i=patch[j];
+            for(auto f:t.adjacent[i]){
+                if(!seen[f]){seen[f]=1;faces.push_back(f);}
+                if(ring[i]+1<span)for(auto v:t.locks[f])if(ring[v]==span){
+                    auto d=sub(posed[v],middle);
+                    if(dot(d,d)<radius*radius){ring[v]=ring[i]+1;patch.push_back(v);}
+                }
+            }
+            if(faces.size()>1536||patch.size()>768)return;
+        }
+        // Include edges and faces on the transition to unmoved hair.
+        struct Edge {size_t a,b;float len,cap;};
+        auto mag=[](P a){return std::sqrt(dot(a,a));};
+        std::vector<Edge> links;
+        for(auto [a,b]:edges)if(ring[a]<span||ring[b]<span){
+            float len=mag(sub(posed[a],posed[b]));
+            links.push_back({a,b,len,std::max(len*1.09f+.0004f*scale,mag(sub(initial[a],initial[b])))});
+        }
+        struct Quality {size_t flips{},stretch{};float excess{};};
+        auto quality=[&](const auto& x){
+            Quality q;
+            for(auto f:faces){
+                auto [a,b,c]=t.locks[f];
+                auto normal=[&](const auto& p){return cross(sub(p[b],p[a]),sub(p[c],p[a]));};
+                auto n=normal(posed);q.flips+=dot(n,n)>1.e-12f&&dot(n,normal(x))<0;
+            }
+            for(auto [a,b,len,cap]:links){
+                auto now=mag(sub(x[a],x[b]));
+                q.excess=std::max(q.excess,now-len);
+                q.stretch+=len>=.010f&&now>len*1.2f;
+            }
+            return q;
+        };
+        if(!checkedSleeve&&!sleeves.tree.empty())sleeves.skinShell(*this);
+        auto before=quality(initial);
+        std::vector<float> gain(cloth.size());
+        for(auto i:patch)gain[i]=std::clamp((.055f*scale-mag(sub(posed[i],middle)))/(.040f*scale),0.f,1.f);
+        auto up=col(carrier,4),front=col(carrier,8);
+        auto side=mul(col(carrier,0),rest[0]<0?-1.f:1.f);
+        // Preserve the current solution outside the trapped patch. Search
+        // locally in receiver space, starting with the shortest translations.
+        const auto diagonal=add(up,front);
+        const P axes[]{side,add(side,front),sub(side,front),diagonal,mul(diagonal,-1),
+                       add(side,up),sub(side,up),add(side,diagonal),sub(side,diagonal),
+                       sub(diagonal,side),add(side,sub(up,front)),add(side,sub(front,up))};
+        constexpr float steps[]{.004f,.008f,.014f,.022f,.032f};
+        constexpr size_t end=std::size(steps)*std::size(axes);
+        struct Lane {std::vector<P> pose,offsets;};
+        std::array<Lane,ContactSearch::width> lanes;
+        for(auto& lane:lanes){lane.pose=initial;lane.offsets=offset;}
+        auto test=[&](size_t lane,size_t k,size_t) noexcept->size_t{
+            auto& x=lanes[lane].pose;
+            auto& candidate=lanes[lane].offsets;
+            auto d=steps[k/std::size(axes)];auto axis=axes[k%std::size(axes)];
+            auto delta=mul(unit(axis),d*scale);
+            for(auto i:patch){
+                auto wanted=add(initial[i],delta);
+                x[i]=add(initial[i],mul(sub(wanted,initial[i]),gain[i]));
+            }
+            // A trial must clear the whole collar before we spend time
+            // projecting the arm constraints and relaxing its edge lengths.
+            // These provisional positions never become the accepted pose.
+            for(auto f:faces){
+                auto& a=t.locks[f];
+                if(t.firstHit(0,a,t.bounds(x,a),x)!=SIZE_MAX)return 1;
+            }
+            auto constrain=[&]{
+                for(auto i:patch){
+                    candidate[i]=offset[i];
+                    x[i]=project.trial(i,sub(x[i],initial[i]),candidate[i]);
+                }
+            };
+            constrain();
+            for(int pass=0;pass<(d<.025f?4:6);++pass){
+                for(auto [a,b,len,cap]:links){
+                    auto v=sub(x[a],x[b]);auto l=mag(v);
+                    if(l<=cap)continue;
+                    auto diff=mul(v,1.f-cap/l);
+                    if(ring[a]<span)x[a]=sub(x[a],mul(diff,ring[b]<span?.5f:1.f));
+                    if(ring[b]<span)x[b]=add(x[b],mul(diff,ring[a]<span?.5f:1.f));
+                }
+            }
+            constrain();
+            for(size_t j=0;j<count;++j){
+                auto& f=t.locks[faces[j]];
+                if(t.firstHit(0,f,t.bounds(x,f),x)!=SIZE_MAX)return 1;
+            }
+            auto q=quality(x);
+            if(q.flips>before.flips&&q.stretch<=before.stretch&&q.excess<=before.excess){
+                for(auto f:faces){
+                    auto [a,b,c]=t.locks[f];
+                    auto normal=[&](const auto& p){return cross(sub(p[b],p[a]),sub(p[c],p[a]));};
+                    auto n=normal(posed);float size=dot(n,n);
+                    if(size<=1.e-12f||dot(n,normal(initial))<0)continue;
+                    float amount=.1f*size-dot(n,normal(x));
+                    if(amount<=0)continue;
+                    P g[]{cross(sub(x[b],x[c]),n),cross(sub(x[c],x[a]),n),cross(sub(x[a],x[b]),n)};
+                    float sum=0;
+                    for(int j=0;j<3;j++)if(ring[t.locks[f][j]]<span)sum+=dot(g[j],g[j]);
+                    if(sum>1.e-20f)for(int j=0;j<3;j++){
+                        auto i=t.locks[f][j];
+                        if(ring[i]<span)x[i]=add(x[i],mul(g[j],amount/sum));
+                    }
+                }
+                constrain();q=quality(x);
+            }
+            if(q.flips>before.flips||q.stretch>before.stretch||q.excess>before.excess)return 1;
+            for(auto f:faces){
+                auto& a=t.locks[f];auto box=t.bounds(x,a);
+                auto hit=[&](const auto& s){return !s.tree.empty()&&s.firstHit(0,a,box,x)!=SIZE_MAX;};
+                if(hit(t)||hit(sleeves)||hit(rollShell))return 1;
+            }
+            return 0;
+        };
+        auto best=ContactSearch::choose(lanes.size(),0,end,1,true,test);
+        if(best.index==end)return;
+        auto& x=lanes[best.lane].pose;
+        auto& candidate=lanes[best.lane].offsets;
+        // Pull the candidate back toward the incoming pose. On a
+        // recontact, hold only the obstructed vertices. Limit the
+        // gradient across the transition, then validate the whole patch.
+        auto full=candidate;
+        auto safe=x;
+        for(auto i:patch)gain[i]=.85f;
+        for(int pass=0;pass<5;++pass){
+            for(int sweep=0;sweep<2;++sweep)for(auto [a,b,len,cap]:links){
+                if(gain[b]>gain[a])std::swap(a,b);
+                if(gain[a]<=gain[b])continue;
+                float dist=mag(sub(x[a],initial[a]));
+                if(dist>1.e-6f)gain[a]=std::min(gain[a],gain[b]+(.2f*len+.0003f*scale)/dist);
+            }
+            for(auto i:patch){
+                candidate[i]=full[i];safe[i]=x[i];
+                if(gain[i]>0)safe[i]=project.trial(i,mul(sub(initial[i],x[i]),gain[i]),candidate[i]);
+            }
+            bool clean=true;
+            for(auto f:faces){
+                auto& a=t.locks[f];auto box=t.bounds(safe,a);
+                auto hit=[&](const auto& s){return !s.tree.empty()&&s.firstHit(0,a,box,safe)!=SIZE_MAX;};
+                if(hit(t)||hit(sleeves)||hit(rollShell)){
+                    clean=false;
+                    for(auto i:a)gain[i]*=pass<2?.5f:0.f;
+                }
+            }
+            if(!clean)continue;
+            auto fresh=quality(safe);
+            if(fresh.flips<=before.flips&&fresh.stretch<=before.stretch&&fresh.excess<=before.excess){
+                full=candidate;x.swap(safe);
+            }
+            break;
+        }
+        candidate.swap(full);
+        for(auto i:patch)offset[i]=candidate[i];
+        t.remainingHits=previous;
+        t.moved=t.tested=std::move(x);
+        t.hits.assign(t.locks.size(),0);
+    }
     void solve(){
         ++ticks;contacts=0;
         if(rigidRest()){
@@ -1851,6 +2044,8 @@ struct ExternalStrands : ExternalCloth {
         // releaseRoll refits the helper once using these exact skin matrices.
         // All intervening operations can change hair offsets, not the sleeve.
         separateSurface(baseline,project,true);
+        if(!sourceContact&&torso.remainingHits>previous&&sleeves.remainingHits==initialSleeve&&rollShell.remainingHits==baseline)
+            releaseCollar(previous,checkedSleeve,project);
         if(sourceContact)preserveRestPatches();
         followYaw(contact);
         if(sourceContact)easeContact();

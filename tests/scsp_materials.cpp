@@ -5,7 +5,46 @@
 #include <iostream>
 using namespace GakuActors;
 
+static void checkFaceLight(){
+    using FL=Scsp::FaceLight;
+    const RigMatrix eye={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-2,1};
+    const RigPoint center{0,0,-2};
+    const FL::V global={.3f,1.f,.838f,.2f};
+    auto eval=[&](FL::V dir,RigPoint p,bool ortho=false){
+        return FL::sample({dir,global},eye,p,ortho,eye);
+    };
+    assert(eval({0,0,1,0},center)==global);
+    assert(eval({1,0,0,0},center)[0]==1.f);
+    auto dark=eval({0,0,-1,0},center);
+    assert(dark[0]>1.9f);
+    for(int i=1;i<4;++i)assert(dark[i]==global[i]);
+    assert(eval({0,0,0,1},center)==global);
+    assert(eval({1,0,0,0},{})==global);
+    assert(eval({0,0,1,0},{0,1,0})==global);
+    assert(eval({0,0,NAN,0},center)==global);
+    assert(FL::sample({{1,0,0,0},global},eye,center,false,{})==global);
+    // Perspective rays change off axis, orthographic and world-space
+    // lights do not. Mirror the X and Z axes together for the rear view.
+    auto side=eval({1,0,0,0},{2,0,-2});
+    assert(side[0]>1.69f&&side[0]<1.72f);
+    assert(eval({1,0,0,0},{2,0,-2},true)[0]==1.f);
+    assert(eval({1,0,0,1},{2,0,-2})[0]==1.f);
+    auto rear=eye;rear[0]=rear[10]=-1;
+    assert(FL::sample({{0,0,1,0},global},rear,center,false,eye)==dark);
+    assert(FL::sample({{0,0,1,1},global},rear,center,false,eye)==global);
+    auto scaled=eye;scaled[10]=.37f;
+    assert(FL::sample({{0,0,-1,0},global},eye,center,false,scaled)==dark);
+    float last=3;
+    for(int i=-1000;i<=1000;++i){
+        float c=.001f*i;
+        auto value=eval({std::sqrt(std::max(0.f,1-c*c)),0,c,0},center);
+        assert(value[0]<=last&&value[0]>=global[0]);
+        last=value[0];
+    }
+}
+
 static void checkFaceShade(){
+    checkFaceLight();
     using Json=nlohmann::json;
     const std::string key="face/08_face_00_col";
     auto legacy=Json::object();

@@ -43,6 +43,22 @@ class SourceSkin(unittest.TestCase):
             self.assertEqual(hair_slot(label), hair_slot(name))
         self.assertIsNone(hair_slot('hairNapePin'))
 
+    def test_reflection_follows_bound_material_and_prefab(self):
+        from scsp_materials import renderer_name, source_renderers
+        value = SimpleNamespace(m_Texture=SimpleNamespace(path_id=87))
+        mat = SimpleNamespace(m_Name='M_hair_42',m_SavedProperties=SimpleNamespace(
+            m_TexEnvs=[('_AngelRingTex',value)]))
+        pin = SimpleNamespace(m_Name='M_Acce_pin',m_SavedProperties=mat.m_SavedProperties)
+        for name in ('thinhair','FrontHairB','Wisps'):
+            self.assertEqual(hair_slot(renderer_name(name,[mat])), 'backHair')
+            self.assertIsNone(hair_slot(renderer_name(name,[pin])))
+        owner = lambda f: SimpleNamespace(assets_file=f,assetsfile=f,type=SimpleNamespace(name='SkinnedMeshRenderer'))
+        hair, old, other = owner(1),owner(2),owner(3)
+        env = SimpleNamespace(objects=[old,hair,other],container={'dep/m_hair_04.fbx':old})
+        self.assertEqual(list(source_renderers(env)),env.objects)
+        env.container['m_hair_04_001.prefab']=hair
+        self.assertEqual(list(source_renderers(env)),[hair,other])
+
     def test_segmented_hair_slots(self):
         for name, slot in [('FrontHair', 'frontHair'), ('frontHair02', 'frontHair'),
                            ('sideHair_01', 'sideHair'), ('BACKHAIR-2', 'backHair'),

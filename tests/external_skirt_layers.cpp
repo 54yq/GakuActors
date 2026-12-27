@@ -96,7 +96,37 @@ static void checkWideSpans(){
     }
 }
 
+
+// Thin hems can fold past a right angle under the input skin alone.
+// Test mirrored winding and scale without any game assets.
+static void checkSupportedFold(){
+    const RigMatrix identity{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    for(float scale:{.5f,1.f,2.f})for(float sign:{-1.f,1.f})
+    for(float a:{135.f,150.f,165.f,174.f,178.f}){
+        ExternalCloth c;c.scale=scale;
+        for(P v:{P{0,0,0},P{.075f,0,0},P{.035f,.0015f,0},P{.006f,-.024f,0}}){
+            c.cloth.push_back({v,{}});
+            c.posed.push_back(c.mul(v,scale));
+            c.blend.push_back(identity);
+        }
+        float r=a*.01745329252f;
+        c.posed[2][1]=scale*.0015f*std::cos(r);
+        c.posed[2][2]=scale*.0015f*sign*std::sin(r);
+        c.faces={{0,1,2},{1,0,3}};
+        c.offset.resize(4);
+        c.skirtLayers.bend.prepare(c);
+        c.finishLayers(false);
+        auto at=[&](size_t j){return c.add(c.posed[j],c.offset[j]);};
+        auto axis=c.sub(at(1),at(0));
+        auto n=c.cross(axis,c.sub(at(2),at(0))),m=c.cross(c.sub(at(3),at(0)),axis);
+        auto old=c.cross(c.posed[1],c.posed[2]);
+        check(c.dot(n,old)>0&&m[2]>0,"hem turned inside out while opening a crease");
+        check(c.dot(c.unit(n),c.unit(m))>.35f,"skinned sliver pinned against winding");
+    }
+}
+
 static void checkHinges(){
+    checkSupportedFold();
     for(float scale:{.5f,1.f,2.f}){
         ExternalCloth c;c.scale=scale;
         for(P v:{P{0,0,0},P{.08f,0,0},P{.04f,.06f,0},P{.04f,-.06f,0},P{.25f,.25f,.04f}}){

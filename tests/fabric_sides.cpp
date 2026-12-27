@@ -2,6 +2,34 @@
 #include <cassert>
 using namespace GakuActors;
 
+static void checkCoplanarShell(){
+    ExternalPart p;
+    p.vertices={{0,0,0},{1,0,0},{0,1,0},{1,1,0}};
+    p.triangles={0,1,2,2,1,3};
+    p.normals.assign(4,{0,0,1});p.uv.resize(4);p.skin.resize(4);
+    ExternalCloth cloth;
+    FabricSides sides;
+    std::vector<DrawCorners::Color> colors(4,{81,0,0,144});
+    assert(!sides.biasCoplanarShell(p,colors,1));
+    sides.append(p,nullptr,cloth);
+    assert(sides.added==2&&p.vertices.size()==8);
+    colors.resize(8,colors[0]);
+    assert(!sides.biasCoplanarShell(p,colors,0));
+    // Width on one end of the second face keeps that face active.
+    // On the first face only the reverse side is initially flat.
+    colors[0][2]=3;colors[3][2]=colors[7][2]=0x2c;
+    colors[5][2]=0x40;
+    auto saved=colors;
+    assert(sides.biasCoplanarShell(p,colors,3)==2);
+    saved[4][2]=saved[6][2]=0x10;
+    assert(colors==saved);
+    colors[0][2]=0;
+    assert(sides.biasCoplanarShell(p,colors,2)==3);
+    saved[0][2]=saved[1][2]=saved[2][2]=0x10;
+    assert(colors==saved);
+    assert(!sides.biasCoplanarShell(p,colors,2)&&colors==saved);
+}
+
 static void checkBoundaryAliases(){
     using C=ExternalCloth;
     ExternalPart p;
@@ -136,6 +164,7 @@ int main(){
         try{ids.lookup(5);}catch(const std::out_of_range&){rejected=true;}
         assert(rejected);
     }
+    checkCoplanarShell();
     checkBoundaryAliases();
     checkLining();
     ExternalPart p;

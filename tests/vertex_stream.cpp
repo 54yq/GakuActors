@@ -10,16 +10,52 @@ static int acquired{},released{},forwarded{};
 static bool conflict=true,blockWrites;
 static int writerRequests;
 static Buffer* expected;
-static void STDMETHODCALLTYPE indexed(Context* c,UINT n,UINT,INT){
-    assert(n>0);
+struct DrawArgs {
+    Context* context;
+    UINT indices,instances,start;
+    INT base;
+    UINT first;
+    bool isInstanced;
+    bool operator==(const DrawArgs&) const=default;
+};
+static DrawArgs lastDraw{};
+static int callbacks,issueCount;
+static Context* expectedContext;
+static void onTriangle(Context* c,void (*issue)(void*),void* user){
+    assert(c==expectedContext&&issue);
+    ++callbacks;
+    const int before=forwarded;
+    for(int i=0;i<issueCount;++i){
+        issue(user);
+        assert(forwarded==before+1);
+    }
+}
+static void competing(Context*,void (*)(void*),void*){assert(false);}
+static void record(DrawArgs args){
+    assert(args.indices>0&&args.context==expectedContext);
+    if(args.isInstanced)assert(args.first==7);
+    lastDraw=args;
     ComPtr<Buffer> actual;
-    c->IAGetVertexBuffers(0,1,&actual,nullptr,nullptr);
+    args.context->IAGetVertexBuffers(0,1,&actual,nullptr,nullptr);
     assert(actual.Get()==expected);
     ++forwarded;
 }
-static void STDMETHODCALLTYPE many(Context* c,UINT n,UINT,UINT s,INT b,UINT i){
-    assert(i==7);
-    indexed(c,n,s,b);
+static void STDMETHODCALLTYPE indexed(Context* c,UINT n,UINT start,INT base){
+    record({c,n,1,start,base,0,false});
+}
+static void STDMETHODCALLTYPE many(Context* c,UINT n,UINT count,UINT s,INT b,UINT i){
+    record({c,n,count,s,b,i,true});
+}
+static void checkTriangle(Context* c,bool multi,UINT instances,int attempts){
+    // Negative attempts mean there must be no callback. A callback can skip or
+    // repeat its continuation, but the original draw must run exactly once.
+    const int calls=callbacks,draws=forwarded;
+    issueCount=attempts;
+    const DrawArgs wanted{c,3,instances,11,-4,multi?7u:0u,multi};
+    if(multi)instanced(c,3,instances,11,-4,7);
+    else draw(c,3,11,-4);
+    assert(lastDraw==wanted&&forwarded==draws+1);
+    assert(callbacks==calls+(attempts>=0));
 }
 static GakuStatus lease(void*,uint32_t count,const GakuHookRequest* req){
     if(count==Writes::targets.size()){
@@ -33,6 +69,9 @@ static GakuStatus lease(void*,uint32_t count,const GakuHookRequest* req){
     }
     ++acquired;
     assert(count==2&&req[0].target!=req[1].target);
+    auto table=*reinterpret_cast<void***>(expectedContext);
+    assert(req[0].target==table[12]&&req[0].detour==reinterpret_cast<void*>(&draw));
+    assert(req[1].target==table[20]&&req[1].detour==reinterpret_cast<void*>(&instanced));
     if(conflict)return GAKU_E_CONFLICT;
     *req[0].original=reinterpret_cast<void*>(indexed);
     *req[1].original=reinterpret_cast<void*>(many);
@@ -73,13 +112,27 @@ int main(int argc,char**){
     assert(g->add(ib.Get(),vertices)&&!g->add(ib.Get(),vertices));
     auto local=g->parts.at(ib.Get()).local;
     assert(!publish(g)&&!acquired);
+    expectedContext=c.Get();
     hooks.acquireBatch=lease;
     hooks.release=release;
-    assert(!publish(g)&&acquired==1&&!active.load());
+    assert(!publish(g)&&!active.load());
+    assert(attach(c.Get(),onTriangle)==GAKU_E_CONFLICT&&acquired==2);
     conflict=false;
-    assert(publish(g)&&acquired==2);
+    const bool dlssFirst=blockWrites;
+    if(dlssFirst){
+        assert(attach(c.Get(),onTriangle)==GAKU_OK&&!active.load()&&!writerRequests);
+        checkTriangle(c.Get(),false,1,1);
+    }
+    assert(publish(g)&&acquired==3);
+    if(!dlssFirst){
+        checkTriangle(c.Get(),true,1,-1);
+        assert(attach(c.Get(),onTriangle)==GAKU_OK);
+    }
+    assert(attach(c.Get(),onTriangle)==GAKU_OK&&acquired==3);
+    assert(attach(c.Get(),competing)==GAKU_E_CONFLICT);
+    assert(detach(competing)!=GAKU_OK);
     auto second=std::make_shared<Group>();
-    assert(second->add(other.Get(),vertices)&&publish(second)&&acquired==2);
+    assert(second->add(other.Get(),vertices)&&publish(second)&&acquired==3);
     assert(!publish(g));
     assert(writerRequests==1&&g->tracking==!blockWrites&&second->tracking==g->tracking);
     remove(second);
@@ -97,6 +150,18 @@ int main(int argc,char**){
         assert(b.Get()==aux.Get()&&sb==12&&ob==4);
     };
     auto set=[&](Buffer* b){c->IASetIndexBuffer(b,DXGI_FORMAT_R16_UINT,0);};
+    set(ib.Get());bind(src.Get());expected=src.Get();
+    for(int attempts:{0,1,2}){
+        checkTriangle(c.Get(),false,1,attempts);
+        checkTriangle(c.Get(),true,1,attempts);
+        verify();
+    }
+    checkTriangle(c.Get(),true,2,-1);
+    assert(!g->draws&&!g->copies);
+    assert(detach(onTriangle)==GAKU_OK&&!released);
+    checkTriangle(c.Get(),false,1,-1);
+    assert(attach(c.Get(),onTriangle)==GAKU_OK&&acquired==3);
+    const int initial=forwarded,triangleCalls=callbacks;
     set(other.Get());bind(src.Get());expected=src.Get();
     draw(c.Get(),indices,0,0);
     set(ib.Get());
@@ -107,7 +172,7 @@ int main(int argc,char**){
     bind(src.Get(),24);draw(c.Get(),indices,0,0);
     bind(src.Get(),40,4);draw(c.Get(),indices,0,0);
     bind(fixed.Get());expected=fixed.Get();draw(c.Get(),indices,0,0);
-    assert(!g->draws&&forwarded==8);
+    assert(!g->draws&&forwarded==initial+8);
     bind(src.Get());
     std::array<unsigned char,bytes> data{};
     for(unsigned step=0;step<3;++step){
@@ -127,7 +192,7 @@ int main(int argc,char**){
         assert(!std::memcmp(m.pData,data.data(),bytes));
         c->Unmap(read.Get(),0);
     }
-    assert(forwarded==14&&g->draws==6);
+    assert(forwarded==initial+14&&g->draws==6);
     assert(g->copies==(blockWrites?6:3)&&g->bytes==g->copies*bytes);
     if(!blockWrites){
         auto check=[&](uint64_t copies){
@@ -204,11 +269,18 @@ int main(int argc,char**){
     verify();
     expected=src.Get();
     draw(c.Get(),indices,0,0);
+    assert(callbacks==triangleCalls);
+    checkTriangle(c.Get(),true,1,1); // Removing the last actor preserves DLSS.
+    if(!dlssFirst)assert(detach(onTriangle)==GAKU_OK);
     shutdown();
     assert(released==(blockWrites?2:12)&&!enabled());
+    checkTriangle(c.Get(),false,1,-1);
+    checkTriangle(c.Get(),true,1,-1);
     instanced(c.Get(),indices,1,0,0,7);
     verify();
-    assert(forwarded==before+3);
+    assert(forwarded==before+6);
+    puts(dlssFirst?"PASS shared indexed draws: DLSS first, provider exited first":
+                   "PASS shared indexed draws: Actors first, client detached first");
     std::puts(blockWrites?"Writer conflict: copied every draw":"Writes: same-pointer DISCARD, NO_OVERWRITE, command list, frame boundary and buffer swap passed");
     puts("WARP vertex streams: registration, conflict, forwarding, DISCARD, full readback, state restoration and teardown passed");
 }

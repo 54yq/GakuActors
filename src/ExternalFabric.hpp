@@ -130,6 +130,33 @@ struct FabricSides {
     size_t added{};
     using P=RigPoint;
     using C=ExternalCloth;
+    // A generated reverse triangle puts an inverted hull exactly on the
+    // base surface when all three outline widths are zero. The renderer
+    // must keep the outline pass for other triangles. Retain both sides,
+    // using the smallest native outline depth step only on flat shells.
+    size_t biasCoplanarShell(const ExternalPart& part,std::vector<DrawCorners::Color>& colors,
+                             size_t active)const{
+        const auto& tri=part.triangles;
+        const size_t n=colors.size();
+        if(!active||!added||added>tri.size()/3||n!=part.vertices.size()||mirroredSources.size()>n)return 0;
+        const size_t first=n-mirroredSources.size();
+        size_t changed=0;
+        auto bias=[&](int a,int b,int c){
+            if((colors.at(a)[2]|colors.at(b)[2]|colors.at(c)[2])&15)return;
+            for(int i:{a,b,c}){
+                auto& blue=colors[i][2];
+                if(!blue){blue=16;++changed;}
+            }
+        };
+        // Use the actual appended triangles. Indexed meshes can share a
+        // reverse corner and the two windings can have different masks.
+        for(size_t k=tri.size()-3*added;k<tri.size();k+=3){
+            int a=tri[k],b=tri[k+1],c=tri[k+2];
+            bias(a,b,c);
+            bias(mirroredSources.at(a-first),mirroredSources.at(b-first),mirroredSources.at(c-first));
+        }
+        return changed;
+    }
     static std::vector<int> openTriangles(const ExternalPart& part){
         const auto& tris=part.triangles;
         std::map<P,int> weld;

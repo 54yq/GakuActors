@@ -1,5 +1,6 @@
 #pragma once
 #include <GakuPlugin.h>
+#include <GakuIndexedDraw.h>
 #include "ExternalVertexWrites.hpp"
 #include <wrl/client.h>
 #include <atomic>
@@ -64,6 +65,7 @@ using Registry=std::unordered_map<Buffer*,Owner>;
 inline std::atomic<std::shared_ptr<const Registry>> active;
 inline GakuHookService hooks{};
 inline void *targets[2]{},*originals[2]{};
+inline std::atomic<GakuIndexedTriangleFn> triangle{};
 
 class Binding {
     Owner owner;
@@ -121,33 +123,73 @@ public:
     }
 };
 
+template<class Draw>
+inline void dispatch(Context* c,UINT n,UINT instances,UINT start,INT base,Draw original){
+    // The fullscreen triangle and the large skinned mesh paths are disjoint.
+    // Never query the host, allocate a callback list or lock across a draw.
+    if(n==3&&instances==1){
+        if(auto callback=triangle.load(std::memory_order_acquire)){
+            struct Call {
+                Draw& original;
+                bool issued=false;
+                static void issue(void* p){
+                    auto& call=*static_cast<Call*>(p);
+                    if(!std::exchange(call.issued,true))call.original();
+                }
+            } call{original};
+            try {callback(c,Call::issue,&call);} catch(...) {}
+            if(!call.issued)Call::issue(&call);
+            return;
+        }
+    }
+    Binding binding(c,n,instances,start,base);
+    original();
+}
 inline void STDMETHODCALLTYPE draw(Context* c,UINT n,UINT start,INT base){
-    Binding binding(c,n,1,start,base);
-    reinterpret_cast<decltype(&draw)>(originals[0])(c,n,start,base);
+    dispatch(c,n,1,start,base,[&]{
+        reinterpret_cast<decltype(&draw)>(originals[0])(c,n,start,base);
+    });
 }
 inline void STDMETHODCALLTYPE instanced(Context* c,UINT n,UINT count,UINT start,INT base,UINT first){
-    Binding binding(c,n,count,start,base);
-    reinterpret_cast<decltype(&instanced)>(originals[1])(c,n,count,start,base,first);
+    dispatch(c,n,count,start,base,[&]{
+        reinterpret_cast<decltype(&instanced)>(originals[1])(c,n,count,start,base,first);
+    });
 }
 
 inline bool enabled() noexcept {return hooks.acquireBatch&&hooks.release;}
+inline GakuStatus ensureIndexed(Context* c) noexcept {
+    if(!c)return GAKU_E_INVALID_ARGUMENT;
+    if(!enabled())return GAKU_E_UNAVAILABLE;
+    auto table=*reinterpret_cast<void***>(c);
+    if(targets[0]||targets[1])
+        return targets[0]==table[12]&&targets[1]==table[20]?GAKU_OK:GAKU_E_CONFLICT;
+    GakuHookRequest batch[]{
+        {table[12],reinterpret_cast<void*>(&draw),&originals[0]},
+        {table[20],reinterpret_cast<void*>(&instanced),&originals[1]}
+    };
+    auto status=hooks.acquireBatch(hooks.context,2,batch);
+    if(status==GAKU_OK)for(int i=0;i<2;++i)targets[i]=batch[i].target;
+    return status;
+}
+inline GakuStatus attach(Context* c,GakuIndexedTriangleFn callback) noexcept {
+    if(!callback)return GAKU_E_INVALID_ARGUMENT;
+    auto prior=triangle.load(std::memory_order_acquire);
+    if(prior&&prior!=callback)return GAKU_E_CONFLICT;
+    auto status=ensureIndexed(c);
+    if(status==GAKU_OK)triangle.store(callback,std::memory_order_release);
+    return status;
+}
+inline GakuStatus detach(GakuIndexedTriangleFn callback) noexcept {
+    if(!callback)return GAKU_E_INVALID_ARGUMENT;
+    return triangle.compare_exchange_strong(callback,nullptr)?GAKU_OK:GAKU_E_CONFLICT;
+}
 inline bool publish(const Owner& group){
     if(!enabled()||!group||group->parts.empty()||!group->context)return false;
     auto snapshot=active.load(std::memory_order_acquire);
     auto next=snapshot?std::make_shared<Registry>(*snapshot):std::make_shared<Registry>();
     for(auto& [ib,part]:group->parts)
         if(!next->emplace(ib,group).second)return false;
-    // D3D11 DrawIndexed and DrawIndexedInstanced. Lease both through Loader
-    // or leave all of Unity's bindings untouched. Respect existing owners.
-    auto table=*reinterpret_cast<void***>(group->context.Get());
-    GakuHookRequest batch[]{
-        {table[12],reinterpret_cast<void*>(&draw),&originals[0]},
-        {table[20],reinterpret_cast<void*>(&instanced),&originals[1]}
-    };
-    if(!targets[0]&&!targets[1]){
-        if(hooks.acquireBatch(hooks.context,2,batch)!=GAKU_OK)return false;
-        for(int i=0;i<2;++i)targets[i]=batch[i].target;
-    }else if(targets[0]!=table[12]||targets[1]!=table[20])return false;
+    if(ensureIndexed(group->context.Get())!=GAKU_OK)return false;
     group->tracking=Writes::acquire(hooks,group->context.Get());
     active.store(std::move(next),std::memory_order_release);
     return true;
@@ -166,6 +208,7 @@ inline void remove(Owner& group) noexcept {
     group.reset();
 }
 inline void shutdown() noexcept {
+    triangle.store(nullptr,std::memory_order_release);
     active.store({},std::memory_order_release);
     for(auto& t:targets)if(t&&hooks.release&&hooks.release(hooks.context,t)==GAKU_OK)t=nullptr;
     Writes::release(hooks);

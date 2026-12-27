@@ -62,6 +62,11 @@ struct ExternalRig {
 };
 struct TargetBone { RigMatrix bind; void* transform{}; };
 using TargetRig=std::map<std::string,TargetBone>;
+struct RigDrapes {
+    std::map<RigPoint,std::pair<size_t,float>> ornaments;
+    std::set<RigPoint> border;
+};
+
 struct RigPlan {
     struct Binding {std::string source,parent,target,method;size_t corners;};
     std::vector<Binding> bindings;
@@ -70,6 +75,7 @@ struct RigPlan {
     size_t nativeTransitions{};
     std::array<size_t,3> nativeLayers{};
     std::set<RigPoint> panels;
+    RigDrapes drapes;
     bool invertedNormals{};
     std::map<std::string,std::string> secondary;
     std::map<std::string,size_t> weightedTargets;

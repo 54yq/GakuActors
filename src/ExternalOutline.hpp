@@ -234,7 +234,11 @@ struct Stats {
     const char* origin="legacy";
     // The inverted hull is a separate draw. At zero width a reversed
     // fabric triangle can paint solid ink on top of the base triangle.
-    bool removedShell(size_t active)const{return width!=0&&active==0;}
+    // An unfitted material can also start at zero width. Mirrored sheets
+    // still overlap their original triangles even if no width was edited.
+    bool removedShell(size_t active,size_t reversed=0)const{
+        return active==0&&(width!=0||reversed!=0);
+    }
 };
 // Campus/Actor/Default LightMode tags (not the human-readable pass names).
 inline constexpr const char* shellPasses[]{

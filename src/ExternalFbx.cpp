@@ -1,4 +1,5 @@
 #include "ExternalFbx.hpp"
+#include "ExternalCgssHead.hpp"
 #include "../vendor/ufbx/ufbx.c"
 #include <map>
 #include <algorithm>
@@ -24,6 +25,7 @@ ExternalRig ReadExternalRig(const std::filesystem::path& source){
     std::unique_ptr<ufbx_scene,decltype(&ufbx_free_scene)> scene(ufbx_load_memory(bytes.data(),bytes.size(),&opts,&error),ufbx_free_scene);
     if(!scene)throw std::runtime_error("FBX parse failed");
     ExternalRig rig;
+    CgssHead::Controls controls;
     auto& parts=rig.parts;
     std::map<ufbx_skin_cluster*,int> ids;
     size_t morphBytes=0;
@@ -88,6 +90,7 @@ ExternalRig ReadExternalRig(const std::filesystem::path& source){
                 auto normal=ufbx_vec3_normalize(ufbx_transform_direction(&normalMatrix,ufbx_get_vertex_vec3(&mesh->vertex_normal,i)));
                 part.normals.push_back({float(normal.x),float(normal.y),float(normal.z)});
                 auto vi=mesh->vertex_indices[i];
+                if(part.meshName=="ActorsHair"&&part.authoredName.starts_with("ActorsHair_"))controls[groups.at(slot)].push_back(vi);
                 if(vi>=skin->vertices.count)throw std::runtime_error("Invalid control point");
                 auto sv=skin->vertices[vi];
                 RigWeight w{};float total=0;
@@ -139,6 +142,7 @@ ExternalRig ReadExternalRig(const std::filesystem::path& source){
             for(auto& bone:*list)if(auto it=names.find(bone);it!=names.end())bone=it->second;
     }
     else throw std::runtime_error("Unknown skeleton profile");
+    CgssHead::repair(rig,controls);
     return rig;
 }
 std::vector<ExternalPart> ReadExternalFbx(const std::filesystem::path& source){

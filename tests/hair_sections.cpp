@@ -54,6 +54,8 @@ static void checkDrawSections(){
 // Optional arguments: native target.json followed by converted SCSP FBXs.
 int wmain(int argc,wchar_t** argv){
     checkDrawSections();
+    assert(HairField::scspSlot("HairDetail_FrontHairB")=="backhair");
+    assert(HairField::scspSlot("hairdetail_thinhair")=="backhair");
     assert(HairField::scspSlot("FrontHair")=="fronthair");
     assert(HairField::scspSlot("frontHair02")=="fronthair");
     assert(HairField::scspSlot("sideHair_01")=="sidehair");

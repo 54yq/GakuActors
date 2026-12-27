@@ -22,6 +22,8 @@ def transform_offset(node, offset):
 
 
 def hair_slot(name):
+    if name.casefold().startswith('hairdetail_'):
+        return 'backHair'
     # Keep the three GLH1 tables. Only numbered segments of known hair
     # families qualify, never hair ornaments or arbitrary suffixes.
     base = re.sub(r'[_-]?[0-9]+$', '', name.casefold())
@@ -75,9 +77,17 @@ def extract_scsp(bundles, dest, color, highlight=None):
     from UnityPy.helpers.MeshHelper import MeshHandler
     meshes,materials,cubes,colors={},{},{},set()
     eyes,high_ids={},set()
+    from scsp_materials import hair_container
     segments,front_ids=set(),set()
+    selected, candidates_by_mesh = {}, []
+    ring_materials = set()
     for path in sorted(p for p in bundles.iterdir() if p.suffix.lower() in ('.unity3d','.bundle')):
-        for obj in UnityPy.load(path.read_bytes()).objects:
+        env = UnityPy.load(path.read_bytes())
+        prefab = any(hair_container(name,'prefab') for name in env.container.keys())
+        for obj in env.objects:
+            if prefab and obj.type.name=='SkinnedMeshRenderer':
+                skin = obj.read()
+                selected.setdefault(skin.m_Mesh.path_id,set()).update(m.path_id for m in skin.m_Materials)
             if obj.type.name=='Material':
                 mat=obj.read()
                 if highlight and mat.m_Name in ('M_eye_L','M_eye_R'):
@@ -86,6 +96,8 @@ def extract_scsp(bundles, dest, color, highlight=None):
                 refs={k:v.m_Texture.path_id for k,v in mat.m_SavedProperties.m_TexEnvs}
                 diffuse = refs.get('_MainTex') or refs.get('_BaseTex')
                 if diffuse and refs.get('_AngelRingTex'):
+                    if mat.m_Name.casefold().startswith('m_hair_'):
+                        ring_materials.add(obj.path_id)
                     materials.setdefault(diffuse, []).append((refs['_AngelRingTex'],obj.read_typetree()))
             elif obj.type.name=='Texture2D':
                 name=obj.read().m_Name.casefold()
@@ -99,28 +111,37 @@ def extract_scsp(bundles, dest, color, highlight=None):
                     cubes[obj.path_id]=bytes(cube.get_image_data())
             elif obj.type.name=='Mesh':
                 mesh=obj.read()
-                name=hair_slot(mesh.m_Name)
-                # Shared dependencies also contain unrelated untangented hair.
-                if not name or mesh.m_VertexData.m_Channels[2].dimension!=4:
+                if len(mesh.m_VertexData.m_Channels)<3 or mesh.m_VertexData.m_Channels[2].dimension!=4:
                     continue
-                segment = mesh.m_Name.casefold()
-                if segment in segments:
-                    raise ValueError('Use a single hairstyle per bundle directory')
-                segments.add(segment)
-                if name == 'frontHair':
-                    front_ids.add(obj.path_id)
-                h=MeshHandler(mesh)
-                h.process()
-                # Only a genuinely absent TEXCOORD1 uses the zero vector.
-                # Reject incomplete streams rather than copying albedo UVs.
-                if h.m_UV1 is None and mesh.m_VertexData.m_Channels[5].dimension==0:
-                    h.m_UV1=[(0.,0.)]*len(h.m_Vertices)
-                if not len(h.m_UV0)==len(h.m_UV1)==len(h.m_Vertices): raise ValueError(mesh.m_Name)
-                rows = meshes.setdefault(name, [])
-                if len(rows) + len(h.m_Vertices) > 60000:
-                    raise ValueError('Hair source too large')
-                rows.extend(list(a[:2])+list(b[:2])+list(c[:3]) for a,b,c in
-                            zip(h.m_UV0,h.m_UV1,h.m_Vertices))
+                candidates_by_mesh.append((obj.path_id,mesh))
+    # External references may appear after the mesh in bundle order. Wait for
+    # the selected renderers and their material references before classifying.
+    for mesh_id,mesh in candidates_by_mesh:
+        if selected and mesh_id not in selected:
+            continue
+        segment = mesh.m_Name.split('(')[0].casefold()
+        name = hair_slot(segment)
+        if not name and selected.get(mesh_id,set()) & ring_materials:
+            name = 'backHair'  # same table as the exported HairDetail_ label
+        if not name:
+            continue
+        if segment in segments:
+            raise ValueError('Use a single hairstyle per bundle directory')
+        segments.add(segment)
+        if name == 'frontHair':
+            front_ids.add(mesh_id)
+        h=MeshHandler(mesh)
+        h.process()
+        # Only a genuinely absent TEXCOORD1 uses the zero vector.
+        # Reject incomplete streams rather than copying albedo UVs.
+        if h.m_UV1 is None and mesh.m_VertexData.m_Channels[5].dimension==0:
+            h.m_UV1=[(0.,0.)]*len(h.m_Vertices)
+        if not len(h.m_UV0)==len(h.m_UV1)==len(h.m_Vertices): raise ValueError(mesh.m_Name)
+        rows = meshes.setdefault(name, [])
+        if len(rows) + len(h.m_Vertices) > 60000:
+            raise ValueError('Hair source too large')
+        rows.extend(list(a[:2])+list(b[:2])+list(c[:3]) for a,b,c in
+                    zip(h.m_UV0,h.m_UV1,h.m_Vertices))
     candidates = [pair for key in colors.intersection(materials) for pair in materials[key]]
     if not candidates:
         raise ValueError(f'发型贴图 {color.stem} 没有对应的反光材质')

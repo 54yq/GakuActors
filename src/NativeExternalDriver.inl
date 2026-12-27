@@ -127,6 +127,7 @@
             std::array<float,4> last{};
         };
         std::vector<Plane> planes;
+        SekaiFace::Look sekai;
         void* head{};
         RigMatrix faceBind{};
         std::array<RigMatrix,2> eyeBind{};
@@ -156,6 +157,14 @@
                 size_t count{};
                 std::vector<Scsp::RimVertex> vertices;
             };
+            struct Face {
+                std::vector<void*> materials;
+                void *light{},*param{};
+                const void *read{},*write{};
+                Scsp::FaceLight::V last{};
+                uint64_t writes{};
+                bool failed{};
+            } face;
             std::vector<Part> parts;
             void* head{};
             const void *position{},*main{},*view{},*projection{};
@@ -274,22 +283,57 @@
             ++s.updates;
         }catch(...){s.failed=true;Trace("Live surface matrix update failed");}
     }
-    void TickScspRim(ExternalDriver::Rim& r){
-        if(!r.main||r.failed||r.parts.empty())return;
+    void TickScspFaceLight(ExternalDriver::Rim::Face& face,const RigMatrix& view,
+                           RigPoint eye,bool ortho,const RigMatrix& head,
+                           std::optional<Scsp::FaceLight::Globals>& globals){
+        if(face.materials.empty()||face.failed)return;
         try{
-            auto camera=Call(r.main),head=handleTarget_(r.head);
-            if(!camera||!head)return;
-            auto position=Call(r.position,head);if(!position)return;
-            RigPoint p{};
-            std::memcpy(p.data(),unbox_(position),sizeof(p));
+            auto key=handleTarget_(face.param);
+            if(!key)return;
+            if(!globals){
+                auto read=[&](void* name){
+                    if(!name)throw std::runtime_error("SCSP light key");
+                    void* args[]{name};
+                    auto box=Call(face.read,nullptr,args);
+                    if(!box)throw std::runtime_error("SCSP light vector");
+                    Scsp::FaceLight::V result{};
+                    std::memcpy(result.data(),unbox_(box),sizeof(result));
+                    for(auto x:result)if(!std::isfinite(x))throw std::runtime_error("SCSP light value");
+                    return result;
+                };
+                globals=Scsp::FaceLight::Globals{read(handleTarget_(face.light)),read(key)};
+            }
+            auto value=Scsp::FaceLight::sample(*globals,view,eye,ortho,head);
+            if(face.writes&&value==face.last)return;
+            void* args[]{key,value.data()};
+            for(auto h:face.materials)
+                if(auto mat=handleTarget_(h))Call(face.write,mat,args);
+            face.last=value;++face.writes;
+        }catch(...){face.failed=true;Trace("SCSP face lighting stopped");}
+    }
+    void TickScspRim(ExternalDriver& d,std::optional<Scsp::FaceLight::Globals>& globals){
+        auto& r=d.rim;
+        if(!r.main||r.failed||(r.parts.empty()&&r.face.materials.empty()))return;
+        try{
+            auto camera=Call(r.main);if(!camera)return;
+            const auto& pose=d.sourcePose;
+            const auto& head=pose.timing.shown;
+            const bool sampled=!pose.failed&&pose.updates;
+            RigPoint p{head[12],head[13],head[14]};
+            if(!sampled){
+                auto node=handleTarget_(r.head);if(!node)return;
+                auto position=Call(r.position,node);if(!position)return;
+                std::memcpy(p.data(),unbox_(position),sizeof(p));
+            }
             auto view=Call(r.view,camera);if(!view)return;
-            RigMatrix m{};
-            std::memcpy(m.data(),unbox_(view),sizeof(m));
-            p=EyePoint(m,p);
+            RigMatrix m{},cameraView{};
+            std::memcpy(cameraView.data(),unbox_(view),sizeof(cameraView));
+            p=EyePoint(cameraView,p);
             auto projection=Call(r.projection,camera);if(!projection)return;
             std::memcpy(m.data(),unbox_(projection),sizeof(m));
             float w=m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15];
             if(!(w>.001f))return;
+            if(sampled)TickScspFaceLight(r.face,cameraView,p,std::abs(m[15])>.5f,head,globals);
             // Project a 1.6 m reference height. Perspective and orthographic
             // cameras both include zoom in the vertical projection coefficient.
             int step=Scsp::rimStep(.8f*std::abs(m[5])/w);
@@ -406,6 +450,11 @@
                     {"earlyPairs",t.earlyPairs},{"earlyRepeats",t.earlyRepeats},{"renderPairs",t.renderPairs},
                     {"renderRepeats",t.renderRepeats},{"advancedLate",t.advancedLate},{"changedAfterTick",t.changedAfterTick}};
             }
+            if(!d.rim.face.materials.empty()){
+                auto& light=d.rim.face;
+                row["sourceFaceLighting"]={{"parts",light.materials.size()},{"param",light.last},
+                    {"writes",light.writes},{"active",d.rim.main&&!d.rim.failed&&!light.failed}};
+            }
             if(!d.rim.parts.empty())row["sourceRimDriver"]={{"parts",d.rim.parts.size()},
                 {"step",d.rim.step},{"writes",d.rim.writes},{"active",d.rim.main&&!d.rim.failed}};
             if(d.lightKey)row["actorLighting"]={{"slot",d.lightSlot},{"writes",d.lightAssignments},{"materials",d.lightMaterials.size()}};
@@ -452,9 +501,21 @@
                 {"ticks",s.ticks},{"contacts",s.contacts},{"uploads",s.uploads},{"failed",s.failed},
                 {"tested",s.tested},{"rawDeep",s.rawDeep},{"remainingDeep",s.remainingDeep},
                 {"improved",s.improved},{"peakMm",s.peak*1000}};
-            row["dynamicSkirt"]={{"vertices",cloth.cloth.size()},{"legSamples",cloth.legs.size()},
+            const auto& drape=cloth.drape;
+            const auto skirtNodes=drape.ribbons.empty()?cloth.cloth.size():drape.boundary;
+            row["dynamicSkirt"]={{"vertices",skirtNodes},{"legSamples",cloth.legs.size()},
                 {"ticks",cloth.ticks},{"contacts",cloth.contacts},{"uploads",cloth.uploads},
                 {"limited",cloth.limited},{"layerPairs",cloth.layers.size()},{"peakMm",cloth.peak*1000},{"failed",cloth.failed}};
+            if(!drape.ribbons.empty()){
+                size_t active=0;float travel=0;
+                for(const auto& part:drape.ribbons){
+                    active+=part.peak>0;
+                    travel=std::max(travel,part.peak);
+                }
+                row["dynamicSkirt"]["drape"]={{"branches",drape.ribbons.size()},
+                    {"vertices",cloth.cloth.size()-drape.surfaceEnd},{"rimFaces",drape.topFaces.size()},
+                    {"active",active},{"peakMm",travel*1000}};
+            }
             row["skirtProxy"]={{"nodes",cloth.proxy.axis.size()},{"mapped",cloth.proxy.mapped},
                 {"faces",cloth.faces.size()},{"possible",cloth.proxy.possible},
                 {"visits",cloth.proxy.visits},{"rejected",cloth.proxy.rejected}};
@@ -464,7 +525,7 @@
                 using C=ExternalCloth;
                 const auto up=C::unit(C::col(cloth.skin[cloth.hip],4));
                 float rest=0,posed=0,finalDrop=0;size_t count=0;
-                for(size_t i=0;i<cloth.cloth.size();++i){
+                for(size_t i=0;i<skirtNodes;++i){
                     auto p=cloth.cloth[i].rest;
                     float drop=cloth.center[1]-p[1];
                     if(drop<.09f)continue;
@@ -490,6 +551,12 @@
             }
             if(d.hair.texture)row["reflection"]={{"updates",d.hair.updates},{"error",d.hair.failed},
                 {"view",d.hair.last},{"samples",d.hair.samples.size()},{"matched",d.hair.matched},{"missing",d.hair.missing}};
+            if(d.sekai.active){
+                row["gaze"]["shapeTracking"]=d.sekai.tracking;
+                row["gaze"]["shapeSamples"]=d.sekai.samples;
+                row["gaze"]["shapeError"]=d.planeError;
+                row["gaze"]["shapeBasis"]=d.sekai.basis;
+            }
             if(!d.planes.empty()){
                 row["gaze"]["uvWrites"]=d.uvWrites;
                 row["gaze"]["planeError"]=d.planeError;
@@ -833,7 +900,9 @@
         // casts keep the single bounded batch. Only SCSP has independent
         // per-driver streams ready for upload before the global PMX pass.
         const auto drivers=externalDrivers_.size();
-        const bool independent=(render||!defer)&&drivers>1&&drivers<=ContactBatch::maxWorkers&&
+        // Keep overlapping the two independent solvers with the main-thread
+        // face work even when the last hidden carrier has been removed.
+        const bool independent=(render||!defer)&&drivers>0&&drivers<=ContactBatch::maxWorkers&&
             std::all_of(externalDrivers_.begin(),externalDrivers_.end(),[](const auto& entry){
                 const auto& d=entry.second;
                 return !d.sourcePose.links.empty()&&d.pmx.proxies.empty()&&d.pmx.streams.empty()&&
@@ -933,6 +1002,7 @@
         for(auto& p:pending)if(!p.early&&p.panel.solver)batch.add(p.panel);
         uint64_t wall=0;
         if(!batch.tasks.empty()){ContactTimer wait{wall};batch.solve();}
+        std::optional<Scsp::FaceLight::Globals> faceGlobals;
         for(auto& item:pending){
             if(!item.driver)continue;
             auto& d=*item.driver;
@@ -952,7 +1022,7 @@
             TickEyeVisibility(d);
             TickHair(d.hair);
             TickSurface(d.surface);
-            TickScspRim(d.rim);
+            TickScspRim(d,faceGlobals);
             if(!d.tintFailed&&!d.tints.empty())try{
                 auto key=handleTarget_(d.tintKey);
                 if(!key)throw std::runtime_error("Released tint key");
@@ -1071,7 +1141,7 @@
                     return values[channel];
                 };
 
-                if(!d.planes.empty()&&!d.planeError)try{
+                if((!d.planes.empty()||d.sekai.tracking)&&!d.planeError)try{
                     auto matrix=[&](void* pin,const char* key){
                         auto t=handleTarget_(pin);
                         auto m=t?On(t,key):nullptr;
@@ -1086,6 +1156,9 @@
                     RigMatrix eyes[]{matrix(d.eyes[0],"get_localToWorldMatrix"),matrix(d.eyes[1],"get_localToWorldMatrix")};
                     auto iris=[&](const char* name){return d.probes.count(name)?read(d.probes.at(name))*.01f:0.f;};
                     float shrink=iris("iris_001"),hide=iris("iris_002");
+                    if(d.sekai.tracking)d.sekai.drive(
+                        IrisDisplacement(head,d.faceBind,eyes[0],d.eyeBind[0],d.sekai.center[0]),
+                        IrisDisplacement(head,d.faceBind,eyes[1],d.eyeBind[1],d.sekai.center[1]),d.eyeGain);
                     for(auto& p:d.planes){
                         auto move=IrisDisplacement(head,d.faceBind,eyes[p.side],d.eyeBind[p.side],p.center);
                         for(auto& c:move){
@@ -1117,6 +1190,7 @@
                     }
                 }
                 LimitFaceGroups(d.current,d.liveFace);
+                if(d.sekai.active)d.sekai.publish(d.current);
                 d.lip.constrain(d.current);
                 if(d.lip.spanMs>0||d.probeLips){
                     auto now=std::chrono::steady_clock::now();

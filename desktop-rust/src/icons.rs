@@ -1,5 +1,5 @@
-//! Persistent official PNG cache. Normal UI reads are offline; explicit
-//! prefetch can download manifest-listed images into the plugin cache.
+//! Persistent official PNG cache. UI reads are offline. Only the prefetch
+//! worker can download manifest-listed images into the plugin cache.
 use std::io::{BufRead,BufReader,Read,Write};
 use std::path::{Path, PathBuf};
 use std::{collections::HashMap, fs};
@@ -57,6 +57,20 @@ pub fn background_prefetch(game:&Path)->Result<(),String>{
     let mut command=command(game)?;command.args(["--prefetch","--workers","1"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child=command.spawn().map_err(|e|e.to_string())?;let mut input=child.stdin.take().ok_or("图标输入不可用")?;initialize(&mut input)?;drop(input);
     if child.wait().map_err(|e|e.to_string())?.success(){Ok(())}else{Err("部分本地图标尚未缓存".into())}
+}
+// Network work is separate from local discovery and never runs on the IPC thread.
+pub fn fetch_missing(game:&Path, stamp:&str, round:u32)->Result<(),String>{
+    let mut command=command(game)?;
+    command.args(["--prefetch","--download","--auto-manifest",stamp,"--auto-round",&round.to_string()])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child=command.spawn().map_err(|e|e.to_string())?;
+    let mut input=child.stdin.take().ok_or("图标输入不可用")?;
+    initialize(&mut input)?;
+    drop(input);
+    match child.wait().map_err(|e|e.to_string())?.code() {
+        Some(0 | 3) => Ok(()), // Complete, or made progress with more batches pending.
+        _ => Err("仍有缩略图待补齐".into()),
+    }
 }
 pub fn prefetch(game:&Path,download:bool)->Result<(),String>{
     let mut command=command(game)?;command.arg("--prefetch").stdin(Stdio::piped());if download{command.arg("--download");}
@@ -162,6 +176,15 @@ impl Cache {
         self.records.get(name).map(String::as_str).unwrap_or_default()
     }
 
+    // A previous success report may outlive files removed from the cache.
+    pub fn has_missing_png(&self) -> bool {
+        self.records.iter().any(|(name, md5)| {
+            let Ok(hash) = sha256(name.as_bytes()) else { return true };
+            let stem = self.root.join("png").join(format!("{md5}-{}", &hash[..16]));
+            !stem.with_extension("png").is_file() || !stem.with_extension("json").is_file()
+        })
+    }
+
     #[cfg(test)]
     pub fn use_review_pixels(&mut self, path:&Path) {
         self.review_pixels=Some(path.to_path_buf());
@@ -179,7 +202,7 @@ impl Cache {
         Some(self.list_dir().join(format!("{md5}-{}.rgba", &hash[..16])))
     }
 
-    pub fn list_pixels(&self, name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    fn open_list_pixels(&self, name: &str) -> Option<(u32, u32, fs::File)> {
         let mut file = fs::File::open(self.list_path(name)?).ok()?;
         let mut header = [0; 2];
         file.read_exact(&mut header).ok()?;
@@ -191,7 +214,12 @@ impl Cache {
         if file.metadata().ok()?.len() != (size + header.len()) as u64 {
             return None;
         }
-        let mut pixels = vec![0; size];
+        Some((width, height, file))
+    }
+
+    pub fn list_pixels(&self, name: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let (width, height, mut file) = self.open_list_pixels(name)?;
+        let mut pixels = vec![0; (width * height * 4) as usize];
         file.read_exact(&mut pixels).ok()?;
         Some((width, height, pixels))
     }
@@ -206,11 +234,11 @@ impl Cache {
         let mut ready = 0;
         for (i,name) in self.records.keys().enumerate() {
             if full && i%25==0 {progress(format!("校验缩略图与显示缓存 {}/{}",i+1,self.records.len()));}
-            let existing=self.list_pixels(name);
-            if !full && existing.is_some() {
+            if !full && self.open_list_pixels(name).is_some() {
                 ready += 1;
                 continue;
             }
+            let existing=if full {self.list_pixels(name)} else {None};
             let Some(path) = self.list_path(name) else { continue };
             let Ok(bitmap) = self.read(name) else { continue };
             let mut bitmap = bitmap.fit(192, 192);

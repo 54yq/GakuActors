@@ -13,11 +13,17 @@
 </div>
 
 > [!WARNING]
-> **GakuActors v1.3.0 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
+> **GakuActors v1.3.1 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
 >
 > 遇到任何问题，请尽量[提交 Issue](https://github.com/54yq/GakuActors/issues/new)，我会根据反馈排查和修复。即使问题只出现过一次，也欢迎描述当时的操作和现象。
 
 ![摄影模式实机画面：舞台灯光下的人物近景与拍摄控件](docs/images/photography.png)
+
+## 1.3.1 更新
+
+- **人物缩略图**　根据本机游戏清单自动补齐缺少的身体和头部图片。断网时保留已有目录，补图不会下载人物模型。
+- **外部人物**　调整眼部高光、面部受光、裙摆与手部接缝和骨架比例，保留原始网格的接缝关系。部分侧脸仍会发黑，长发仍可能穿模。
+- **插件协作**　提供可选的 D3D11 索引绘制接口，供支持该接口的插件复用。
 
 ## 1.3.0 更新
 
@@ -53,7 +59,7 @@
 ## 安装和升级
 
 1. 准备 Windows x64 版游戏和兼容的 [GakuLoader](https://github.com/Gaku-Mod-Tools/GakuLoader)。关闭游戏、桌面端和乐库。
-2. [下载测试版 GakuActors-v1.3.0-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
+2. [下载测试版 GakuActors-v1.3.1-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
 3. 将压缩包里的两个文件夹解压到包含 `gakumas.exe` 的目录，合并同名目录。保留已有 Loader 和其他插件，确认没有多套一层文件夹。
 4. 双击 `GakuActors/GakuActors.Desktop.exe`。只想打开乐库时，可在该目录运行 `./GakuActors.Desktop.exe --music-only`。也可以在 PowerShell 中运行 `./Repair-Shortcuts.ps1 -Desktop` 创建两个快捷方式。
 

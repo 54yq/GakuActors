@@ -5,6 +5,21 @@ import struct
 import re
 
 
+def hair_container(path, kind):
+    return re.fullmatch(r'm_hair_[a-z0-9_]+\.' + kind, Path(path).name.casefold()) is not None
+
+
+def source_renderers(env):
+    # A wardrobe bundle can contain the modelling FBX as a dependency
+    # *and* the fitted prefab. Only the latter chooses costume materials.
+    files = list(getattr(env, 'container', {}).items())
+    prefabs = {ref.assetsfile for path, ref in files if hair_container(path, 'prefab')}
+    models = {ref.assetsfile for path, ref in files if hair_container(path, 'fbx')} if prefabs else set()
+    embedded = models - prefabs
+    return (obj for obj in env.objects if obj.type.name == 'SkinnedMeshRenderer'
+            and (not embedded or obj.assets_file not in embedded))
+
+
 def strand_name(name):
     # Extra segments share the original back/side GLH1 tables. Keep their
     # semantic names distinct from numbered segments and from ornaments.
@@ -23,6 +38,13 @@ def renderer_name(name, materials):
             all(m.m_Name.casefold().startswith('m_acce_') for m in materials)):
         return 'Acce_' + re.sub('hair', 'ornament', name, flags=re.I)
     if materials and all(m.m_Name.casefold().startswith('m_hair_') for m in materials):
+        from live_hair import hair_slot
+        # Name unfamiliar strands by the original ring-bearing material,
+        # never by a substring shared with pins or other accessories.
+        if not hair_slot(name) and all(any(k == '_AngelRingTex' and v.m_Texture.path_id
+                         for k,v in getattr(getattr(m,'m_SavedProperties',None),'m_TexEnvs',()))
+                         for m in materials):
+            return 'HairDetail_' + name
         return strand_name(name)
     return name
 
@@ -311,9 +333,7 @@ def collect(job, blends=None, parts=None, warnings=None, outlines=None, *, outli
     env = UnityPy.load(*map(str, inputs))
     overrides = {} if metadata_only else costume_materials(env, parts or {})
     bindings, cache, shader_cache = {}, {}, {}
-    for obj in env.objects:
-        if obj.type.name != 'SkinnedMeshRenderer':
-            continue
+    for obj in source_renderers(env):
         renderer = obj.read()
         mesh = renderer.m_Mesh.read()
         name = mesh.m_Name.split('(')[0].lower()

@@ -673,7 +673,7 @@ inline std::vector<int> EyeIslands(const ExternalPart& p,const std::vector<std::
         if(id.size()%3)parent[root(it->second)]=root(id.back());
         id.push_back(it->second);
     }
-    struct Group{int flags{},side{};bool middle{};float low=100,high=-100,u=1,U=0,t=1,T=0;};
+    struct Group{int flags{},side{};bool middle{},onlyLids=true;float low=100,high=-100,u=1,U=0,t=1,T=0;};
     std::map<int,Group> groups;
     for(size_t i=0;i<id.size();++i){
         auto& g=groups[root(id[i])];auto v=p.triangles[i];
@@ -689,6 +689,8 @@ inline std::vector<int> EyeIslands(const ExternalPart& p,const std::vector<std::
             if(k.starts_with("eye_up"))g.flags|=2;
             if(k=="head")g.flags|=4;
             if(k.starts_with("eye_middle"))g.middle=true;
+            g.onlyLids&=k.starts_with("eye_bottom_")||k.starts_with("eye_middle_")||
+                        k.starts_with("eye_up_")||k.starts_with("eye_sub_");
         }
     }
     // Some sclerae are weighted to the middle and upper lid plus Head,
@@ -702,10 +704,33 @@ inline std::vector<int> EyeIslands(const ExternalPart& p,const std::vector<std::
         if(g.flags==6&&g.middle)alternate|=g.side;
     }
     const bool useMiddle=!canonical&&alternate==3;
+    // Some M_Face sclerae have no Head influence. Require one unambiguous
+    // broad upper/middle/lower-lid island per side, sharing the same atlas
+    // rectangle. A lash, brow or eye accessory must never become a white.
+    auto lidOnly=[&](const Group& g){
+        return label=="m_face"&&g.flags==3&&g.middle&&g.onlyLids&&g.side!=3&&
+            g.high-g.low<=.09f&&g.U-g.u>.05f&&g.T-g.t>.05f&&
+            g.T-g.t>.5f*(g.U-g.u)&&g.U-g.u>.5f*(g.T-g.t);
+    };
+    bool useLids=false;
+    if(!canonical&&!alternate){
+        const Group* pair[2]{};
+        bool ambiguous=false;
+        for(auto& [_,g]:groups)if(lidOnly(g)){
+            auto& slot=pair[g.side-1];
+            ambiguous|=slot!=nullptr;
+            slot=&g;
+        }
+        if(!ambiguous&&pair[0]&&pair[1]){
+            auto& a=*pair[0];auto& b=*pair[1];
+            useLids=std::max({std::abs(a.u-b.u),std::abs(a.U-b.U),
+                              std::abs(a.t-b.t),std::abs(a.T-b.T)})<.001f;
+        }
+    }
     int seen[3]{};
     for(auto& i:id){
         auto& g=groups[root(i)];
-        bool white=g.flags==7||(useMiddle&&g.flags==6&&g.middle);
+        bool white=g.flags==7||(useMiddle&&g.flags==6&&g.middle)||(useLids&&lidOnly(g));
         i=g.side==3||g.high-g.low>.09f?0:g.flags==8?2:white&&g.T-g.t>.5f*(g.U-g.u)?1:0;
         seen[i]|=g.side;
     }

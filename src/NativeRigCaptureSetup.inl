@@ -57,18 +57,36 @@
                     }
                     indices.push_back(keys.at(key));
                 }
+                // Preserve the two fixed Y-channel streams. Nonzero X/Z
+                // deltas of the two base shapes use sparse 16-byte records.
+                std::ofstream planar;
+                uint32_t gripOffset=0;
                 std::ofstream pads(c.folder/"grip.bin",std::ios::binary);
                 std::ofstream extra(c.folder/"grip-extra.bin",std::ios::binary);
                 for(auto& part:parts)if(part.skin.size()==part.vertices.size()){
                     std::vector<GripChannels::Values> delta(part.vertices.size());
                     for(auto& morph:part.morphs)for(int side=0;side<GripChannels::count;++side)
                         if(morph.name==GripChannels::names[side])
-                            for(size_t v=0;v<delta.size();++v)delta[v][side]=morph.delta.at(v)[1];
+                            for(size_t v=0;v<delta.size();++v){
+                                const auto& d=morph.delta.at(v);
+                                delta[v][side]=d[1];
+                                if(side>=2||(!d[0]&&!d[2]))continue;
+                                if(!planar.is_open())planar.open(c.folder/"grip-xz.bin",std::ios::binary);
+                                uint32_t index=gripOffset+uint32_t(v),channel=uint32_t(side);
+                                planar.write(vec(index),4);planar.write(vec(channel),4);
+                                planar.write(vec(d[0]),4);planar.write(vec(d[2]),4);
+                                if(!planar)throw std::runtime_error("Grip XZ dump");
+                            }
+                    gripOffset+=uint32_t(delta.size());
                     for(auto& row:delta){
                         pads.write(vec(row[0]),6*sizeof(float));
                         extra.write(vec(row[6]),(row.size()-6)*sizeof(float));
                     }
                     emit(part.vertices.data(),part.skin.data(),part.skin.size(),part.meshName,false,indices);
+                }
+                if(planar.is_open()){
+                    planar.close();if(!planar)throw std::runtime_error("Grip XZ flush");
+                    meta["gripXZ"]=true;
                 }
                 for(uintptr_t j=0;j<n;j++){
                     if(!old[j]||!assignable_(skinType,objectClass_(old[j])))continue;

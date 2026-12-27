@@ -66,7 +66,7 @@ struct ExternalSkirtBend {
         std::erase_if(c.faces,[](auto f){return f[0]==f[1]||f[0]==f[2]||f[1]==f[2];});
     }
 
-    template<class C>void prepare(const C& c){
+    template<class C>void prepare(const C& c,float allowance=.24f){
         *this={};
         if(c.cloth.size()>=UINT32_MAX)return;
         // Shared seams, duplicate faces and non-manifold edges must not
@@ -104,7 +104,7 @@ struct ExternalSkirtBend {
             // Reopen the solve only for a large residual after contact.
             if(!(cosine>.42262f))continue;
             float rest=std::acos(std::min(1.f,cosine));
-            float limit=std::cos(std::max(.43f,rest+.24f));
+            float limit=std::cos(std::max(.43f,rest+allowance));
             hinges.push_back({a,b,p,q,limit,std::cos(std::max(1.05f,rest+.61f))});
         }
         mobility.resize(c.cloth.size(),1.f);
@@ -145,10 +145,11 @@ struct ExternalSkirtBend {
     template<class C>bool winding(C& c,unsigned step){
         if constexpr(requires { typename C::Visit; })
             return c.orient(nullptr,{touched.data(),1,step});
-        else return c.orient();
+        else if constexpr(requires { c.orient(); })return c.orient();
+        else return false; // Ornament folds are checked as one patch after solving.
     }
 
-    template<class C>bool restore(C& c,bool severe=false){
+    template<class C>bool restore(C& c,bool severe=false,bool support=false){
         if(hinges.empty())return false;
         std::fill(touched.begin(),touched.end(),0u);
         auto& x=positions;
@@ -206,6 +207,36 @@ struct ExternalSkirtBend {
                     if((cosine<-.9f||C::dot(n0,m0)>0||reversed)&&turn*prior<0&&
                        prior*prior>.01f*C::dot(ax,ax)*C::dot(n0,n0)*C::dot(m0,m0))
                         turn=prior;
+                }
+
+                // A skinned sliver can be back-folded before contact. Then
+                // bending alone fights the signed area constraint. Remove
+                // only the component aimed through a supporting face.
+                if(support&&(pass||cosine<rescue)){
+                    auto base=C::sub(c.posed[b],c.posed[a]);
+                    auto np=C::cross(base,C::sub(c.posed[p],c.posed[a]));
+                    auto nq=C::cross(base,C::sub(c.posed[q],c.posed[a]));
+                    // Both use a -> b here. A positive dot means the
+                    // opposite corners lie on the same side in this pose.
+                    if(C::dot(np,nq)>0){
+                        auto project=[&](uint32_t i,P arm,P old,float area,P& g){
+                            float ref=C::dot(old,old);
+                            if(ref<1.e-18f||area>.22f*ref)return;
+                            P db=C::cross(arm,old),di=C::cross(old,axis);
+                            P da=C::mul(C::add(db,di),-mobility[a]);
+                            db=C::mul(db,mobility[b]);di=C::mul(di,mobility[i]);
+                            float dir=C::dot(ga,da)+C::dot(gb,db)+C::dot(g,di);
+                            float norm=C::dot(da,da)+C::dot(db,db)+C::dot(di,di);
+                            if(dir*turn>=0||norm<1.e-24f)return;
+                            float d=dir/norm;
+                            ga=C::sub(ga,C::mul(da,d));gb=C::sub(gb,C::mul(db,d));
+                            g=C::sub(g,C::mul(di,d));
+                        };
+                        project(p,v,np,C::dot(n,np),gp);
+                        project(q,w,nq,-C::dot(m,nq),gq);
+                        sum=C::dot(ga,ga)+C::dot(gb,gb)+C::dot(gp,gp)+C::dot(gq,gq);
+                        if(!(sum>1.e-6f))continue;
+                    }
                 }
                 float step=std::copysign(.8f*delta/(std::sqrt(r)*sum),turn);
 

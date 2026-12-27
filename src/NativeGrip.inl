@@ -5,7 +5,7 @@ struct GripDriver {
     std::vector<Link> links;
     void *owner{},*source{},*type{};
     const void *write{},*read{},*childOf{},*alive{},*world{},*inverse{};
-    struct Sample {RigPoint p;float base,extra;RigWeight skin;};
+    struct Sample {RigPoint p,base;float extra;RigWeight skin;};
     struct Joint {void* bone{};RigMatrix bind{},pose{};bool ready{};};
     std::map<int,Joint> joints;
     std::array<std::vector<Sample>,GripChannels::count-2> tips;
@@ -84,7 +84,7 @@ void LimitGrip(GripDriver& g,GripChannels::Values& mix){
         float fraction=1;
         for(auto& s:tip){
             auto p=s.p;
-            p[1]+=s.base*weight;
+            for(int c=0;c<3;++c)p[c]+=s.base[c]*weight;
             auto q=p;q[1]+=s.extra*weight;
             RigPoint a{},b{};
             for(int k=0;k<4;++k)if(s.skin.weight[k]>0){

@@ -1,4 +1,6 @@
 #pragma once
+#include "../../src/ExternalEyeHighlight.hpp"
+#include <algorithm>
 #include <gdiplus.h>
 #include <memory>
 #pragma comment(lib,"gdiplus.lib")
@@ -95,7 +97,16 @@ inline bool RenderExternalCard(const GakuActors::ExternalRig& rig,const PreviewT
     std::vector<UINT> pixels(w*h,0);
     std::vector<float> depth(w*h,-1e10f);
     size_t budget=90000000;
-    for(auto& part:rig.parts){
+    // glTF/FBX section order is arbitrary. Resolve opaque depth before
+    // compositing eye highlights, including legacy masks stored as gray RGB.
+    auto highlight=[&](const auto& part){
+        return GakuActors::EyeHighlight::classify(rig.profile,part.authoredName)==GakuActors::EyeHighlight::Layer::Highlight;
+    };
+    std::vector<const GakuActors::ExternalPart*> order;
+    for(auto& part:rig.parts)order.push_back(&part);
+    if(rig.profile=="SEKAI")std::stable_partition(order.begin(),order.end(),[&](auto* p){return !highlight(*p);});
+    for(auto* p:order){
+        const auto& part=*p;
         if(!visible(part))continue;
         if(slots){
             const int slot=slots->at(&part-rig.parts.data());
@@ -107,6 +118,9 @@ inline bool RenderExternalCard(const GakuActors::ExternalRig& rig,const PreviewT
         const auto& texture=cached==textures.end()?local:cached->second;
         int tw=texture.w,th=texture.h;
         const auto& colors=texture.pixels;
+        const bool glint=highlight(part);
+        const bool maskRGB=glint&&GakuActors::EyeHighlight::intensityMask(
+            reinterpret_cast<const unsigned char*>(colors.data()),colors.size());
         for(size_t i=0;i+2<part.vertices.size();i+=3){
             float x[3],y[3];
             for(int k=0;k<3;++k){
@@ -128,14 +142,17 @@ inline bool RenderExternalCard(const GakuActors::ExternalRig& rig,const PreviewT
                 auto pos=py*w+px;float z=interp(part.vertices,2);if(z<depth[pos])continue;
                 auto texel=[](float t,int n){return std::clamp(int((t-std::floor(t))*n),0,n-1);};
                 UINT color=colors[texel(1-interp(part.uv,1),th)*tw+texel(interp(part.uv,0),tw)];
-                if((color>>24)<96)continue;
+                if(maskRGB)color=((color&255)<<24)|0x00ffffff;
+                unsigned alpha=color>>24;
+                if(glint?!alpha:alpha<96)continue;
                 float light=.78f+.22f*std::abs(interp(part.normals,2));
                 UINT rgb=0xff000000;
                 for(int k=0;k<3;++k){
                     int shift=16-8*k;
                     rgb|=UINT(std::clamp(((color>>shift)&255)*light*part.diffuse[k],0.f,255.f))<<shift;
                 }
-                pixels[pos]=rgb;depth[pos]=z;
+                pixels[pos]=glint?GakuActors::EyeHighlight::over(pixels[pos],rgb,alpha):rgb;
+                depth[pos]=z;
             }
         }
     }

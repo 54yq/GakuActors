@@ -37,13 +37,13 @@ try {
         $importFlags=$common + @("/d1trimfile:$repo\")
         & $compiler @importFlags /O2 /c "$repo/src/ExternalFbx.cpp" "$repo/src/ExternalRig.cpp"
         if($LASTEXITCODE){throw 'External rig compilation failed'}
-        foreach($tool in 'tests/external_rig','tests/external_pose','tests/wearables','tools/ExternalModel/Convert'){
+        foreach($tool in 'tests/external_rig','tests/external_pose','tests/wearables','tests/scsp_materials','tools/ExternalModel/Convert'){
             $name=if($tool.EndsWith('/Convert')){'GakuActors.Convert'}else{Split-Path $tool -Leaf}
             & $compiler @importFlags /O2 "$repo/$tool.cpp" ExternalFbx.obj ExternalRig.obj "/Fe$OutputRoot/$name.exe"
             if($LASTEXITCODE){throw "Build failed for $name"}
-            if($name -eq 'wearables'){
-                & "$OutputRoot/wearables.exe"
-                if($LASTEXITCODE){throw 'Accessory classification tests failed'}
+            if($name -in @('wearables','scsp_materials')){
+                & "$OutputRoot/$name.exe"
+                if($LASTEXITCODE){throw "Tests failed for $name"}
             }
         }
     }
@@ -67,6 +67,42 @@ try {
         if($LASTEXITCODE -ne 0){throw 'External skirt tests did not compile.'}
         & (Join-Path $OutputRoot 'external_skirt_layers.exe')
         if($LASTEXITCODE -ne 0){throw 'External skirt tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/eye_highlight.cpp') "/Fo$OutputRoot/obj/eye_highlight.obj" "/Fe$OutputRoot/eye_highlight.exe"
+        if($LASTEXITCODE -ne 0){throw 'eye_highlight tests did not compile.'}
+        & (Join-Path $OutputRoot 'eye_highlight.exe')
+        if($LASTEXITCODE -ne 0){throw 'eye_highlight tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/scsp_pads.cpp') "/Fo$OutputRoot/obj/scsp_pads.obj" "/Fe$OutputRoot/scsp_pads.exe"
+        if($LASTEXITCODE -ne 0){throw 'scsp_pads tests did not compile.'}
+        & (Join-Path $OutputRoot 'scsp_pads.exe')
+        if($LASTEXITCODE -ne 0){throw 'scsp_pads tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/external_drape.cpp') "/Fo$OutputRoot/obj/external_drape.obj" "/Fe$OutputRoot/external_drape.exe"
+        if($LASTEXITCODE -ne 0){throw 'external_drape tests did not compile.'}
+        & (Join-Path $OutputRoot 'external_drape.exe')
+        if($LASTEXITCODE -ne 0){throw 'external_drape tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/sekai_face.cpp') "/Fo$OutputRoot/obj/sekai_face.obj" "/Fe$OutputRoot/sekai_face.exe"
+        if($LASTEXITCODE -ne 0){throw 'sekai_face tests did not compile.'}
+        & (Join-Path $OutputRoot 'sekai_face.exe')
+        if($LASTEXITCODE -ne 0){throw 'sekai_face tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/live_face.cpp') "/Fo$OutputRoot/obj/live_face.obj" "/Fe$OutputRoot/live_face.exe"
+        if($LASTEXITCODE -ne 0){throw 'live_face tests did not compile.'}
+        & (Join-Path $OutputRoot 'live_face.exe')
+        if($LASTEXITCODE -ne 0){throw 'live_face tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/contact_batch.cpp') "/Fo$OutputRoot/obj/contact_batch.obj" "/Fe$OutputRoot/contact_batch.exe"
+        if($LASTEXITCODE -ne 0){throw 'contact_batch tests did not compile.'}
+        & (Join-Path $OutputRoot 'contact_batch.exe')
+        if($LASTEXITCODE -ne 0){throw 'contact_batch tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/external_cgss_head.cpp') "/Fo$OutputRoot/obj/external_cgss_head.obj" "/Fe$OutputRoot/external_cgss_head.exe"
+        if($LASTEXITCODE -ne 0){throw 'external_cgss_head tests did not compile.'}
+        & (Join-Path $OutputRoot 'external_cgss_head.exe')
+        if($LASTEXITCODE -ne 0){throw 'external_cgss_head tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/source_scale.cpp') "/Fo$OutputRoot/obj/source_scale.obj" "/Fe$OutputRoot/source_scale.exe"
+        if($LASTEXITCODE -ne 0){throw 'source_scale tests did not compile.'}
+        & (Join-Path $OutputRoot 'source_scale.exe')
+        if($LASTEXITCODE -ne 0){throw 'source_scale tests failed.'}
+        & $compiler @common (Join-Path $repo 'tests/fabric_sides.cpp') "/Fo$OutputRoot/obj/fabric_sides.obj" "/Fe$OutputRoot/fabric_sides.exe"
+        if($LASTEXITCODE -ne 0){throw 'fabric_sides tests did not compile.'}
+        & (Join-Path $OutputRoot 'fabric_sides.exe')
+        if($LASTEXITCODE -ne 0){throw 'fabric_sides tests failed.'}
         & $compiler @common (Join-Path $repo 'tests/skirt_proxy.cpp') "/Fo$OutputRoot/obj/skirt_proxy.obj" "/Fe$OutputRoot/skirt_proxy.exe"
         if($LASTEXITCODE -ne 0){throw 'Skirt proxy tests did not compile.'}
         & (Join-Path $OutputRoot 'skirt_proxy.exe')

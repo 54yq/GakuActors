@@ -350,11 +350,17 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
     if let Some(game) = game.clone() {
         let events=tx.clone();
         std::thread::spawn(move || {
-            for manual in std::iter::once(false).chain(refresh_rx) {
+            use offline_catalog::Refresh;
+            offline_catalog::watch(&game, refresh_rx, |cause| {
+                let manual = cause == Refresh::Manual;
                 let progress=|msg|{if manual{let _=events.try_send(Event::CatalogProgress(msg));}};
                 let result=(|| -> Result<_,String>{
                     let start=offline_catalog::latest_manifest(&game);
-                    let (catalog,cache,mut status)=offline_catalog::refresh_mode(&game,manual,&progress)?;
+                    let (catalog,cache,mut status)=if cause == Refresh::Images {
+                        offline_catalog::read_ready(&game,start.as_deref().unwrap_or_default(),false,&progress,false)?
+                    }else{
+                        offline_catalog::refresh_mode(&game,manual,&progress)?
+                    };
                     let verified=if manual{
                         progress("正在读取模型依赖…".into());
                         let data=model_parts::scan(&game,&[],Some(&progress))?;
@@ -362,11 +368,17 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
                         status=format!("本地校验完成 · {status} · 已缓存模型 {}/{} · 损坏文件 {}",
                             data["ready"],data["parts"].as_object().map_or(0,|x|x.len()),data["damaged"]);
                         Some(data)
+                    }else if cause == Refresh::Manifest {
+                        // Empty selection only reads model availability and recent additions.
+                        Some(model_parts::scan(&game,&[],None)?)
                     }else{None};
+                    if start != offline_catalog::latest_manifest(&game) {return Err("扫描期间清单已更新，请重试".into())}
                     Ok((catalog,cache,status,verified))
                 })();
-                if catalog_tx.send((manual, result)).is_err() { break; }
-            }
+                let ok = result.is_ok();
+                let _ = catalog_tx.send((cause, result));
+                ok
+            });
         });
     }
     loop {
@@ -387,14 +399,17 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
                 Err(e)=>{let _=tx.send(Event::PartsFinished(format!("模型资源处理失败：{e}")));}
             }
         }
-        for (manual, result) in catalog_rx.try_iter() {
+        for (cause, result) in catalog_rx.try_iter() {
+            let manual = cause == offline_catalog::Refresh::Manual;
             match result {
                 Ok((updated, cache, status,verified)) => {
                     if let Some(data)=verified{models.replace(data);}
                     catalog = updated;
                     icon_cache = cache;
-                    reader = None;
-                    reader_failed = false;
+                    if cause != offline_catalog::Refresh::Images {
+                        reader = None;
+                        reader_failed = false;
+                    }
                     let visible = models.merge(&snapshot, &catalog);
                     let _ = tx.send(Event::IconsUpdated(icon_cache.clone()));
                     let _ = tx.send(Event::Snapshot(visible.clone()));

@@ -1,4 +1,5 @@
 #include "../src/ExternalFbx.hpp"
+#include "../src/ExternalSekaiFace.hpp"
 #include "../src/NativeSkirtSkin.hpp"
 #include "../src/ExternalHair.hpp"
 #include <nlohmann/json.hpp>
@@ -42,7 +43,62 @@ static bool supportedWeb(const ExternalRig& rig,const RigPlan& plan,const RigPoi
     }
     return false;
 }
-static void replayLips(const ExternalRig& surface,const nlohmann::json& clips){
+// Expanded profiles have a direct target per native channel. SEKAI keeps
+// five authored vowels shared by all opening tracks and distinct closed
+// poses. Drive their actual runtime mixer, including explicit closure.
+struct SpeechReplay {
+    std::map<std::string,int> direct;
+    PmxSpeech speech;
+    explicit SpeechReplay(const ExternalRig& rig){
+        if(rig.profile!="SEKAI")return;
+        std::map<std::string,int> channels;
+        for(int i=1;i<=33;++i)channels.emplace(NumberedRole("mouth",i),i);
+        speech.bind(rig,channels);
+        for(auto& p:rig.parts)for(auto& m:p.morphs){
+            auto it=channels.find(FaceKey(m.name));
+            if(it!=channels.end())direct.insert(*it);
+        }
+        for(int i:{24,25,21,27,23}){
+            auto name=NumberedRole("mouth",i);
+            if(!direct.contains(name)||!speech.targets.contains(name)||
+               !(speech.measured[i]>1.f&&speech.measured[i]<=45.f))
+                throw std::runtime_error("Missing measured vowel "+name);
+        }
+        for(int i=1;i<=33;++i){
+            const auto& spec=native_lips::lips[i];
+            const auto name=NumberedRole("mouth",i);
+            LipTransition::Weights source{};
+            source[i]=100;
+            auto pose=sample(source);
+            LimitFaceGroups(pose,true);
+            float opening=0;
+            for(const auto& [key,value]:pose){
+                if(!(value>=0.f&&value<=100.f))throw std::runtime_error("Invalid speech weight "+name);
+                opening+=speech.measured.at(LipTransition::role(key))*value*.01f;
+            }
+            if(spec.gap>0){
+                if(!(opening>.01f&&opening<=45.f))throw std::runtime_error("Missing speech opening "+name);
+            }else{
+                if(!(std::abs(opening)<.01f))throw std::runtime_error("Unsealed closed pose "+name);
+                if((spec.width||spec.corner)&&(!direct.contains(name)||pose.at(name)!=100.f))
+                    throw std::runtime_error("Missing closed speech shape "+name);
+            }
+        }
+        SekaiFace::Look look;
+        if(!look.fit(rig))throw std::runtime_error("Missing gaze profile");
+    }
+    std::map<std::string,float> sample(const LipTransition::Weights& source)const{
+        std::map<std::string,float> keys;
+        if(direct.empty()){
+            for(int i=1;i<=33;++i)keys[NumberedRole("mouth",i)]=source[i];
+        }else{
+            for(auto& [name,index]:direct)keys[name]=source.at(index);
+            speech.update(keys,[&](int n){return source.at(n);});
+        }
+        return keys;
+    }
+};
+static void replayLips(const ExternalRig& surface,const nlohmann::json& clips,const SpeechReplay& speech){
     int frames=0,raw=0,filtered=0,closed=0,missed=0;
     for(auto& clip:clips){
         LipTransition lip;
@@ -55,13 +111,15 @@ static void replayLips(const ExternalRig& surface,const nlohmann::json& clips){
             int tick=row.at(0);
             if(last+1!=tick){run=0;lip.initialized=false;lip.hadChannels=false;}
             last=tick;
-            std::map<std::string,float> keys;
-            for(int i=1;i<=33;i++)keys["mouth_"+std::to_string(1000+i).substr(1)]=0;
+            LipTransition::Weights source{};
             for(size_t j=4;j<row.size();j+=2){
-                auto key="mouth_"+std::to_string(1000+row.at(j).get<int>()).substr(1);
-                keys.at(key)=row.at(j+1).get<float>()*.01f;
+                int n=row.at(j).get<int>();
+                if(n<1||n>33)throw std::runtime_error("Invalid replay channel");
+                source.at(n)=row.at(j+1).get<float>()*.01f;
             }
+            auto keys=speech.sample(source);
             LimitFaceGroups(keys,true);
+            lip.constrain(keys);
             lip.update(keys,run?row.at(1).get<float>()*.01f:0.f);
             if(run>=2){raw+=spike(a,b,lip.before);filtered+=spike(x,y,lip.after);}
             if(row.size()==6&&row[4]==2&&row[5]==10000){
@@ -133,6 +191,23 @@ static void testScleraWeights(){
     add(.02f,.04f,3,.08f);
     add(-.04f,.04f,3,.08f);
     check({0,0,0,0,1,1});
+    // Bilateral M_Face whites weighted entirely to the eyelids. A broad
+    // lash, a single island or a different atlas must not trigger this.
+    part={};part.meshName="M_Face";
+    const std::vector<std::string> lids={"Eye_bottom_01_L","Eye_up_01_L","Eye_middle_01_L","Eyelashes_L"};
+    add(.02f,0,2,.08f);
+    if(!EyeIslands(part,lids).empty())throw std::runtime_error("Unpaired sclera");
+    add(-.04f,0,2,.08f);
+    if(EyeIslands(part,lids)!=std::vector<int>(6,1))throw std::runtime_error("Missing lid-only whites");
+    auto both=part;
+    part.uv.back()[1]+=.02f;
+    if(!EyeIslands(part,lids).empty())throw std::runtime_error("Mismatched sclera atlas");
+    part=both;
+    part.skin[1]={{.5f,.5f},{1,3}};
+    if(!EyeIslands(part,lids).empty())throw std::runtime_error("Lash became a white");
+    part=both;
+    add(.02f,.02f,2,.08f);
+    if(!EyeIslands(part,lids).empty())throw std::runtime_error("Ambiguous lid-only white");
 }
 
 int wmain(int argc,wchar_t** argv){
@@ -326,10 +401,11 @@ int wmain(int argc,wchar_t** argv){
                 if(!tested)throw std::runtime_error("Missing hand geometry");
             }
             auto expressive=rig;
-            auto changes=RefineLiveFace(expressive);
+            auto changes=expressive.profile=="SEKAI"?SekaiFace::adapt(expressive):RefineLiveFace(expressive);
             if(!changes)throw std::runtime_error("Missing expression profile");
             auto surface=expressive;
-            if(replay)replayLips(surface,clips);
+            SpeechReplay speech(surface);
+            if(replay)replayLips(surface,clips,speech);
             for(float hz:{30.f,60.f,120.f}){
                 LipTransition lip;
                 if(!lip.fit(surface)||lip.gap[24]<5||lip.gap[24]>35)
@@ -489,7 +565,8 @@ int wmain(int argc,wchar_t** argv){
                         eyes++;
                     }
                 }
-                if(channels&&channels!=33)throw std::runtime_error("Partial lip profile");
+                if(channels&&channels!=(speech.direct.empty()?33:speech.direct.size()))
+                    throw std::runtime_error("Partial lip profile");
                 if(channels)lipParts++;
             }
             if(!lipParts||!eyes)throw std::runtime_error("Missing eyes or mouth");
