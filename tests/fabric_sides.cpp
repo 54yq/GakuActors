@@ -122,6 +122,20 @@ static void checkLining(){
     assert(c.offset==clean);
 }
 int main(){
+    {
+        // A flipped winding must not change a hand or face probe's source ID.
+        RenderPacking r;
+        assert(r.build({0,2,1,3,4,5},{0,2,1,2,1,5},6));
+        RenderLandmarks ids{r.source.size(),r.packed};
+        assert(ids.lookup(3)==ids.lookup(2)&&ids.lookup(4)==ids.lookup(1));
+        assert(ids.lookup(5)==3&&ids.indices.size()==6);
+        bool rejected=false;
+        try{ids.lookup(6);}catch(const std::out_of_range&){rejected=true;}
+        assert(rejected);
+        ids.indices[5]=int(ids.vertexCount);rejected=false;
+        try{ids.lookup(5);}catch(const std::out_of_range&){rejected=true;}
+        assert(rejected);
+    }
     checkBoundaryAliases();
     checkLining();
     ExternalPart p;

@@ -10,7 +10,14 @@ if (!$Backend) { $Backend = 'ResourceBackend' }
 if (![IO.Path]::IsPathRooted($Backend)) { $Backend = Join-Path $PSScriptRoot $Backend }
 $Backend = [IO.Path]::GetFullPath($Backend)
 $python = Join-Path $PSScriptRoot 'runtime/python.exe'
-if (!(Test-Path -LiteralPath $python -PathType Leaf)) { $python = Join-Path $Backend '.venv/Scripts/python.exe' }
+$servicePython = Join-Path $Backend '.venv/Scripts/python.exe'
+$serviceConfig = Join-Path $Backend '.venv/pyvenv.cfg'
+if ((Test-Path -LiteralPath $serviceConfig -PathType Leaf) -and
+    (Test-Path -LiteralPath $servicePython -PathType Leaf)) {
+    $python = $servicePython
+} elseif (!(Test-Path -LiteralPath $python -PathType Leaf)) {
+    $python = $servicePython
+}
 $app = Join-Path $Backend 'app.py'
 if (!(Test-Path -LiteralPath $python) -or !(Test-Path -LiteralPath $app)) { throw 'Resource backend or its Python environment is missing. See RESOURCE-LIBRARY.md.' }
 if (!$Data) { $Data = Join-Path $env:LOCALAPPDATA 'GakuActors/ResourceLibrary' }

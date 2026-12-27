@@ -1,6 +1,6 @@
 ﻿# 第一阶段资源库入口
 
-桌面窗口顶部的“资源库”切换到内置资源库；使用“游戏管理”切回原有界面。搜索、选择、依赖计划、导出与任务都在桌面窗口内进行，下载与转换在游戏进程外执行。默认后端为桌面 EXE 旁的 `ResourceBackend`。发行包使用程序目录中的 `runtime`，开发环境可使用后端的 `.venv`；后端工具放在 `ResourceBackend/tools`。`Open-ResourceLibrary.ps1` 也须与 EXE 放在一起。`resource-backend.txt` 可指定相对桌面目录的路径；环境变量 `GAKUACTORS_RESOURCE_BACKEND` 优先。
+桌面窗口顶部的“资源库”切换到内置资源库；使用“游戏管理”切回原有界面。搜索、选择、依赖计划、导出与任务都在桌面窗口内进行，下载与转换在游戏进程外执行。默认后端为桌面 EXE 旁的 `ResourceBackend`。独立后端有完整的 `.venv` 时，启动脚本优先使用它。模型导入、预览和换衣使用发行包的 `runtime`。后端工具放在 `ResourceBackend/tools`。`Open-ResourceLibrary.ps1` 也须与 EXE 放在一起。`resource-backend.txt` 可指定相对桌面目录的路径；环境变量 `GAKUACTORS_RESOURCE_BACKEND` 优先。
 
 发布候选源码中，后端项目位于 `resource-backend/`，其源码与许可证随主项目一同提供；本机独立后端工作目录仍可继续单独使用。
 

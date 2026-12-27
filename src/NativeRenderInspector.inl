@@ -111,6 +111,15 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
         if(!obj)return nullptr;
         return Json{{"id",Int(obj,"GetInstanceID")},{"name",Text(obj,"get_name")}};
     };
+    auto landmarks=[&](int id,size_t count)->const RenderLandmarks*{
+        auto driver=externalDrivers_.find(instance);
+        if(driver==externalDrivers_.end())return nullptr;
+        const auto& maps=driver->second.renderLandmarks;
+        auto it=maps.find(id);
+        if(it==maps.end())return nullptr;
+        if(it->second.vertexCount!=count)throw std::runtime_error("SCSP mesh layout changed");
+        return &it->second;
+    };
     auto readName=[&](void* obj,const char* fn,const char* key)->void*{
         if(!obj)return nullptr;
         auto m=Method(objectClass_(obj),fn,1,false,{0x0e});
@@ -167,7 +176,9 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
         }
         int count=Int(source.Get(),"get_vertexCount");
         if(count<=0||count>250000)throw std::runtime_error("Mesh size unsupported");
-        for(const auto& index:indices)if(index.get<unsigned>()>=unsigned(count))throw std::runtime_error("Vertex outside mesh");
+        const auto* ids=landmarks(meshId,count);
+        for(const auto& index:indices)if(index.get<unsigned>()>=(ids?ids->indices.size():size_t(count)))
+            throw std::runtime_error("Vertex outside mesh");
         auto meshType=Class("UnityEngine","Mesh");
         auto bake=Method(skinned,"BakeMesh",1,false,{0x12});
         auto destroy=Method(Class("UnityEngine","Object"),"Destroy",1,true,{0x12});
@@ -198,7 +209,8 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
             auto p=reinterpret_cast<const float*>(entries(positions.Get()));
             Json points=Json::array();
             for(const auto& index:indices){
-                auto v=p+3*index.get<int>();
+                auto i=index.get<unsigned>();
+                auto v=p+3*(ids?ids->lookup(i):i);
                 std::array<float,3> w{};
                 for(int i=0;i<3;++i){
                     w[i]=m[i]*v[0]+m[4+i]*v[1]+m[8+i]*v[2]+m[12+i];
@@ -206,7 +218,7 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
                 }
                 points.push_back(w);
             }
-            out["baked"]={{"renderer",tag(r.Get())},{"meshId",meshId},{"vertexCount",count},
+            out["baked"]={{"renderer",tag(r.Get())},{"meshId",meshId},{"vertexCount",ids?int(ids->indices.size()):count},
                           {"indices",indices},{"world",std::move(points)}};
             if(full){
                 // Windows Vector3[] is little-endian xyz float32. 250000 points
@@ -338,16 +350,25 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
                 auto m=mesh.Get();auto j=tag(m);
                 for(auto k:{"get_vertexCount","get_subMeshCount","get_isReadable","get_blendShapeCount"})
                     j[k+4]=scalar(get(m,k));
+                // Report the same source domain as bake_indices. Physical counts
+                // are already available in shadowParts[].packedVertices.
+                auto ids=landmarks(j.at("id").get<int>(),j.at("vertexCount").get<size_t>());
+                if(ids)j["vertexCount"]=ids->indices.size();
                 if(geometry&&j["isReadable"]==true&&j["vertexCount"].get<int>()<=250000){
                     for(auto k:{"get_vertices","get_normals","get_tangents","get_colors32","get_uv","get_uv2"}){
                         Pin a(*this,get(m,k));if(!a.Get())continue;
-                        auto n=arrayLength_(a.Get());j["streams"][k+4]=n;
+                        auto n=arrayLength_(a.Get());
+                        const bool mapped=ids&&n==ids->vertexCount;
+                        if(mapped)n=ids->indices.size();
+                        auto source=[&](size_t v){return mapped?ids->lookup(v):v;};
+                        j["streams"][k+4]=n;
                         if(n&&n<=250000&&(!std::strcmp(k,"get_normals")||!std::strcmp(k,"get_tangents"))){
                             const int stride=!std::strcmp(k,"get_normals")?3:4;
                             auto values=reinterpret_cast<float*>(entries(a.Get()));
                             int zero=0,invalid=0,nonUnit=0;
-                            for(uintptr_t v=0;v<n;++v,values+=stride){
-                                float l=values[0]*values[0]+values[1]*values[1]+values[2]*values[2];
+                            for(uintptr_t v=0;v<n;++v){
+                                auto p=values+stride*source(v);
+                                float l=p[0]*p[0]+p[1]*p[1]+p[2]*p[2];
                                 if(!std::isfinite(l))invalid++;
                                 else if(l<.0001f)zero++;
                                 else if(std::abs(l-1.f)>.02f)nonUnit++;
@@ -357,7 +378,10 @@ Json InspectActorRender(int instance,int offset,int limit,bool geometry,int mesh
                         if(n&&n<=250000&&!std::strcmp(k,"get_colors32")){
                             std::array<int,16> width{},rim{},depth{},ramp{};
                             auto c=reinterpret_cast<unsigned char*>(entries(a.Get()));
-                            for(uintptr_t v=0;v<n;++v,c+=4){width[c[2]&15]++;depth[c[2]>>4]++;rim[c[3]>>4]++;ramp[c[1]&15]++;}
+                            for(uintptr_t v=0;v<n;++v){
+                                auto p=c+4*source(v);
+                                width[p[2]&15]++;depth[p[2]>>4]++;rim[p[3]>>4]++;ramp[p[1]&15]++;
+                            }
                             j["histograms"]={{"width",width},{"depth",depth},{"rim",rim},{"ramp",ramp}};
                         }
                     }

@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 #include <iostream>
 #include <chrono>
+#include <cstring>
 using namespace GakuActors;
 using C=ExternalCloth;
 using P=C::P;
@@ -63,6 +64,7 @@ int wmain(int argc,wchar_t** argv){
             if(!plan.panels.empty())return 5;
             std::cout<<" no-panel"<<std::endl;continue;
         }
+        auto reference=c;
         std::vector<P> baseline;
         float stretch=1;int flips=0;double ms=0;
         for(auto [angle,one,side]:std::array<std::tuple<float,bool,float>,16>{{
@@ -88,6 +90,14 @@ int wmain(int argc,wchar_t** argv){
             auto start=std::chrono::steady_clock::now();
             c.solve();
             ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            reference.skin=c.skin;
+            reference.solvePose<false>();
+            if(c.offset.size()!=reference.offset.size()||
+               (!c.offset.empty()&&std::memcmp(c.offset.data(),reference.offset.data(),c.offset.size()*sizeof(P)))||
+               c.contacts!=reference.contacts||c.limited!=reference.limited||c.peak!=reference.peak){
+                std::cerr<<"Cloth pass cache mismatch at model "<<n-1<<" pose "<<c.ticks<<std::endl;
+                return 7;
+            }
             for(auto f:c.faces){
                 P a[3],b[3];
                 for(int j=0;j<3;j++){

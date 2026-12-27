@@ -4,6 +4,19 @@
 #include <unordered_map>
 
 namespace GakuActors {
+// SCSP landmark probes address the authored corners, including UV seams.
+// Store just the forward table for meshes that used to keep that layout.
+// It is never traversed by the animation or rendering paths.
+struct RenderLandmarks {
+    size_t vertexCount{};
+    std::vector<int> indices;
+    size_t lookup(size_t source)const{
+        auto i=size_t(indices.at(source));
+        if(i>=vertexCount)throw std::out_of_range("Landmark outside packed mesh");
+        return i;
+    }
+};
+
 // Only consume proven aliases in an expanded triangle stream. Collision and
 // fitting keep their original indices, including independently moving corners.
 struct RenderPacking {

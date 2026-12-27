@@ -42,7 +42,9 @@ struct ExternalTorso {
     struct Branch {Box box;size_t begin,end,left{},right{},past{};};
     std::vector<Branch> tree;
     std::vector<Box> shellBounds;
-    std::vector<unsigned char> revisit;
+    // First intersection per lock. A moved endpoint invalidates its incident
+    // locks. Unchanged hits still receive this pass's projection rule.
+    std::vector<size_t> revisit;
     std::vector<C::Node> samples;
     std::vector<Tri> shell,locks;
     std::vector<std::vector<size_t>> adjacent;
@@ -54,6 +56,7 @@ struct ExternalTorso {
         Box b{p[t[0]],p[t[0]]};b.include(p[t[1]]);b.include(p[t[2]]);return b;
     }
     void refit(size_t n){
+        if(n==0)tested.clear();
         auto& b=tree[n];
         if(b.left){
             b.box=tree[b.left].box;auto& r=tree[b.right].box;
@@ -140,15 +143,15 @@ struct ExternalTorso {
     }
     static bool pierces(const std::vector<P>& p,const Tri& a,const std::vector<P>& q,const Tri& b){
         auto o=q[b[0]],u=C::sub(q[b[1]],o),v=C::sub(q[b[2]],o),n=C::cross(u,v);
-        for(int k=0;k<3;k++){
-            auto x=C::sub(p[a[k]],o),y=C::sub(p[a[(k+1)%3]],o);
-            float l=C::dot(x,n),r=C::dot(y,n);
-            if(l*r>=0)continue;
-            auto z=C::mul(C::cross(C::sub(y,x),x),1/(r-l));
-            float f=C::dot(z,v),g=-C::dot(z,u);
-            if(f>0&&g>0&&f+g<1)return true;
-        }
-        return false;
+        P x=C::sub(p[a[0]],o),y=C::sub(p[a[1]],o),z=C::sub(p[a[2]],o);
+        float l=C::dot(x,n),r=C::dot(y,n),s=C::dot(z,n);
+        auto edge=[&](P a,P b,float d,float e){
+            if(d*e>=0)return false;
+            auto w=C::mul(C::cross(C::sub(b,a),a),1/(e-d));
+            float f=C::dot(w,v),g=-C::dot(w,u);
+            return f>0&&g>0&&f+g<1;
+        };
+        return edge(x,y,l,r)||edge(y,z,r,s)||edge(z,x,s,l);
     }
     // Nodes are built in preorder. Skip disjoint subtrees without recursion,
     // retaining the exact first-hit order for normals and depth comparisons.
@@ -170,57 +173,78 @@ struct ExternalTorso {
     bool hit(size_t n,const Tri& t,const Box& b,int pass,float scale,float* span=nullptr,size_t* face=nullptr){
         size_t i=firstHit(n,t,b);
         if(i==SIZE_MAX)return false;
-        {
-            auto& f=shell[i];
-            if(pass==14){
-                if(face)*face=i;
-                if(span){
-                    auto p=points[f[0]];
-                    auto normal=C::unit(C::cross(C::sub(points[f[1]],p),C::sub(points[f[2]],p)));
-                    float lo=0,hi=0;
-                    for(auto v:t){
-                        float d=C::dot(normal,C::sub(moved[v],p));
-                        lo=std::min(lo,d);hi=std::max(hi,d);
-                    }
-                    *span=std::min(-lo,hi);
-                }
-                return true;
-            }
-            // At a tight crease, separate the cloth from the lock plane
-            // instead of repeatedly following conflicting body normals.
-            if(pass>=6){
-                auto a=moved[t[0]];
-                auto axis=C::unit(C::cross(C::sub(moved[t[1]],a),C::sub(moved[t[2]],a)));
+        return applyHit(i,t,pass,scale,span,face);
+    }
+    bool applyHit(size_t i,const Tri& t,int pass,float scale,float* span=nullptr,size_t* face=nullptr){
+        auto& f=shell[i];
+        if(pass==14){
+            if(face)*face=i;
+            if(span){
+                auto p=points[f[0]];
+                auto normal=C::unit(C::cross(C::sub(points[f[1]],p),C::sub(points[f[2]],p)));
                 float lo=0,hi=0;
-                for(auto j:f){
-                    float d=C::dot(axis,C::sub(points[j],a));
+                for(auto v:t){
+                    float d=C::dot(normal,C::sub(moved[v],p));
                     lo=std::min(lo,d);hi=std::max(hi,d);
                 }
-                auto step=C::mul(axis,std::clamp(hi<-lo?hi+.001f*scale:lo-.001f*scale,-.005f*scale,.005f*scale));
-                for(auto j:t)if(C::dot(step,step)>C::dot(shift[j],shift[j]))shift[j]=step;
-                return true;
-            }
-            auto p=points[f[0]];
-            auto dir=C::unit(C::cross(C::sub(points[f[1]],p),C::sub(points[f[2]],p)));
-            auto rest=samples[f[0]].rest;
-            P radial{rest[0],0,rest[2]};
-            auto ref=C::cross(C::sub(samples[f[1]].rest,rest),C::sub(samples[f[2]].rest,rest));
-            if(C::dot(ref,radial)<0)dir=C::mul(dir,-1);
-            for(auto j:t){
-                float h=C::dot(C::sub(moved[j],p),dir);
-                if(h>=.001f*scale)continue;
-                auto step=C::mul(dir,std::min(.008f*scale,.001f*scale-h));
-                if(C::dot(step,step)>C::dot(shift[j],shift[j]))shift[j]=step;
+                *span=std::min(-lo,hi);
             }
             return true;
         }
+        // At a tight crease, separate the cloth from the lock plane
+        // instead of repeatedly following conflicting body normals.
+        if(pass>=6){
+            auto a=moved[t[0]];
+            auto axis=C::unit(C::cross(C::sub(moved[t[1]],a),C::sub(moved[t[2]],a)));
+            float lo=0,hi=0;
+            for(auto j:f){
+                float d=C::dot(axis,C::sub(points[j],a));
+                lo=std::min(lo,d);hi=std::max(hi,d);
+            }
+            auto step=C::mul(axis,std::clamp(hi<-lo?hi+.001f*scale:lo-.001f*scale,-.005f*scale,.005f*scale));
+            for(auto j:t)if(C::dot(step,step)>C::dot(shift[j],shift[j]))shift[j]=step;
+            return true;
+        }
+        auto p=points[f[0]];
+        auto dir=C::unit(C::cross(C::sub(points[f[1]],p),C::sub(points[f[2]],p)));
+        auto rest=samples[f[0]].rest;
+        P radial{rest[0],0,rest[2]};
+        auto ref=C::cross(C::sub(samples[f[1]].rest,rest),C::sub(samples[f[2]].rest,rest));
+        if(C::dot(ref,radial)<0)dir=C::mul(dir,-1);
+        for(auto j:t){
+            float h=C::dot(C::sub(moved[j],p),dir);
+            if(h>=.001f*scale)continue;
+            auto step=C::mul(dir,std::min(.008f*scale,.001f*scale-h));
+            if(C::dot(step,step)>C::dot(shift[j],shift[j]))shift[j]=step;
+        }
+        return true;
     }
-    size_t crossings(const C& s,float scale){
+    // A sleeve correction may require several complete checks against the
+    // same torso. Reuse only unchanged triangles from the last full check.
+    // refit(0) discards this snapshot even if the hair itself has not moved.
+    std::vector<P> tested;
+    std::vector<unsigned char> hits;
+    std::vector<unsigned char> changed;
+    size_t scan(){
+        const bool reuse=tested.size()==moved.size()&&hits.size()==locks.size();
+        if(reuse){
+            changed.resize(moved.size());
+            for(size_t i=0;i<moved.size();++i)changed[i]=moved[i]!=tested[i];
+        }else hits.resize(locks.size());
+        size_t total=0;
+        for(size_t i=0;i<locks.size();++i){
+            const auto& t=locks[i];
+            if(!reuse||changed[t[0]]||changed[t[1]]||changed[t[2]])
+                hits[i]=firstHit(0,t,bounds(moved,t))!=SIZE_MAX;
+            total+=hits[i];
+        }
+        tested=moved;
+        return total;
+    }
+    size_t crossings(const C& s,float /*scale*/){
         if(tree.empty())return 0;
         for(size_t i=0;i<moved.size();++i)moved[i]=C::point(s.blend[i],C::add(s.cloth[i].rest,s.offset[i]));
-        size_t count=0;
-        for(auto& t:locks)count+=hit(0,t,bounds(moved,t),14,scale);
-        return count;
+        return scan();
     }
     template<class Project>
     void solve(C& s,float scale,Project project){
@@ -232,22 +256,31 @@ struct ExternalTorso {
         // The shell is fixed during these passes. Only previous hits and
         // faces incident to projected vertices can intersect on the next pass.
         // Keep the original traversal order, including ties between shifts.
-        revisit.assign(locks.size(),1);
+        constexpr size_t unknown=SIZE_MAX-1;
+        revisit.assign(locks.size(),unknown);
         for(int pass=0;pass<=14;pass++){
             std::fill(shift.begin(),shift.end(),P{});
             size_t count=0;
-            for(size_t i=0;i<locks.size();++i)if(revisit[i]){
+            for(size_t i=0;i<locks.size();++i){
                 auto& t=locks[i];
-                revisit[i]=hit(0,t,bounds(moved,t),pass,scale);
-                count+=revisit[i];
+                auto& face=revisit[i];
+                if(face==unknown)face=firstHit(0,t,bounds(moved,t));
+                if(face==SIZE_MAX)continue;
+                applyHit(face,t,pass,scale);
+                ++count;
             }
             if(!pass){rawHits+=count;if(count&&!splitPatches)base=s.offset;}
-            if(!count){if(!pass)return;least=0;best=s.offset;break;}
+            if(!count){
+                tested=moved;hits.assign(locks.size(),0);
+                if(!pass)return;
+                least=0;best=s.offset;break;
+            }
             if(count<least){least=count;best=s.offset;}
             if(pass==14)break;
             for(size_t i=0;i<moved.size();++i)if(C::dot(shift[i],shift[i])>0){
+                auto p=moved[i];
                 moved[i]=project(i,shift[i]);++contacts;
-                for(auto f:adjacent[i])revisit[f]=1;
+                if(moved[i]!=p)for(auto f:adjacent[i])revisit[f]=unknown;
             }
         }
         s.offset=best;
@@ -260,8 +293,9 @@ struct ExternalTorso {
         if(least>0){
             std::vector<unsigned char> ring(moved.size(),4);
             std::vector<size_t> patch,affected;
-            for(auto& t:locks)if(hit(0,t,bounds(moved,t),14,scale))
-                for(auto i:t)if(ring[i]){ring[i]=0;patch.push_back(i);}
+            scan();
+            for(size_t j=0;j<locks.size();++j)if(hits[j])
+                for(auto i:locks[j])if(ring[i]){ring[i]=0;patch.push_back(i);}
             for(size_t j=0;j<patch.size();++j){
                 auto i=patch[j];
                 if(ring[i]>=3)continue;
@@ -275,6 +309,11 @@ struct ExternalTorso {
             std::vector<unsigned char> seen(moved.size());
             std::vector<unsigned char> touched(locks.size());
             std::vector<size_t> group;
+            // project(i) reads and updates only vertex i. Stop projecting
+            // a rejected translation as soon as it cannot improve the score.
+            // Commit every vertex, including any not visited, on acceptance.
+            std::vector<size_t> stamp(moved.size());
+            size_t trial=0;
             for(auto seed:patch){
                 if(seen[seed])continue;
                 seen[seed]=1;group.clear();group.push_back(seed);affected.clear();
@@ -304,20 +343,26 @@ struct ExternalTorso {
                         int x=j%side-side/2,y=j/side%side-side/2,z=j/side/side-side/2;
                         if(std::max({std::abs(x),std::abs(y),std::abs(z)})!=side/2)continue;
                         auto axis=C::unit({float(x),float(y),float(z)});
-                        for(auto i:group){
+                        ++trial;
+                        P steps[4];
+                        for(int r=0;r<4;++r)steps[r]=C::mul(axis,d*scale*(1-.25f*r));
+                        auto visit=[&](size_t i){
+                            if(ring[i]>=4||stamp[i]==trial)return;
+                            stamp[i]=trial;
                             s.offset[i]=splitPatches?best[i]:base[i];
-                            moved[i]=project(i,C::mul(axis,d*scale*(1-.25f*ring[i])));
-                        }
+                            moved[i]=project(i,steps[ring[i]]);
+                        };
                         size_t count=0;
                         for(size_t k=0;k<affected.size();++k){
                             auto& t=locks[affected[k]];
+                            for(auto i:t)visit(i);
                             if(!hit(0,t,bounds(moved,t),14,scale))continue;
                             std::swap(affected[k],affected[count++]);
                             if(count>=local)break;
                         }
                         if(count<local){
                             local=count;
-                            for(auto i:group)best[i]=s.offset[i];
+                            for(auto i:group){visit(i);best[i]=s.offset[i];}
                         }
                     }
                 }
@@ -439,7 +484,7 @@ struct ExternalTorso {
                 }
             }
         }
-        for(auto& t:locks)remainingHits+=hit(0,t,bounds(moved,t),14,scale);
+        remainingHits+=scan();
     }
 };
 }

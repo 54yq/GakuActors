@@ -94,6 +94,9 @@
         pmx_model::DisplayRest pmxDisplay;
         pmx_model::OutlineData pmxOutlines;
         auto rig=pmx?pmx_model::read(source,nullptr,&pmxTables,&pmxDisplay,&pmxOutlines):ReadExternalRig(source);
+        std::set<size_t> pmxMaskCandidates;
+        if(pmx)for(size_t i=1;i<rig.parts.size();++i)
+            if(pmx_model::bodyMaskCandidate(rig.parts[i-1],rig.parts[i]))pmxMaskCandidates.insert(i);
         const int baseMask=HeadParts::baseMask(wearMask,id,cards);
         if(!pmx&&(!wearMask||(baseMask&Wearables::Facewear)))
             Wearables::prepareFace(rig,source,!wearMask);
@@ -834,8 +837,8 @@
         using Finish=pmx_model::Finish;
         using Texel=pmx_model::Texel;
         struct Palette { int w{},h{};std::vector<Texel> pixels; };
-        std::map<std::filesystem::path,Palette> palettes;
-        std::map<std::pair<std::filesystem::path,Finish>,void*> shades;
+        std::map<std::filesystem::path,Palette> palettes,maskedPalettes;
+        std::map<std::pair<std::filesystem::path,Finish>,void*> shades,maskedShades;
         std::map<std::filesystem::path,std::pair<void*,void*>> hairMaps;
         std::map<Texel,void*> controls;
         size_t paletteBudget=8*1024*1024,uploadBudget=16*1024*1024;
@@ -1042,20 +1045,45 @@
         for(const auto& part:parts){
             const auto key=dressKey(part);
             auto& route=surfaces.emplace_back(Outline::route(inkCache.surface(part,key),
-                dressBlend.contains(key),!pmx&&CutoutHint(part.meshName,textureName(part.texture.stem()))));
+                dressBlend.contains(key),pmx?pmxMaskCandidates.contains(&part-parts.data()):
+                CutoutHint(part.meshName,textureName(part.texture.stem()))));
             needsDress|=route.blend;
         }
 #include "NativeAlphaSurface.inl"
         std::map<const Scsp::Plane*,void*> scspFields;
-        for(auto& part:parts){
+        const bool collectHair=rig.profile=="SCSP"&&gpuHair&&hairControl&&templates.count("m_hir")&&
+            !wearMask&&!swapHair&&!swapFace&&fitSourceOutline&&!strands.used.empty();
+        for(size_t nextPart=0;nextPart<parts.size();){
+            const size_t partIndex=nextPart++;
+            HairDraw draw;
+            if(collectHair)draw.collect(partIndex,parts,strands.parts,fieldGpu,scsp,inkCache,dressKey,
+                [&](size_t i){
+                    const auto& route=surfaces.at(i);
+                    return !route.source&&!route.blend&&!route.clip&&!route.probe&&
+                        !faceFits.contains(&parts[i])&&!sourceFaces.contains(&parts[i])&&
+                        (cloth.used.empty()||cloth.parts.at(i).links.empty())&&
+                        (tensile.used.empty()||tensile.parts.at(i).links.empty());
+                });
+            const bool grouped=!draw.slices.empty();
+            if(grouped){
+                nextPart=partIndex+draw.slices.size();
+                // The contact solver is already prepared. Only its final
+                // render destinations change, never the simulated vertices.
+                auto& stream=strands.parts.at(partIndex);
+                stream.count=draw.geometry.vertices.size();
+                stream.links=std::move(draw.links);
+            }
+            auto& part=grouped?draw.geometry:parts[partIndex];
+            auto reflectionUV=[&]() -> const auto& {
+                return grouped?draw.reflection:fieldGpu.strandUV.at(&part);
+            };
             if(part.vertices.empty())continue;
-            if(rig.profile=="SCSP"&&liveFace&&duplicateOral.contains(&part-parts.data())&&FaceKey(part.meshName)=="mouth_inner"){
+            if(rig.profile=="SCSP"&&liveFace&&duplicateOral.contains(partIndex)&&FaceKey(part.meshName)=="mouth_inner"){
                 driver.report["duplicateCavityTriangles"]=part.triangles.size()/3;
                 continue;
             }
             bool reflection=layers&&part.meshName=="ExternalEyeReflection";
             if(reflection&&(gpuEye||!templates.count("m_hirco")))continue;
-            const size_t partIndex=&part-parts.data();
             auto label=part.meshName;for(auto& c:label)c=char(std::tolower((unsigned char)c));
             using PS=ExternalPart::PmxSurface;
             auto surfaceKind=part.pmxSurface;
@@ -1116,18 +1144,18 @@
                 NoseInkTriangles(part):std::vector<int>{};
             Pin tris(*this,array(Class("System","Int32"),nose.empty()?part.triangles:nose));
             set(mesh.Get(),"set_vertices",verts.Get());set(mesh.Get(),"set_uv",uv.Get());set(mesh.Get(),"set_triangles",tris.Get());
-            if(!strands.used.empty()&&!strands.parts.at(&part-parts.data()).links.empty()){
-                auto& panel=strands.parts.at(&part-parts.data());
+            if(!strands.used.empty()&&!strands.parts.at(partIndex).links.empty()){
+                auto& panel=strands.parts.at(partIndex);
                 panel.mesh=pin(mesh.Get());panel.buffer=pin(verts.Get());
                 strands.write=require(On(mesh.Get(),"set_vertices",1),"Hair vertices");
             }else if(!cloth.used.empty()){
-                auto& panel=cloth.parts.at(&part-parts.data());
+                auto& panel=cloth.parts.at(partIndex);
                 if(!panel.links.empty()){
                     panel.mesh=pin(mesh.Get());panel.buffer=pin(verts.Get());
                     cloth.write=On(mesh.Get(),"set_vertices",1);
                 }
             }else if(!tensile.used.empty()){
-                auto& panel=tensile.parts.at(&part-parts.data());
+                auto& panel=tensile.parts.at(partIndex);
                 if(!panel.links.empty()){
                     panel.mesh=pin(mesh.Get());panel.buffer=pin(verts.Get());
                     tensile.write=require(On(mesh.Get(),"set_vertices",1),"Panel vertices");
@@ -1527,6 +1555,7 @@
                 if(Int(mesh.Get(),"get_blendShapeCount")==index+1)
                     driver.brows.push_back({std::move(mix),pin(renderer),index});
             }
+            auto& partPalettes=route.probe?maskedPalettes:palettes;
             auto loadTexture=[&](const std::filesystem::path& path,bool packed=false,bool fabric=false,bool inspectCoverage=false){
             auto& texture=(packed?hairTextures:inspectCoverage?clippedTextures:fabric?fabricTextures:textures)[path];
             if(!texture){
@@ -1544,8 +1573,9 @@
                 void* args[]{tex.Get(),data.Get(),(packed||pmx||inspectCoverage||fabric||inspectSkin)?&no:&yes};
                 auto ok=require(Call(load,nullptr,args),"Texture decode");
                 if(!*static_cast<bool*>(unbox_(ok)))throw std::runtime_error("Invalid texture");
-                if(pmx&&!palettes.count(path)){
-                    auto& palette=palettes[path];
+                auto readPmxPalette=[&]{
+                    if(!pmx||partPalettes.count(path))return;
+                    auto& palette=partPalettes[path];
                     int w=Int(tex.Get(),"get_width"),h=Int(tex.Get(),"get_height");
                     if(w>0&&h>0&&int64_t(w)*h<=4096*4096&&paletteBudget){
                         int step=std::max(1,(std::max(w,h)+1023)/1024);
@@ -1568,7 +1598,10 @@
                             }
                         }
                     }
-                }
+                };
+                // Preserve unmodified pigments for fabric. Masked layers need
+                // gutter padding before both shadow and base are downsampled.
+                if(!inspectCoverage)readPmxPalette();
                 if(inspectCoverage||fabric||inspectSkin){
                     int w=Int(tex.Get(),"get_width"),h=Int(tex.Get(),"get_height");
                     if(w>0&&h>0&&int64_t(w)*h<=4096*4096){
@@ -1600,6 +1633,7 @@
                         }
                     }
                 }
+                if(inspectCoverage)readPmxPalette();
                 if((pmx||inspectCoverage||fabric||inspectSkin)&&!packed){void* finish[]{&yes,&yes};invoke(tex.Get(),"Apply",2,finish);}
                 if(packed){
                     // Keep CGSS face/hair atlases independent. Only replace a
@@ -1879,10 +1913,10 @@
                         }
                     }
                 }
-                auto it=palettes.find(part.texture);
-                if(it!=palettes.end()&&finishKind!=Finish::Detail){
+                auto it=partPalettes.find(part.texture);
+                if(it!=partPalettes.end()&&finishKind!=Finish::Detail){
                     auto& palette=it->second;
-                    auto& map=shades[{part.texture,finishKind}];
+                    auto& map=(route.probe?maskedShades:shades)[{part.texture,finishKind}];
                     if(!map)map=uploadMap(palette,[&](Texel c){return pmx_model::shadeTexel(c,finishKind);});
                     if(map)shade=map;
                     if(styledHair){
@@ -1902,7 +1936,7 @@
                     if(styledHair)highlight=control(pmx_model::hairHighlight(baseColor));
                 }
                 driver.report["pmxSurfaces"].push_back({{"mesh",part.authoredName},{"finish",int(finishKind)},
-                    {"shade",shade!=texture},{"hairHighlight",highlight!=nullptr},{"template",kind}});
+                    {"shade",shade!=texture},{"hairHighlight",highlight!=nullptr},{"template",materialKind}});
             }
             apply(material.Get(),"_ShadeMap",shade);
             if(face&&!eyeTemplate){
@@ -2019,7 +2053,7 @@
             }
             if(secondPass){
                 if(styledHair&&rig.profile=="SCSP"){
-                    const auto& mapped=fieldGpu.strandUV.at(&part);
+                    const auto& mapped=reflectionUV();
                     if(mapped.size()!=part.vertices.size())throw std::runtime_error("Hair UV count mismatch");
                     Pin uv2(*this,packedArray(klass("Vector2"),mapped));
                     set(mesh.Get(),"set_uv2",uv2.Get());
@@ -2168,6 +2202,11 @@
                 {"rimLevel",vc[3]>>4},{"receive",receive},{"mouthReceiver",shadowSurface==ShadowSurface::Mouth},
                 {"layer",layerRead},{"renderMask",maskRead},{"requestedCastMode",castMode},
                 {"hairLight",styledHair},{"faceLight",styledFace},{"outline",vc[3]},{"neckSurface",part.neckSurface},{"neckVertices",neckVertices},{"receiveProperty",property(material.Get(),"_ReceiveShadows")}});
+            if(grouped){
+                auto& ranges=driver.report["shadowParts"].back()["sections"];
+                for(auto& slice:draw.slices)ranges.push_back({{"mesh",slice.name},
+                    {"firstVertex",HairDraw::firstVertex(packing.source,slice.first)}});
+            }
             if(localSkin){
                 auto& stats=driver.report["shadowParts"].back();
                 stats["renderBones"]=drawBoneCount;

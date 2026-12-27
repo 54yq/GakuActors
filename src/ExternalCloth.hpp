@@ -2,6 +2,7 @@
 #include "ExternalFbx.hpp"
 #include "ExternalPublish.hpp"
 #include "ExternalSkirtProxy.hpp"
+#include "ExternalSkirtLayers.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -163,6 +164,7 @@ struct ExternalCloth {
         }
     };
     ExternalSkirtProxy proxy;
+    ExternalSkirtLayers skirtLayers;
     std::vector<Panel> parts;
     std::vector<Node> legs,cloth;
     std::vector<std::array<size_t,3>> faces;
@@ -461,6 +463,7 @@ struct ExternalCloth {
         });
 
         prepareLining();
+        skirtLayers.prepare(rig,*this);
         // A pleat usually stays near its rest sector. Try this separating
         // plane first, falling back to the full search for contacts.
         for(auto ids:faces){
@@ -555,11 +558,43 @@ struct ExternalCloth {
             d=add(d,mul(delta,s.weights[k]/sum));
         }
     }
+    // Each slice range has a fixed support during one pose. Extend in the
+    // original low-to-high order, including empty slices and tied maxima.
+    using Support=std::array<float,N>;
+    std::vector<Support> ranges;
+    static constexpr int rangeIndex(int lo,int hi){return hi*(hi+1)/2+lo;}
+    void buildRanges(){
+        ranges.resize(B*(B+1)/2);
+        for(int hi=0;hi<B;++hi){
+            ranges[rangeIndex(hi,hi)]=hull[hi].support;
+            for(int lo=0;lo<hi;++lo){
+                auto& dest=ranges[rangeIndex(lo,hi)];
+                auto& prev=ranges[rangeIndex(lo,hi-1)];
+                for(int k=0;k<N;++k)dest[k]=std::max(prev[k],hull[hi].support[k]);
+            }
+        }
+    }
+    // A face can be skipped only when none of its vertices were written
+    // during or since the previous pass of the same constraint. Mark writes
+    // immediately so later faces still see every in-place correction.
+    using FaceIds=std::array<size_t,3>;
+    std::vector<unsigned> lastWrite;
+    struct Visit {
+        unsigned* writes;
+        unsigned previous,current;
+        bool skip(const FaceIds& f)const{
+            return previous&&std::max({writes[f[0]],writes[f[1]],writes[f[2]]})<previous;
+        }
+        void touch(const FaceIds& f)const{
+            if(writes)for(auto i:f)writes[i]=current;
+        }
+    };
     // Only the running skirt worker owns history. Single-pose replays reset it.
     std::vector<P> lastField;
     std::vector<P> lastBody;
     bool continuous{};
-    void solve(){
+    void solve(){solvePose<true>();}
+    template<bool Cache> void solvePose(){
         if(used.empty())return;
         ++ticks;contacts=0;
         auto& h=skin[hip];
@@ -608,6 +643,8 @@ struct ExternalCloth {
             std::fill(offset.begin(),offset.end(),P{});
             return;
         }
+        if constexpr(Cache)buildRanges();
+        const Support* bounds=Cache?ranges.data():nullptr;
         // Measure leg motion in the body frame, independent of world movement.
         float response=1;
         if(continuous&&!body.empty()){
@@ -624,10 +661,10 @@ struct ExternalCloth {
         }
         seed(x,z);
         for(int pass=0;pass<5;pass++){
-            if(!separate()&&pass==0){
+            if(!separate(false,.008f,{},bounds)&&pass==0){
                 std::fill(offset.begin(),offset.end(),P{});
                 lastField.clear();
-                if(repairLining())finishLayers(true);
+                if(repairLayers())finishLayers(true);
                 return;
             }
             for(int it=0;it<3;it++)for(int j=0;j<W*W*W;j++){
@@ -672,19 +709,30 @@ struct ExternalCloth {
             P h=sub(a,mul(b,t));
             altitudes[corner++]={t,dot(h,h),1/(1+t*t+(1-t)*(1-t))};
         }
+        if constexpr(Cache)lastWrite.assign(offset.size(),0);
+        unsigned serial=0,separation=0,strain=0,orientation=0;
+        auto visit=[&](unsigned& last){
+            if constexpr(!Cache)return Visit{};
+            if(proxy.local)return Visit{};
+            auto previous=last;
+            last=++serial;
+            return Visit{lastWrite.data(),previous,last};
+        };
         // Only local constraints can reuse clean faces. Grid sweeps
         // and phase changes require a complete pass in mesh order.
-        if(continuous)proxy.reset();
+        if(Cache&&continuous)proxy.reset();
         for(int pass=0;pass<(continuous?20:16);pass++){
-            if(!separate(true))break;
-            constrain(.48f);
+            if(!separate(true,.008f,visit(separation),bounds))break;
+            constrain(.48f,visit(strain));
         }
-        for(int pass=0;pass<6;pass++)if(!constrain(.48f))break;
-        if(continuous)proxy.reset();
+        for(int pass=0;pass<6;pass++)if(!constrain(.48f,visit(strain)))break;
+        // A different margin or strain limit requires a full first sweep.
+        separation=strain=0;
+        if(Cache&&continuous)proxy.reset();
         for(int pass=0;pass<12;pass++){
-            bool contact=separate(true,continuous?.002f:.001f);
-            if(contact)constrain(.78f);
-            if(!orient()&&!contact)break;
+            bool contact=separate(true,continuous?.002f:.001f,visit(separation),bounds);
+            if(contact)constrain(.78f,visit(strain));
+            if(!orient(nullptr,visit(orientation))&&!contact)break;
         }
         proxy.local=false;
         // Limit in bind space before final fold repair. An independent clamp
@@ -705,13 +753,47 @@ struct ExternalCloth {
             if(!orient())break;
         }
         preserveLayers();
-        finishLayers(repairLining());
+        finishLayers(repairLayers());
+    }
+    bool repairLayers(){
+        bool repaired=repairLining();
+        return skirtLayers.repair(*this)||repaired;
+    }
+
+    // Limiting strain before preserving layer order still leaves a short
+    // edge vulnerable when the last lining and winding corrections move
+    // only one endpoint. Propagate the displacement to the less displaced
+    // side, so the other vertex stays outside the body envelope.
+    bool limitStretchedEdges(){
+        constexpr float maxRatio=2.5f;
+        constexpr float recoveryRatio=2.15f; // Leave room for the next winding correction.
+        bool moved=false;
+        float minEdge2=.000025f*scale*scale;
+        for(const auto& f:faces){
+            for(int k=0;k<3;++k){
+                auto a=f[k],b=f[(k+1)%3];
+                auto u=sub(posed[a],posed[b]);
+                auto v=add(u,sub(offset[a],offset[b]));
+                auto rest2=std::max(dot(u,u),minEdge2),length2=dot(v,v);
+                if(length2<=maxRatio*maxRatio*rest2)continue;
+                auto correction=mul(v,1-recoveryRatio*std::sqrt(rest2/length2));
+                if(dot(offset[a],offset[a])>dot(offset[b],offset[b]))
+                    offset[b]=add(offset[b],correction);
+                else
+                    offset[a]=sub(offset[a],correction);
+                moved=true;
+            }
+        }
+        return moved;
     }
     void finishLayers(bool repaired){
         if(repaired){
             for(int pass=0;pass<(continuous?14:6);pass++)if(!orient())break;
         }
 
+        for(int pass=0;pass<10&&limitStretchedEdges();++pass){
+            for(int it=0;it<3;++it)if(!orient())break;
+        }
         for(size_t i=0;i<cloth.size();i++){
             auto& d=offset[i];
             if(dot(d,d)<1.e-12f){d={};continue;}
@@ -725,9 +807,11 @@ struct ExternalCloth {
     }
     // Project signed area on the uncorrected posed normal. Use a fraction
     // of its area so narrow pleats keep their original winding.
-    bool orient(const std::vector<float>* mobility=nullptr){
+    bool orient(const std::vector<float>* mobility=nullptr,Visit visit={}){
         bool changed=false;
-        for(auto [a,b,c]:faces){
+        for(const auto& f:faces){
+            if(visit.skip(f))continue;
+            auto [a,b,c]=f;
             auto u=sub(posed[b],posed[a]),v=sub(posed[c],posed[a]);
             auto n=cross(u,v);float area2=dot(n,n);
             if(area2<1.e-18f)continue;
@@ -744,16 +828,18 @@ struct ExternalCloth {
             offset[b]=add(offset[b],mul(gb,step*wb));
             offset[c]=add(offset[c],mul(gc,step*wc));
             if(proxy.local)proxy.touch({a,b,c});
+            visit.touch(f);
             changed=true;
         }
         return changed;
     }
     // Limit changes across each triangle altitude, including long skinny
     // triangles where edge lengths alone cannot detect a folding pleat.
-    bool constrain(float strength){
+    bool constrain(float strength,Visit visit={}){
         bool changed=false;
         for(size_t n=0;(n=proxy.next<false>(n,faces.size()))<faces.size();++n){
             auto f=faces[n];
+            if(visit.skip(f))continue;
             for(int k=0;k<3;k++){
                 auto i=f[k],j=f[(k+1)%3],l=f[(k+2)%3];
                 auto [t,height2,w]=altitudes[n*3+k];
@@ -765,12 +851,13 @@ struct ExternalCloth {
                 offset[i]=sub(offset[i],mul(shift,w));
                 offset[j]=add(offset[j],mul(shift,w*(1-t)));
                 offset[l]=add(offset[l],mul(shift,w*t));
+                visit.touch(f);
                 proxy.touch(f);
             }
         }
         return changed;
     }
-    bool separate(bool local=false,float margin=.008f){
+    bool separate(bool local=false,float margin=.008f,Visit visit={},const Support* bounds=nullptr){
         bool changed=false;
         if(!local)beginFieldSweep();
         size_t index=0;
@@ -779,6 +866,7 @@ struct ExternalCloth {
             auto ids=faces[index];
             int candidate=outward[index++];
             if(proxy.local)++proxy.visits;
+            if(visit.skip(ids))continue;
             P p[3];
             float lo=B,hi=-1;
             for(int j=0;j<3;j++){
@@ -808,10 +896,12 @@ struct ExternalCloth {
             auto normal=normals[candidate];
             float clearance=std::min({dot(p[0],normal),dot(p[1],normal),dot(p[2],normal)})-(local?margin:.004f)*scale;
             bool clear=true;
+            const auto* range=bounds?bounds+rangeIndex(first,last):nullptr;
             if(continuous)clear=support(candidate)<=clearance;
+            else if(range)clear=!((*range)[candidate]>clearance);
             else for(int j=first;j<=last;j++)if(hull[j].support[candidate]>clearance){clear=false;break;}
             if(clear)continue;
-            auto group=proxy.node.empty()?SkirtChains::none:proxy.node[index-1];
+            auto group=(!bounds||proxy.node.empty())?SkirtChains::none:proxy.node[index-1];
             if(group!=SkirtChains::none&&continuous){
                 int k=proxy.axis[group];
                 if(k>=0&&k!=candidate){
@@ -829,6 +919,7 @@ struct ExternalCloth {
             for(int k=0;k<N;k++){
                 float bound=-1.e6f;
                 if(continuous)bound=support(k);
+                else if(range)bound=(*range)[k];
                 else for(int j=first;j<=last;j++)bound=std::max(bound,hull[j].support[k]);
                 bound+=(local?margin:.004f)*scale;
                 float gap=bound-std::min({dot(p[0],normals[k]),dot(p[1],normals[k]),dot(p[2],normals[k])});
@@ -856,6 +947,7 @@ struct ExternalCloth {
             if(!local||gap>.00005f*scale)changed=true;
             if(local){
                 for(int j=0;j<3;j++)offset[ids[j]]=add(offset[ids[j]],mul(normals[axis],std::max(0.f,plane-dot(p[j],normals[axis]))));
+                visit.touch(ids);
                 proxy.touch(ids);
             }else if(gap>0){
                 auto move=continuous&&sum>0?mul(gradient,gap/sum):mul(normals[axis],gap);

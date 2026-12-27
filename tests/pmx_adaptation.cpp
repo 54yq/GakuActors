@@ -1,6 +1,8 @@
 #include "ExternalPmx.hpp"
 #include "PmxBdef.hpp"
 #include "ExternalLiveFace.hpp"
+#include "ExternalLiveSurface.hpp"
+#include "ExternalOutline.hpp"
 #include "PmxArmFit.hpp"
 #include "ExternalShoulderFit.hpp"
 #include "PmxSourcePose.hpp"
@@ -52,7 +54,35 @@ static void shoulderControls(){
         }
     }
 }
+static void bodyMasks(){
+    ExternalPart base,top;
+    base.texture="arm.png";top.texture="layer.png";top.authoredName="skin";
+    base.vertices={{0,0,0},{1,0,0},{0,1,0},{0,1,0},{1,0,0},{1,1,0}};
+    top.vertices={{1,0,0},{1,1,0},{0,1,0}};
+    for(auto p:{&base,&top})for(auto v:p->vertices){
+        p->normals.push_back({0,0,1});p->uv.push_back({v[0],v[1]});
+        p->skin.emplace_back().weight[0]=1;
+    }
+    // A skin overlay can be a subset of either a fabric or a skin atlas.
+    assert(bodyMaskCandidate(base,top));
+    base.authoredName="arms";
+    auto route=Outline::route(nullptr,false,bodyMaskCandidate(base,top));
+    assert(route.probe&&!route.cutout(false));
+    unsigned char pixels[]={230,211,213,255,0,0,0,0,0,0,0,0,230,211,213,255};
+    assert(route.cutout(HasCoverageMask(pixels,4)));
+    assert(PadCutoutEdges(pixels,2,2)==2);
+    assert(pixels[4]==230&&pixels[7]==0&&pixels[11]==0&&pixels[15]==255);
+    auto changed=top;changed.skin[1].index[0]=1;assert(!bodyMaskCandidate(base,changed));
+    changed=top;changed.uv[1][1]=.5f;assert(!bodyMaskCandidate(base,changed));
+    changed=top;changed.normals[1][2]=-1;assert(!bodyMaskCandidate(base,changed));
+    changed=top;changed.vertices[1][2]=.01f;assert(!bodyMaskCandidate(base,changed));
+    changed=top;changed.morphs.emplace_back();assert(!bodyMaskCandidate(base,changed));
+    changed=top;changed.pmxSurface=Surface::Hair;assert(!bodyMaskCandidate(base,changed));
+    changed=top;changed.texture=base.texture;assert(!bodyMaskCandidate(base,changed));
+    changed=top;changed.diffuse[3]=.5f;assert(!bodyMaskCandidate(base,changed));
+}
 static void controls(){
+    bodyMasks();
     shoulderControls();
     {
         RigMatrix identity{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};

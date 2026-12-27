@@ -25,7 +25,7 @@ fn start(ui:&Manager, first:Request)->Session {
     std::thread::spawn(move||{
         let root=library.parent().unwrap();
         let run=||->io::Result<()>{
-            let python=root.join("ResourceBackend/.venv/Scripts/python.exe");
+            let python=external::model_python(root);
             #[cfg(test)]
             let python=std::env::var_os("ACTORS_TEST_PYTHON").map(std::path::PathBuf::from).unwrap_or(python);
             let mut child=Command::new(python)

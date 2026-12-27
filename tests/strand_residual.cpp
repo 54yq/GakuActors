@@ -74,6 +74,31 @@ static void testRollContact(){
         assert(s.offset==before&&h.rawHits==2);
     }
 }
+static void testContactRescan(){
+    auto s=trapped();
+    auto& panel=s.sleeves;
+    panel.shellBounds.resize(panel.shell.size());
+    panel.refit(0);
+    auto check=[&](size_t count){
+        assert(panel.crossings(s,1.f)==count);
+        assert(panel.crossings(s,1.f)==count);
+        size_t full=0;
+        for(const auto& t:panel.locks)
+            full+=panel.firstHit(0,t,panel.bounds(panel.moved,t))!=SIZE_MAX;
+        assert(full==count);
+    };
+    check(1);
+    // A moving receiver invalidates cached hits and misses even at a frozen pose.
+    for(auto& p:panel.points)p[0]=.05f;
+    panel.refit(0);check(0);
+    for(auto& p:panel.points)p[0]=0.f;
+    panel.refit(0);check(1);
+    // Only the incident strand changes. Both query orders must agree with a
+    // fresh traversal even when the updated lock is the second one.
+    s.offset[3][0]=-.032f;check(2);
+    s.offset[0]={};check(1);
+    s.offset[3]={};check(0);
+}
 static void testSleeveLayers(){
     ExternalTorso panel;
     slab(panel,0);
@@ -274,6 +299,7 @@ int main(){
     testPosedSurface();
     testDenseIndependentLocks();
     testForearmBows();
+    testContactRescan();
     testSleeveLayers();
     testBentArm();
     testRollContact();

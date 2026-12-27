@@ -13,17 +13,17 @@
 </div>
 
 > [!WARNING]
-> **GakuActors v1.2.0 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
+> **GakuActors v1.2.1 是实验性测试版，仍有很多问题。** 使用时可能遇到帧率低、动作卡顿、翻译器与模型不匹配等情况，还有很多人物尚未完成适配。
 >
 > 遇到任何问题，请尽量[提交 Issue](https://github.com/54yq/GakuActors/issues/new)，我会根据反馈排查和修复。即使问题只出现过一次，也欢迎描述当时的操作和现象。
 
 ![摄影模式实机画面：舞台灯光下的人物近景与拍摄控件](docs/images/photography.png)
 
-## 1.2.0 更新
+## 1.2.1 更新
 
-- **多人演出**　多个角色可以并行计算头发和裙摆接触。SCSP 服装和头发复用等价的绘制索引，减少每帧重复更新。实际帧率取决于模型复杂度、同屏人数和显卡负载。
-- **外部人物**　调整 SCSP 手腕、合掌和比心时的手指位置，改进 PMX 关节朝向、长发、表情和服饰描边。使用相同图标的服装和独立发型会按人物分别匹配。
-- **镜头与身高**　配合 [GakuStage 2.2.0](https://github.com/54yq/GakuStage/releases/tag/v2.2.0)，可以按人物查看自动适配后的大小、回到模型原大或手动调整比例。100% 表示模型原大，选回自动即可恢复适配。
+- **多人演出**　压缩 SCSP 蒙皮顶点、合并相邻的兼容发片，复用发丝碰撞查询，降低同屏人物较多时的重复计算。
+- **服装与皮肤**　减少 SCSP 同向裙片相互穿插。PMX 根据原模型衣装的覆盖范围裁剪共面皮肤，减轻手臂等位置的闪烁。
+- **导入与换衣**　预览、导入和换衣共用随包 Python，升级时保留独立资源库的虚拟环境。
 
 ## 从服装库到舞台
 
@@ -53,7 +53,7 @@
 ## 安装和升级
 
 1. 准备 Windows x64 版游戏和兼容的 [GakuLoader](https://github.com/Gaku-Mod-Tools/GakuLoader)。关闭游戏、桌面端和乐库。
-2. [下载测试版 GakuActors-v1.2.0-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
+2. [下载测试版 GakuActors-v1.2.1-win-x64.zip](https://github.com/54yq/GakuActors/releases/latest)。插件、桌面端、转换器和预览组件在同一个包里。不要下载 GitHub 自动生成的 Source code 来安装。
 3. 将压缩包里的两个文件夹解压到包含 `gakumas.exe` 的目录，合并同名目录。保留已有 Loader 和其他插件，确认没有多套一层文件夹。
 4. 双击 `GakuActors/GakuActors.Desktop.exe`。只想打开乐库时，可在该目录运行 `./GakuActors.Desktop.exe --music-only`。也可以在 PowerShell 中运行 `./Repair-Shortcuts.ps1 -Desktop` 创建两个快捷方式。
 
@@ -65,14 +65,13 @@
 │  ├─ GakuActors.Convert.exe
 │  ├─ Import/
 │  ├─ ModelPreview/
-│  ├─ ResourceBackend/
 │  └─ runtime/
 └─ GakuLoader/
    └─ plugins/
       └─ GakuActors.dll
 ```
 
-**从旧版本升级** 请先备份整个 `GakuActors`、`GakuLoader/Configs/gakuactors` 及原插件 DLL。保留原路径、人物卡、模型和搭配记录。若你自己部署过完整资源库后端，请先将它独立保存，避免混合两套 Python 环境。便携包中的 `ResourceBackend` 只提供导入器启动环境，不含完整资源库服务。按上图安装时 `game-root.txt` 的内容为 `..`。
+**从旧版本升级** 请先备份整个 `GakuActors`、`GakuLoader/Configs/gakuactors` 及原插件 DLL。保留原路径、人物卡、模型和搭配记录。模型导入、换衣和预览共用包内的 `runtime`。资源库服务仍需单独部署，升级时请保留原有 `ResourceBackend` 目录及其 Python 环境。按上图安装时 `game-root.txt` 的内容为 `..`。
 
 ## 第一次把人物加入场景
 
@@ -115,7 +114,7 @@
 | 现象 | 先检查 |
 | --- | --- |
 | 桌面端显示离线 | 确认目录层级、游戏路径、Loader 日志及插件版本。更新后重启游戏 |
-| 转换器缺少模块或无法启动 | 完整解压同一版本，检查 `runtime`、`ResourceBackend/.venv` 和 `Import` 是否齐全 |
+| 转换器缺少模块或无法启动 | 完整解压同一版本，检查 `runtime` 和 `Import` 是否齐全 |
 | 旧任务提示缺少源数据 | 重新导出完整任务。不要手动创建空目录或空清单 |
 | 列表里有卡片但看不到人物 | 检查源文件是否移动、参考人物是否可用、两人是否重叠 |
 | 部件不能单独替换 | 尝试整模，或换用有完整源部件的卡片 |

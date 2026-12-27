@@ -1,5 +1,6 @@
 #pragma once
 #include "PmxAdaptation.hpp"
+#include <tuple>
 
 namespace GakuActors::pmx_model {
 enum class Finish { Fabric,Skin,Neck,Metal,Feather,Face,Hair,Eye,Detail };
@@ -23,6 +24,36 @@ inline Finish finish(const ExternalPart& p){
             return Finish::Skin;
     if(containsAny(n,{"skin","肌","皮肤","皮膚","胳膊","素体","素肌","腕肌","手臂"}))return Finish::Skin;
     return Finish::Fabric;
+}
+// Some PMX exporters repeat part of the preceding body mesh to give skin
+// its own toon response. Material alpha stays 1, coverage is in the PNG.
+// Check the expanded source corners before fitting or adding fabric backs.
+// This only opts into alpha inspection. Opaque images still use m_bdy.
+inline bool bodyMaskCandidate(const ExternalPart& base,const ExternalPart& top){
+    auto valid=[](const ExternalPart& p){
+        size_t n=p.vertices.size();
+        return n&&n%3==0&&p.normals.size()==n&&p.uv.size()==n&&p.skin.size()==n&&
+            p.attachment==ExternalPart::Attachment::None&&p.morphs.empty()&&
+            (p.pmxSurface==Surface::Body||p.pmxSurface==Surface::Skin)&&
+            !p.texture.empty()&&p.diffuse[3]>=.999f;
+    };
+    if(!valid(top)||!valid(base)||top.texture==base.texture||
+       top.vertices.size()>base.vertices.size()||finish(top)!=Finish::Skin)return false;
+    auto triangle=[](const ExternalPart& p,size_t i){
+        auto corner=[&](size_t j){
+            auto& w=p.skin[j];
+            return std::tuple{p.vertices[j],p.normals[j],p.uv[j],std::to_array(w.index),std::to_array(w.weight)};
+        };
+        auto a=corner(i),b=corner(i+1),c=corner(i+2);
+        // Permit cyclic index shifts, never reverse the winding.
+        if(b<a&&b<c)return std::array{b,c,a};
+        if(c<a&&c<b)return std::array{c,a,b};
+        return std::array{a,b,c};
+    };
+    std::set<decltype(triangle(top,0))> missing;
+    for(size_t i=0;i<top.vertices.size();i+=3)missing.insert(triangle(top,i));
+    for(size_t i=0;i<base.vertices.size()&&!missing.empty();i+=3)missing.erase(triangle(base,i));
+    return missing.empty();
 }
 // Definition channels are linear bytes. Shade and highlight are sRGB.
 // Preserve the source palette rather than transferring donor UV artwork.

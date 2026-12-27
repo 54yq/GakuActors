@@ -10,7 +10,10 @@ if(Test-Path $Work){throw 'Use an empty, new package location'}
 $out=[IO.Path]::GetFullPath($Work)
 $payload="$out/payload"
 New-Item -Type Directory "$payload/GakuLoader" -Force | Out-Null
-foreach($file in 'External','ExternalModels','Wardrobe','ImportWork','Import/settings.json','Import/outfit-provider.txt','Import/Legacy'){
+if(!(Test-Path -LiteralPath "$DesktopStage/runtime/python.exe" -PathType Leaf)){
+    throw "Missing model interpreter"
+}
+foreach($file in 'ResourceBackend','External','ExternalModels','Wardrobe','ImportWork','Import/settings.json','Import/outfit-provider.txt','Import/Legacy'){
     if(Test-Path -LiteralPath "$DesktopStage/$file"){throw "Not a clean stage: $file"}
 }
 $worker=Join-Path $DesktopStage 'Import/tools/ExternalModel'

@@ -14,8 +14,7 @@ $dst=[IO.Path]::GetFullPath($Output)
 if(Test-Path -LiteralPath $dst){throw "Choose a fresh directory: $dst"}
 $kit="$dst/Import"
 $worker="$kit/tools/ExternalModel"
-$python="$dst/ResourceBackend/.venv/Scripts"
-foreach($dir in $python,"$worker/Editor","$kit/Templates","$kit/tests","$dst/ModelPreview"){
+foreach($dir in "$worker/Editor","$kit/Templates","$kit/tests","$dst/ModelPreview"){
     New-Item -Type Directory -Path $dir -Force | Out-Null
 }
 Copy-Item -LiteralPath "$Desktop/GakuActors.Desktop.exe" $dst
@@ -66,8 +65,7 @@ foreach($file in 'LICENSE','THIRD_PARTY_NOTICES.md'){
 foreach($file in '第三方来源.md','vgmstream-disable-txtp.patch','requirements-windows.txt'){
     Copy-Item "$PSScriptRoot/$file" $dst
 }
-# Both the existing desktop and converter use this interpreter location.
-# Keep an isolated embeddable distribution here, never copy a virtual environment.
+# Ship just one interpreter. ResourceBackend belongs to the independent catalog service.
 $runtimeRoot=(Resolve-Path $Runtime).Path
 foreach($file in Get-ChildItem -LiteralPath $runtimeRoot -File -Recurse){
     $rel=$file.FullName.Substring($runtimeRoot.Length+1).Replace('\','/')
@@ -76,10 +74,5 @@ foreach($file in Get-ChildItem -LiteralPath $runtimeRoot -File -Recurse){
     [IO.Directory]::CreateDirectory((Split-Path $out)) | Out-Null
     [IO.File]::Copy($file.FullName,$out)
 }
-foreach($file in 'python.exe','python3.dll','python313.dll','vcruntime140.dll','vcruntime140_1.dll'){
-    Copy-Item "$dst/runtime/$file" $python
-}
-'../../../runtime/python313.zip','../../../runtime','../../../runtime/Lib/site-packages' |
-    Set-Content "$python/python313._pth" -Encoding ascii
-& "$python/python.exe" -I -B -c "import numpy, UnityPy, PIL, ctypes, ssl, astc_encoder, etcpak"
+& "$dst/runtime/python.exe" -I -B -c "import numpy, UnityPy, PIL, ctypes, ssl, astc_encoder, etcpak"
 if($LASTEXITCODE){throw 'Portable dependency check failed'}

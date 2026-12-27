@@ -329,7 +329,8 @@ static int run(int argc,wchar_t** argv){
         ++current;
         progress(0,"检查模型清单和已有角色卡");
         auto root=ref.parent_path();
-        auto py=root/L"ResourceBackend/.venv/Scripts/python.exe";
+        auto py=root/L"runtime/python.exe";
+        if(!fs::is_regular_file(py))py=root/L"ResourceBackend/.venv/Scripts/python.exe";
         auto script=root/L"Import/tools/ExternalModel/import_job.py";
         // Use the installed interpreter and worker only. Never load code from the model.
         auto quote=[](const fs::path& p){return L"\""+p.wstring()+L"\"";};

@@ -6,6 +6,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Model tools and the resource catalog may need different Python versions.
+pub(super) fn model_python(root: &Path) -> PathBuf {
+    let runtime = root.join("runtime/python.exe");
+    if runtime.is_file() {
+        runtime
+    } else {
+        root.join("ResourceBackend/.venv/Scripts/python.exe")
+    }
+}
+
+#[test]
+fn model_tools_prefer_the_portable_runtime() {
+    let dir = std::env::temp_dir().join(format!("actors-python-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let service = dir.join("ResourceBackend/.venv/Scripts/python.exe");
+    let runtime = dir.join("runtime/python.exe");
+    fs::create_dir_all(service.parent().unwrap()).unwrap();
+    fs::write(&service, b"service").unwrap();
+    assert_eq!(model_python(&dir), service);
+    fs::create_dir(runtime.parent().unwrap()).unwrap();
+    fs::write(&runtime, b"model").unwrap();
+    assert_eq!(model_python(&dir), runtime);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 pub(super) fn folder() -> PathBuf {
     #[cfg(test)]
     if let Some(dir) = std::env::var_os("ACTORS_TEST_LIBRARY") {

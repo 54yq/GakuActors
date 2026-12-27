@@ -5,22 +5,24 @@
                 return packing.source.empty()?array(type,values):array(type,packing.gather(values));
             };
             size_t reusedIndices=0;
-            // Landmark consumers use the original vertex numbers. Share only
-            // the draw indices after fitting all lighting and morph channels.
-            const bool preserveLayout=face||handLight||!nose.empty();
+            // Landmarks keep their source IDs through a mesh-local lookup.
+            // Keep filtered triangle lists, independently driven patches and
+            // generated brow shapes out of this additional compaction.
+            const bool landmarks=face||detail||handLight||!nose.empty()||
+                label.starts_with("bodyskin")||label=="body_hand"||part.neckSurface;
+            const bool staticLayout=(!panel||panel->links.empty())&&!browMixes.contains(partIndex);
             const bool fixedUV=!(planeGaze&&(label=="eyes"||label.starts_with("eyesclera_")));
-            if(rig.profile=="SCSP"&&!mixed&&!detail&&!reflection&&!iris&&!white&&fixedUV&&
-               (!preserveLayout||((!panel||panel->links.empty())&&!browMixes.contains(partIndex)))&&
+            if(rig.profile=="SCSP"&&!mixed&&!reflection&&!iris&&!white&&fixedUV&&
+               (!(face||detail||handLight||!nose.empty())||staticLayout)&&
                part.vertices.size()>=256){
                 auto indices=nose.empty()?part.triangles:nose;
-                const auto* second=gpuHair&&styledHair?&fieldGpu.strandUV.at(&part):nullptr;
+                const auto* second=gpuHair&&styledHair?&reflectionUV():nullptr;
                 const auto& directions=adjusted.empty()?part.normals:adjusted;
                 const std::vector<DrawCorners::Tangent> none;
                 reusedIndices=DrawCorners::reuse(indices,part,directions,nape.empty()?part.skin:nape,
                     colors,shell?hull.tangents:none,second,panel,rimKeys);
                 if(reusedIndices){
-                    // Preserve skin landmark indices used by the hand/neck probes.
-                    if(!preserveLayout&&!label.starts_with("bodyskin")&&label!="body_hand"&&!part.neckSurface&&
+                    if(nose.empty()&&(!landmarks||(staticLayout&&part.vertices.size()<=250000))&&
                        !browMixes.contains(partIndex)&&On(mesh.Get(),"Clear",1)&&
                        packing.build(part.triangles,indices,part.vertices.size())){
                         bool layout=false;void* clearArgs[]{&layout};
@@ -53,6 +55,12 @@
                         upload("Color32","set_colors32",colors,colorHandle);
                         if(Int(mesh.Get(),"get_vertexCount")!=int(packing.source.size()))
                             throw std::runtime_error("Packed vertex count mismatch");
+                        if(landmarks){
+                            auto key=Int(mesh.Get(),"GetInstanceID");
+                            if(!key||!driver.renderLandmarks.emplace(key,RenderLandmarks{
+                                packing.source.size(),std::move(packing.packed)}).second)
+                                throw std::runtime_error("Duplicate SCSP landmark mesh");
+                        }
                     }
                     Pin indexed(*this,array(Class("System","Int32"),packing.source.empty()?indices:packing.draw));
                     set(mesh.Get(),"set_triangles",indexed.Get());

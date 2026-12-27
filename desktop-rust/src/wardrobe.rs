@@ -6,7 +6,7 @@ use std::{process::Command,os::windows::process::CommandExt};
 fn worker(mode: &str) -> Command {
     let library = external::folder();
     let root = library.parent().unwrap();
-    let mut cmd = Command::new(root.join("ResourceBackend/.venv/Scripts/python.exe"));
+    let mut cmd = Command::new(external::model_python(root));
     cmd.args(["-I","-B","-X","utf8"])
         .arg(root.join("Import/tools/ExternalModel/import_job.py"))
         .arg(library).arg(mode).creation_flags(0x08000000);
@@ -235,7 +235,7 @@ pub(super) fn render_preview(data:&Value)->Result<Vec<image::RgbaImage>,String>{
     use base64::{Engine,engine::general_purpose::STANDARD};
     let library=external::folder();
     let root=library.parent().unwrap();
-    let output=Command::new(root.join("ResourceBackend/.venv/Scripts/python.exe"))
+    let output=Command::new(external::model_python(root))
         .args(["-I","-B","-X","utf8"]).arg(root.join("ModelPreview/preview.py"))
         .arg(&library).arg(data.to_string()).creation_flags(0x08000000)
         .output().map_err(|_|"无法启动预览组件".to_owned())?;
@@ -257,7 +257,7 @@ pub(super) fn orbit(ui:&Manager,data:Value){
     let ticket=ui.get_tryon_ticket();
     std::thread::spawn(move||{
         let root=library.parent().unwrap();
-        let result=Command::new(root.join("ResourceBackend/.venv/Scripts/python.exe"))
+        let result=Command::new(external::model_python(root))
             .args(["-I","-B","-X","utf8"]).arg(root.join("ModelPreview/orbit.py"))
             .arg(&library).arg(data.to_string()).creation_flags(0x08000000).output();
         let msg=match result{

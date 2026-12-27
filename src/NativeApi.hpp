@@ -32,6 +32,7 @@
 #include "ExternalHair.hpp"
 #include "ExternalScsp.hpp"
 #include "ExternalOutline.hpp"
+#include "ExternalHairDraw.hpp"
 #include "ScspJacket.hpp"
 #include "TranslatorFit.hpp"
 

@@ -7,6 +7,7 @@
         ExternalHold hold;
         PmxStageDriver pmx;
         std::map<int,RenderBonePalette> renderPalettes;
+        std::map<int,RenderLandmarks> renderLandmarks;
         struct ContactStats {
             uint64_t frames{},sampleNs{},hairNs{},skirtNs{},publishNs{},panelNs{},batchNs{},totalNs{};
             uint64_t reads{},changedBones{},tinyChanges{},hairStageNs{},skirtStageNs{};

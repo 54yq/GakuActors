@@ -1447,13 +1447,60 @@ struct ExternalStrands : ExternalCloth {
         // in closest-point projection to preserve the original rounding.
         struct Segment {P start,axis;float denominator;};
         std::array<Segment,4> segments{};
+        if(arms.size()>segments.size())throw std::runtime_error("Too many arm segments");
         for(size_t j=0;j<arms.size();++j){
             auto& a=arms[j];
             auto start=point(skin[a.a],a.start),axis=sub(point(skin[a.b],a.end),start);
             segments[j]={start,axis,std::max(1.e-9f,dot(axis,axis))};
         }
+#if defined(_M_X64) || defined(__SSE2__)
+        // Project up to four arm segments together. Preserve scalar x,y,z
+        // addition order and the original division on the closest point.
+        struct ArmLanes {
+            __m128 start[3],axis[3],divisor,radius2,reach2;
+            int mask{};
+            __m128 distances(P p,__m128 (&radial)[3])const{
+                __m128 q[3]{_mm_set1_ps(p[0]),_mm_set1_ps(p[1]),_mm_set1_ps(p[2])};
+                auto term=[&](int k){return _mm_mul_ps(_mm_sub_ps(q[k],start[k]),axis[k]);};
+                auto t=_mm_div_ps(_mm_add_ps(_mm_add_ps(term(0),term(1)),term(2)),divisor);
+                t=_mm_min_ps(_mm_set1_ps(1.f),_mm_max_ps(_mm_setzero_ps(),t));
+                for(int k=0;k<3;k++)radial[k]=_mm_sub_ps(q[k],_mm_add_ps(start[k],_mm_mul_ps(axis[k],t)));
+                auto square=[&](int k){return _mm_mul_ps(radial[k],radial[k]);};
+                return _mm_add_ps(_mm_add_ps(square(0),square(1)),square(2));
+            }
+        } lanes{};
+        lanes.mask=(1<<arms.size())-1;
+        auto load=[&](auto read,float pad=0.f){
+            float a[4]{pad,pad,pad,pad};
+            for(size_t j=0;j<arms.size();j++)a[j]=read(j);
+            return _mm_loadu_ps(a);
+        };
+        for(int k=0;k<3;k++){
+            lanes.start[k]=load([&](size_t j){return segments[j].start[k];});
+            lanes.axis[k]=load([&](size_t j){return segments[j].axis[k];});
+        }
+        lanes.divisor=load([&](size_t j){return segments[j].denominator;},1.f);
+        lanes.radius2=load([&](size_t j){return arms[j].radius*arms[j].radius;});
+        lanes.reach2=load([&](size_t j){float r=arms[j].radius+.045f*scale;return r*r;});
+#endif
         auto contact=[&](P rest,P p,P& direction,bool checkSleeve=false){
             float depth=0;
+#if defined(_M_X64) || defined(__SSE2__)
+            if(!lanes.mask)return depth;
+            __m128 radial3[3];
+            auto distances=lanes.distances(p,radial3);
+            if(checkSleeve&&!nearSleeve){
+                float reach=.16f*scale;
+                auto limit=rest[1]>shoulder+.255f*scale?_mm_set1_ps(reach*reach):lanes.reach2;
+                nearSleeve=(_mm_movemask_ps(_mm_cmplt_ps(distances,limit))&lanes.mask)!=0;
+            }
+            int active=_mm_movemask_ps(_mm_cmplt_ps(distances,lanes.radius2))&lanes.mask;
+            if(!active)return depth;
+            float d[4],xyz[3][4];_mm_storeu_ps(d,distances);
+            for(int k=0;k<3;k++)_mm_storeu_ps(xyz[k],radial3[k]);
+            for(size_t j=0;j<arms.size();++j)if(active&(1<<j)){
+                auto& a=arms[j];float r2=d[j];P radial{xyz[0][j],xyz[1][j],xyz[2][j]};
+#else
             for(size_t j=0;j<arms.size();++j){
                 auto& a=arms[j];const auto& [start,axis,denominator]=segments[j];
                 float t=std::clamp(dot(sub(p,start),axis)/denominator,0.f,1.f);
@@ -1467,6 +1514,7 @@ struct ExternalStrands : ExternalCloth {
                     nearSleeve=r2<reach*reach;
                 }
                 if(r2>=a.radius*a.radius)continue;
+#endif
                 auto initial=sub(rest,closest(rest,a.start,a.end));
                 float radius=std::min(a.radius,std::sqrt(dot(initial,initial)));
                 float dist=std::sqrt(r2);
