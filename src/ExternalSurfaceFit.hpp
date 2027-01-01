@@ -3,6 +3,12 @@
 #include "NeckFit.hpp"
 
 namespace GakuActors::SurfaceFit {
+// External meshes have no mapping to the carrier costume's RampAdd rows.
+// Use the logical body role even if a cutout borrows a hair shader.
+inline constexpr bool isolateCostumeRamp(std::string_view role,bool translucent){
+    return !translucent&&(role=="m_bdy"||role=="m_bdyco");
+}
+
 // Alpha is often packed data. Require both a material/mesh semantic and
 // sustained fractional coverage. Cutout edges alone do not qualify.
 inline bool blendHint(const ExternalPart& part){

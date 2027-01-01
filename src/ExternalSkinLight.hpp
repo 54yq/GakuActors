@@ -469,12 +469,32 @@ inline std::vector<int> rearPatches(const ExternalPart& p,const JawSeam::Corners
     return patch;
 }
 
+// A neck can use a tiny island inside a full costume atlas. Resolve the
+// first row below a verified shared edge before bilinear sampling erases
+// it. Other body parts and unrelated islands keep the original budget.
+inline int neckFieldSide(const ExternalPart& p,const JawSeam::Corners* rim,size_t budget){
+    if(!rim||rim->empty()||p.uv.size()!=p.vertices.size())return 256;
+    int side=256;
+    for(size_t k=0;k+2<p.triangles.size();k+=3)for(int j=0;j<3;++j){
+        int a=p.triangles[k+j],b=p.triangles[k+(j+1)%3],c=p.triangles[k+(j+2)%3];
+        if(!rim->contains(a)||!rim->contains(b)||rim->contains(c))continue;
+        auto u=p.uv.at(a),v=p.uv.at(b),w=p.uv.at(c);
+        float x=v[0]-u[0],y=v[1]-u[1],len=std::hypot(x,y);
+        if(!(len>1e-6f))continue;
+        float h=std::abs(x*(w[1]-u[1])-y*(w[0]-u[0]))/len;
+        if(!(h>1e-6f))continue;
+        while(side<1024&&h*side<4.f&&size_t(side)*side*4<=budget)side*=2;
+        if(side==1024)return side;
+    }
+    return side;
+}
+
 // A single control channel in the source atlas. Use triangles, not
 // vertex splats. Protect other islands and conflicting mirrored UVs.
 inline std::vector<float> field(const ExternalPart& p,const std::vector<float>& weights,int side=256,
                                 const JawSeam::Corners* rim=nullptr,const JawContour* contour=nullptr,
                                 bool repeatTiles=false){
-    if(side<8||side>512||p.vertices.size()!=p.uv.size()||weights.size()!=p.uv.size()||
+    if(side<8||(side>512&&side!=1024)||p.vertices.size()!=p.uv.size()||weights.size()!=p.uv.size()||
        std::none_of(weights.begin(),weights.end(),[](float w){return w>0;}))return {};
     std::vector<float> values(side*side,-1);
     const auto depths=contour&&contour->span?contour->sideDepths(p,weights):std::array<float,2>{};
@@ -575,6 +595,25 @@ inline std::vector<float> field(const ExternalPart& p,const std::vector<float>& 
     }
     if(*std::max_element(values.begin(),values.end())<=0)return {};
     auto padded=values;
+    // High-resolution face charts can resolve the individual facets of
+    // a coarse jaw. Filter only the transition, before seam dilation.
+    // Never paint an untouched texel, lower a locked rim, or sample air.
+    if(side==1024&&contour&&contour->span){
+        constexpr int radius=5;
+        for(int i=0;i<side*side;i++){
+            float w=values[i];
+            if(w<=0||w>=1)continue;
+            float sum=0,total=0;
+            for(int y=std::max(0,i/side-radius);y<=std::min(side-1,i/side+radius);++y)
+                for(int x=std::max(0,i%side-radius);x<=std::min(side-1,i%side+radius);++x){
+                    float sample=values[y*side+x];
+                    if(sample<0)continue;
+                    float weight=float((radius+1-std::abs(y-i/side))*(radius+1-std::abs(x-i%side)));
+                    sum+=weight*sample;total+=weight;
+                }
+            padded[i]=std::lerp(w,sum/total,smooth(std::min(w,1-w)*8.f));
+        }
+    }
     auto border=[&](int i){return !compressed.empty()&&compressed[i].narrow?0.f:values[i];};
     for(int i=0;i<side*side;i++)if(values[i]<0){
         float value=0;
@@ -644,10 +683,11 @@ struct Jaw {
         if(samples.size()<60)samples.clear();
     }
     size_t fit(const ExternalPart& p,std::vector<RigPoint>& normals,std::vector<float>& underside,
-               float lipHeight,float strength=.65f,JawContour* contour=nullptr)const{
+               float lipHeight,float strength=.65f,JawContour* contour=nullptr,
+               const std::vector<unsigned char>* skin=nullptr)const{
         if(contour)*contour={};
         float chin,depth;
-        if(samples.empty()||normals.size()!=p.vertices.size()||!landmark(p.vertices,chin,depth))return 0;
+        if((skin&&skin->size()!=p.vertices.size())||samples.empty()||normals.size()!=p.vertices.size()||!landmark(p.vertices,chin,depth))return 0;
         if(contour&&donor.span){
             *contour=JawContour::measure(p.vertices,lipHeight);
             contour->reference=donor.reference;
@@ -658,6 +698,7 @@ struct Jaw {
             if(m.name=="mouth_024"&&m.delta.size()==normals.size()){mouth=&m;break;}
         size_t matched=0;
         for(size_t i=0;i<normals.size();++i){
+            if(skin&&!(*skin)[i])continue;
             auto v=p.vertices[i];float x=std::abs(v[0]),h=v[1]-chin,z=v[2]-depth;
             auto& n=normals[i];
             if(x>.065f||h<-.005f||h>.034f||v[2]<.015f||n[1]>=-.08f)continue;
@@ -747,7 +788,7 @@ struct Body {
     size_t wrists{},elbows{},throat{};
     void fit(const ExternalPart& p,const RigPlan& plan,const TargetRig& target,
              const std::vector<unsigned char>* skin,float chin,std::vector<RigPoint>& normals,
-             float wristStrength=.38f,float elbowStrength=.38f){
+             float wristStrength=.38f,float elbowStrength=.38f,bool neckOnly=false){
         size_t count=p.vertices.size();
         if(count!=p.skin.size()||count!=p.normals.size()||
            (skin&&skin->size()!=count)||(!normals.empty()&&normals.size()!=count))return;
@@ -790,7 +831,7 @@ struct Body {
                 ++throat;
                 continue;
             }
-            if(p.neckSurface)continue;
+            if(p.neckSurface||neckOnly)continue;
             int side=amount[1]>amount[0];
             if(amount[side]<.96f)continue;
             auto& b=bands[side];

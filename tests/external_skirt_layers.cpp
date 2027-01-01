@@ -70,6 +70,53 @@ static void checkEdgeLimit(){
     }
 }
 
+static void checkCollapsedStrip(){
+    using B=ExternalSkirtBend;
+    for(float scale:{.5f,1.f,2.f}){
+        std::array<size_t,3> f{0,1,2};
+        std::array<P,3> v{P{0,0,0},P{.0004f,0,0},P{.009f,.00001f,0}};
+        auto distance=[&](size_t i,size_t j){
+            auto d=ExternalCloth::sub(v[f[i]],v[f[j]]);
+            return scale*scale*ExternalCloth::dot(d,d);
+        };
+        do{
+            std::vector<float> w(3,1);
+            B::pinSliver(f,distance(0,1),distance(0,2),distance(1,2),scale,w);
+            check(!w[0]&&!w[1]&&w[2]==1,"locked the distant end of a collapsed strip");
+            B::pinSliver(f,distance(0,1),distance(0,2),distance(1,2),scale,w);
+            check(!w[0]&&!w[1]&&w[2]==1,"overwrote the prior lock");
+        }while(std::next_permutation(f.begin(),f.end()));
+        for(float length:{.00004f,.01f}){
+            std::vector<float> w(3,1);
+            float a=length*length*scale*scale;
+            B::pinSliver(f,a,.25f*a,.25f*a,scale,w);
+            check(!w[0]&&!w[1]&&!w[2],"released a triangle without a stable lever");
+        }
+    }
+}
+
+static void checkNarrowStrip(){
+    for(float scale:{.5f,1.f,2.f})for(bool mirrored:{false,true}){
+        ExternalCloth c;
+        for(P p:{P{0,0,0},P{.16f,0,0},P{.16f,.009f,0},P{0,-.007f,0}})
+            c.posed.push_back(c.mul(p,scale));
+        for(P v:{P{0,.11f,0},P{0,.14f,-.04f},P{.02f,.14f,-.06f},P{.01f,.11f,0}})
+            c.offset.push_back(c.mul(v,scale));
+        ExternalSkirtBend::Hinge h{0,1,2,3,0,0};
+        if(mirrored)std::swap(h.p,h.q);
+        auto top=c.mul(c.add(c.offset[0],c.offset[3]),.5f);
+        auto hem=c.mul(c.add(c.offset[1],c.offset[2]),.5f);
+        check(ExternalSkirtBend::shareSides(c,h),"missed a long narrow strip");
+        check(c.offset[0]==top&&c.offset[3]==top&&c.offset[1]==hem&&c.offset[2]==hem,
+              "lost the difference between upper and lower contact");
+        auto before=c.offset;
+        c.posed[2][0]=.02f*scale;
+        check(!ExternalSkirtBend::shareSides(c,h)&&c.offset==before,"coupled two tips at the same end");
+        c.posed[2][0]=.16f*scale;c.posed[2][1]=.08f*scale;
+        check(!ExternalSkirtBend::shareSides(c,h)&&c.offset==before,"coupled a broad panel");
+    }
+}
+
 static void checkWideSpans(){
     for(float scale:{.5f,1.f,2.f}){
         ExternalCloth c;c.scale=scale;
@@ -290,6 +337,33 @@ static void checkSideReach(){
     check(weight("PMX",-.032f)<.25f,"changed PMX hair support");
 }
 
+static void checkClosedReturn(){
+    ExternalCloth c;
+    constexpr size_t n=16;
+    c.cloth.push_back({{0,0,0},{}});
+    for(int ring=0;ring<3;ring++)for(size_t i=0;i<n;i++){
+        float t=6.28318531f*i/n,r=ring==0?.06f:.13f;
+        c.cloth.push_back({{r*std::cos(t),ring==2?-.03f:0.f,r*std::sin(t)},{}});
+    }
+    for(size_t i=0;i<n;i++){
+        auto a=i+1,b=(i+1)%n+1;
+        c.faces.push_back({0,a,b});
+        for(size_t j=0;j<2;j++,a+=n,b+=n){
+            c.faces.push_back({a,b,b+n});c.faces.push_back({a,b+n,a+n});
+        }
+    }
+    // An overlapping tab shares just one vertex with the centre patch.
+    c.cloth.push_back({{.15f,0,.01f},{}});
+    c.cloth.push_back({{.14f,0,.02f},{}});
+    c.faces.push_back({1,3*n+1,3*n+2});
+    auto old=c;
+    ExternalSkirtCap::separate(old,false);
+    check(old.caps.size()==n,"changed legacy fan policy");
+    ExternalSkirtCap::separate(c,true);
+    check(c.caps.size()==3*n&&c.faces.size()==2*n+1,"incorrect closed lining");
+    for(auto f:c.caps)for(auto i:f)check(i<=2*n,"removed return wall or loose tab");
+}
+
 static void checkJacket(){
     std::map<std::string,P> pivots{{"Hips",{0,1,0}}};
     ExternalJacketHem hem;
@@ -316,6 +390,20 @@ static void checkJacket(){
     for(int i=0;i<9;++i)check(std::abs(a[i]-b[i])<.001f,"jacket rear seam split");
     check(a[0]>.05f&&a[0]<.8f,"locked skirt to a single driver");
     check(weights({0,1.10f,.20f})[0]>.9999f,"moved the belt");
+    // A free panel near the last row should not lose most of its
+    // response to the belt. Coupled decorations retain the old fit.
+    const P nearPoint{0,.85f,.10f};
+    auto freePanel=weights(nearPoint);
+    float belt=0;
+    hem.distribute(nearPoint,1.f,[&](int i,float v){if(i==0)belt+=v;},true);
+    float reach=(.10f*.10f+.15f*.15f)/(.03f);
+    check(std::abs(1-belt-.9f/std::sqrt(1+reach))<1.e-5f,"changed coupled panel response");
+    check(belt-freePanel[0]>.09f,"near panel lost swing to the hip");
+    for(float distance:{.25f,.5f,1.f,2.f}){
+        float span=std::hypot(distance,.20f);
+        float arm=(1-weights({distance,.80f,0})[0])*span;
+        check(arm<=.9f*std::sqrt(3.f)*.1f+.00001f,"exceeded jacket rotation bound");
+    }
     // Limit the lever, not the distance the entire cloth can travel.
     for(float radius:{.2f,.32f,.48f}){
         float swing=1-weights({radius,.80f,0})[0];
@@ -324,6 +412,18 @@ static void checkJacket(){
     }
     pivots.erase("LeftFrontJacket1_S");pivots.erase("RightFrontJacket1_S");
     check(!hem.prepare(pivots),"bridged a hole in the front anchors");
+    pivots["LeftFrontJacket1_S"]={-.055f,.99f,.13f};
+    pivots["RightFrontJacket1_S"]={.055f,.99f,.13f};
+    for(auto [key,p]:std::map<std::string,P>(pivots))if(key.ends_with("Jacket1_S")){
+        auto name=key;
+        name.replace(name.size()-3,1,"2");p[1]=.95f;pivots[name]=p;
+        name.replace(name.size()-3,1,"3");p[1]=.85f;pivots[name]=p;
+    }
+    check(hem.prepare(pivots)&&hem.rows.size()==2,"missing intermediate row");
+    for(int j=0;j<2;j++)for(auto& knot:hem.rows[j])knot.id=j+1;
+    auto mid=weights({0,.90f,.14f});
+    check(mid[1]>.01f&&std::abs(mid[1]-mid[2])<1.e-5f,"panel no longer follows height");
+    check(weights({0,.8f,.14f})[1]==0,"bottom still follows the upper chain");
     ExternalRig rig;rig.profile="SCSP";
     rig.bones={"Bow_L_A","Bow_L_B"};rig.parents={"Hips","Bow_L_A"};
     rig.origins={P{-.12f,1,-.09f},P{-.06f,.56f,-.1f}};
@@ -592,9 +692,12 @@ static void checkShapeMetrics(){
 }
 
 int main(){
+    checkClosedReturn();
     checkShapeMetrics();
     checkSkirtSupport();checkThighBlend();checkNarrowFace();
     checkCoveredWrist();checkLimbAttachments();checkAccessoryChains();checkRadiusAndLining();
+    checkCollapsedStrip();
+    checkNarrowStrip();
     checkWideSpans();checkHinges();checkSeams();checkJacket();checkLongPanels();checkSideReach();
     checkEdgeLimit();
     Dress d;

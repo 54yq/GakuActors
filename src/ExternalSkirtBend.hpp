@@ -111,6 +111,25 @@ struct ExternalSkirtBend {
         positions.resize(c.cloth.size());touched.resize(c.cloth.size());
     }
 
+    // A residual fold can run diagonally across a long, thin quad.
+    // Share the contact displacement across each short side separately.
+    // Averaging all four displacements also pulls the distant end in,
+    // so the next length projection can fold the thin face back over.
+    template<class C>static bool shareSides(C& c,const Hinge& e){
+        auto a=e.a,b=e.b,p=e.p,q=e.q;
+        auto span=C::sub(c.posed[a],c.posed[b]);
+        const float length2=C::dot(span,span);
+        auto nearEnd=[&](uint32_t i,uint32_t j){
+            auto side=C::sub(c.posed[i],c.posed[j]);
+            return 16.f*C::dot(side,side)<length2;
+        };
+        if(nearEnd(a,q)&&nearEnd(b,p))std::swap(p,q);
+        else if(!nearEnd(a,p)||!nearEnd(b,q))return false;
+        c.offset[a]=c.offset[p]=C::mul(C::add(c.offset[a],c.offset[p]),.5f);
+        c.offset[b]=c.offset[q]=C::mul(C::add(c.offset[b],c.offset[q]),.5f);
+        return true;
+    }
+
     // An altitude bound is weak along the long axis of a broad panel.
     // Limit added strain on those spans in face order, before the second
     // collision solve. Preserve the more displaced end of each contact.
@@ -149,6 +168,18 @@ struct ExternalSkirtBend {
         else return false; // Ornament folds are checked as one patch after solving.
     }
 
+    // Lock the close pair of a skin-collapsed triangle. Its distant
+    // tip can still move under the neighbouring panels' bend constraints.
+    // With no stable long edge, retain the full lock.
+    static void pinSliver(const auto& f,float ab,float ac,float bc,float scale,std::vector<float>& w){
+        float longest=std::max({ab,ac,bc});
+        float shortEdge=longest>1.e-8f*scale*scale?longest/16.f:0;
+        if(ab<shortEdge)w[f[0]]=w[f[1]]=0;
+        else if(ac<shortEdge)w[f[0]]=w[f[2]]=0;
+        else if(bc<shortEdge)w[f[1]]=w[f[2]]=0;
+        else for(auto i:f)w[i]=0;
+    }
+
     template<class C>bool restore(C& c,bool severe=false,bool support=false){
         if(hinges.empty())return false;
         std::fill(touched.begin(),touched.end(),0u);
@@ -158,12 +189,15 @@ struct ExternalSkirtBend {
         auto prepareMobility=[&](){
             std::fill(mobility.begin(),mobility.end(),1.f);
             // A collapsed strip cannot supply a stable angular gradient.
-            // Pin its welded corners while the neighbouring strip relaxes.
+            // Preserve the short edge shared with its neighbours.
             for(auto f:c.faces){
                 auto a=C::sub(c.posed[f[1]],c.posed[f[0]]),b=C::sub(c.posed[f[2]],c.posed[f[0]]);
                 auto n=C::cross(a,b);
-                if(C::dot(n,n)<1.e-9f*c.scale*c.scale*std::max(C::dot(a,a),C::dot(b,b)))
-                    for(auto i:f)mobility[i]=0;
+                auto ab=C::dot(a,a),ac=C::dot(b,b);
+                if(C::dot(n,n)<1.e-9f*c.scale*c.scale*std::max(ab,ac)){
+                    auto side=C::sub(a,b);
+                    pinSliver(f,ab,ac,C::dot(side,side),c.scale,mobility);
+                }
             }
             prepared=true;
         };

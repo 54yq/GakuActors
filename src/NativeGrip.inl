@@ -55,15 +55,34 @@ bool ReadGrip(GripDriver& g,void* constraint,GripChannels::Mix& out){
     }
     return found;
 }
+RigMatrix GripMatrix(const void* method,void* tr){
+    auto box=Call(method,tr);
+    uint32_t align{};
+    RigMatrix m{};
+    if(!box||valueSize_(objectClass_(box),&align)!=sizeof(m))throw std::runtime_error("Grip transform");
+    std::memcpy(m.data(),unbox_(box),sizeof(m));return m;
+}
+std::optional<RigMatrix> GripInverse(GripDriver& g){
+    auto constraint=handleTarget_(g.source);
+    if(!constraint)return std::nullopt;
+    auto tr=Call(On(constraint,"get_transform"),constraint);
+    if(!tr)return std::nullopt;
+    return GripMatrix(g.inverse,tr);
+}
+std::optional<RigMatrix> GripFrame(GripDriver& g,GripChannels::Mix weights){
+    if(!g.source||!g.world||!g.inverse||!g.owner||!(weights[0]>0||weights[1]>0))return std::nullopt;
+    try{
+        auto inverse=GripInverse(g);
+        auto root=handleTarget_(g.owner);
+        if(inverse&&root)return ExternalCloth::compose(*inverse,GripMatrix(g.world,root));
+    }catch(...){
+        if(!g.poseErrors++)Trace("PMX grip frame unavailable");
+        ++g.errors;
+    }
+    return std::nullopt;
+}
 void LimitGrip(GripDriver& g,GripChannels::Values& mix){
     if(!g.source||!g.world||!g.inverse)return;
-    auto matrix=[&](const void* method,void* tr){
-        auto box=Call(method,tr);
-        uint32_t align{};
-        RigMatrix m{};
-        if(!box||valueSize_(objectClass_(box),&align)!=sizeof(m))throw std::runtime_error("Grip transform");
-        std::memcpy(m.data(),unbox_(box),sizeof(m));return m;
-    };
     auto transform=[](const RigMatrix& m,RigPoint p){
         RigPoint v{};
         for(int c=0;c<3;++c)v[c]=m[c]*p[0]+m[c+4]*p[1]+m[c+8]*p[2]+m[c+12];
@@ -76,10 +95,8 @@ void LimitGrip(GripDriver& g,GripChannels::Values& mix){
         float weight=mix[i%2]*.01f;
         if(tip.empty()||weight<=0)continue;
         if(!loaded){
-            auto constraint=handleTarget_(g.source);
-            auto tr=Call(On(constraint,"get_transform"),constraint);
-            if(!tr)return;
-            inv=matrix(g.inverse,tr);loaded=true;
+            auto frame=GripInverse(g);if(!frame)return;
+            inv=*frame;loaded=true;
         }
         float fraction=1;
         for(auto& s:tip){
@@ -92,7 +109,7 @@ void LimitGrip(GripDriver& g,GripChannels::Values& mix){
                 if(!joint.ready){
                     auto tr=handleTarget_(joint.bone);
                     if(!tr)return;
-                    joint.pose=matrix(g.world,tr);joint.ready=true;
+                    joint.pose=GripMatrix(g.world,tr);joint.ready=true;
                 }
                 auto u=transform(joint.pose,transform(joint.bind,p));
                 auto v=transform(joint.pose,transform(joint.bind,q));
@@ -106,8 +123,9 @@ void LimitGrip(GripDriver& g,GripChannels::Values& mix){
 }
 GripChannels::Discovery::Time nextGripDiscovery_{};
 std::optional<GripChannels::Mix> SampleGrip(GripDriver& g,const GripChannels::Discovery& discovery,
-                                          std::optional<std::vector<void*>>& constraints){
-    if(g.links.empty()||!g.write||!g.type||!g.owner||!g.childOf||!fieldValue_)return std::nullopt;
+                                          std::optional<std::vector<void*>>& constraints,bool poseGrip){
+    // Source PMX applies the same handoff to its pose, without blend shapes.
+    if((!poseGrip&&(g.links.empty()||!g.write))||!g.type||!g.owner||!g.childOf||!fieldValue_)return std::nullopt;
     GripChannels::Mix raw{};
     try{
         const bool lost=g.source&&!ReadGrip(g,handleTarget_(g.source),raw);
@@ -139,6 +157,7 @@ std::optional<GripChannels::Mix> SampleGrip(GripDriver& g,const GripChannels::Di
     return base;
 }
 void TickGrip(GripDriver& g,GripChannels::Mix base){
+    if(g.links.empty()||!g.write)return;
     GripChannels::Values mix{base[0],base[1]};
     for(auto& link:g.links)if(link.side>=2)mix[link.side]=base[link.side%2];
     try{LimitGrip(g,mix);}

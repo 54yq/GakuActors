@@ -2,6 +2,7 @@
 #[rustfmt::skip]
 #[path="main.rs"] #[allow(dead_code)] mod legacy;
 mod slint_ui;
+mod face_tuning;
 mod external;
 mod wardrobe;
 mod outfit;
@@ -334,7 +335,11 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
     let mut icon_cache = game.as_deref().map(legacy::icons::Cache::load).unwrap_or_default();
     let mut snapshot=offline_snapshot(game.as_deref());let mut catalog=game.as_deref().map(offline_catalog::load).unwrap_or(Value::Null);let mut saved_revision=0;let mut saved_shape=(0usize,0usize);let mut saved_at=Instant::now()-Duration::from_secs(3);
     if client.is_some(){let _=tx.send(Event::Connected);}
-    let mut models=model_parts::Catalog::default();
+    let mut models=game.as_deref().and_then(model_parts::Catalog::cached).unwrap_or_default();
+    if models.data["parts"].is_object() {
+        previous=models.merge(&snapshot,&catalog);
+        if tx.send(Event::Snapshot(previous.clone())).is_err(){return;}
+    }
     let (model_tx,model_rx)=mpsc::sync_channel::<Vec<String>>(2);
     let (result_tx,result_rx)=mpsc::channel();
     if let Some(root)=game.clone(){
@@ -392,6 +397,10 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
         for (explicit,result) in result_rx.try_iter(){
             match result {
                 Ok(data)=>{
+                    if game.as_deref().and_then(offline_catalog::latest_manifest).as_deref()!=data["stamp"].as_str(){
+                        if explicit{let _=tx.send(Event::PartsFinished("资源清单已更新，请重新选择模型".into()));}
+                        continue;
+                    }
                     let message=format!("所选模型及依赖已校验，共 {} 个，本次下载 {} 个",data["total"],data["count"]);
                     models.replace(data);
                     if explicit{let _=tx.send(Event::PartsFinished(message));}
@@ -444,7 +453,13 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
                 }
             },
             Work::SaveNotes(path,notes)=>{let result=scene_tree::save_notes(&path,&notes).map_err(|e|e.to_string());let _=tx.send(Event::NotesSaved(result));},
-            Work::Command(v)=>{if (v["action"]=="move"||v["action"]=="set_yaw")&&commands.back().is_some_and(|p:&Value|p["action"]==v["action"]&&p["instance"]==v["instance"]){commands.pop_back();}commands.push_back(v);},
+            Work::Command(v)=>{
+                if commands.back().is_some_and(|p:&Value| face_tuning::replaces(p,&v) ||
+                    ((v["action"]=="move"||v["action"]=="set_yaw")&&p["action"]==v["action"]&&p["instance"]==v["instance"])){
+                    commands.pop_back();
+                }
+                commands.push_back(v);
+            },
         }}
         if reconnect_requested&&commands.is_empty()&&pending.is_none(){reconnect_requested=false;manual_retry=true;client=None;probe_notice.clear();retry_at=Instant::now();snapshot=offline_snapshot(game.as_deref());previous=Value::Null;let _=tx.send(Event::Disconnected);continue;}
         if pending.as_ref().is_some_and(|p|p.2.elapsed()>Duration::from_secs(5)){if let Some(p)=pending.take(){let _=tx.send(Event::Picture(p.0,None,None));}}
@@ -501,6 +516,7 @@ fn worker(mut client:Option<legacy::pipe::Client>,rx:mpsc::Receiver<Work>,tx:mps
                 }
             }
         }
+        if reply["accepted"]==false&&request["action"]=="face_tune"{snapshot["face_rejected"]=request["serial"].clone();}
         if reply["accepted"]==false&&!matches!(request["action"].as_str(),Some("thumbnail_status"|"load_thumbnail"|"load_part_thumbnail")){snapshot["notice"]="操作未通过游戏插件校验，请刷新后重试。".into();}
         if let Some(map)=reply.as_object_mut(){map.remove("thumbnail");}
         let visible=models.merge(&snapshot,&catalog);if visible!=previous {if tx.try_send(Event::Snapshot(visible.clone())).is_ok(){previous=visible;}}
@@ -524,6 +540,7 @@ fn visibility_request(r:&Value,hidden:bool)->Option<Value>{
 }
 #[derive(Default)]
 struct State {
+    face_preview: face_tuning::Preview,
     measure_ticket:u64,
     latest_notice:Option<&'static str>,
     snapshot:Value,tx:Option<mpsc::SyncSender<Work>>,connected:bool,connection_detail:String,character:String,preset:String,actor:String,resource:String,
@@ -905,6 +922,7 @@ impl State {
                 }
             }
         }
+        self.render_face(ui);
         ui.set_selected_body_ready(pictures.body.size().width>0);ui.set_selected_head_ready(pictures.head.size().width>0);ui.set_selected_body(pictures.body);ui.set_selected_head(pictures.head);
         // Replace queued work in one step so previous pages cannot delay this page.
         *self.picture_queue.lock().unwrap() = std::mem::take(&mut self.visible_pictures);
@@ -1130,6 +1148,8 @@ impl State {
             "mix-donor"=>outfit::donor(ui),
             "mix-head"=>outfit::select_head(ui),
             "mix-choice"|"mix-size"=>{},
+            "mix-show-all"=>{ui.set_saved_actor(0);outfit::saved(ui);},
+            "mix-filter"=>outfit::saved(ui),
             "mix-save"=>ui.set_mix_status(outfit::save(ui).err().unwrap_or_else(||"已保存搭配".into()).into()),
             "mix-restore"=>ui.set_mix_status(outfit::restore(ui).err().unwrap_or_else(||"已恢复搭配".into()).into()),
             "mix-window"=>if let Some(req)=outfit::request(ui){wardrobe::orbit(ui,req)},
@@ -1186,6 +1206,7 @@ impl State {
             },
             "spawn"=>{if let Some(a)=rows(&self.snapshot,"actors").get(ui.get_reference_index().max(0) as usize){ui.set_scene_dock_open(true);self.send(json!({"action":"spawn","preset_id":self.preset,"instance":a["instance"]}));}},
             "slider-move"=>{self.pose_dirty=true;let mut values=[ui.get_x_value().parse::<f32>().unwrap_or(0.0),ui.get_y_value().parse::<f32>().unwrap_or(0.0),ui.get_z_value().parse::<f32>().unwrap_or(0.0)];match arg{"x"=>values[0]=ui.get_x_pos(),"y"=>values[1]=ui.get_y_pos(),"z"=>values[2]=ui.get_z_pos(),_=>{}}ui.set_x_value(format!("{:.2}",values[0]).into());ui.set_y_value(format!("{:.2}",values[1]).into());ui.set_z_value(format!("{:.2}",values[2]).into());if let Some(a)=self.actor_value(){self.send(json!({"action":"move","instance":a["instance"],"position":values}));}},
+            "face"=>self.edit_face(ui,arg),
             "slider-yaw"=>{self.yaw_dirty=true;let value=ui.get_yaw_pos();ui.set_yaw_value(format!("{value:.1}").into());if let Some(a)=self.actor_value(){self.send(json!({"action":"set_yaw","instance":a["instance"],"degrees":f64::from(value).rem_euclid(360.0)}));}},
             "slider-yaw-end"=>{},
             "reset-yaw"=>{if let Some(a)=self.actor_value(){self.yaw_dirty=true;self.reset_yaw=Some((a["instance"].as_i64().unwrap_or(0),self.snapshot["pose_reset_yaw_revision"].as_u64().unwrap_or(0)));self.send(json!({"action":"reset_yaw","instance":a["instance"]}));}},
@@ -1296,7 +1317,7 @@ fn run()->Result<(),Box<dyn std::error::Error>>{
     std::thread::spawn(move||worker(client,rx,events_tx,worker_pictures));
     let notes_path=legacy::music::game_root().ok().map(|p|p.join("GakuLoader/Configs/gakuactors/scene-notes.json"));
     let (notes,notes_error)=match notes_path.as_ref().map(|p|scene_tree::load_notes(p)){Some(Ok(v))=>(v,false),Some(Err(_))=>(BTreeMap::new(),true),None=>(BTreeMap::new(),true)};
-    let state=Rc::new(RefCell::new(State{measure_ticket:0,scan_progress:String::new(),latest_notice:None,snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),portraits:None,list_icons:legacy::music::game_root().ok().as_deref().map(legacy::icons::Cache::load).unwrap_or_default(),picture_queue,visible_pictures:VecDeque::new(),picture_retry:HashMap::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,part_people:Vec::new(),part_filter:Default::default(),pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,cards:Default::default(),confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
+    let state=Rc::new(RefCell::new(State{face_preview:Default::default(),measure_ticket:0,scan_progress:String::new(),latest_notice:None,snapshot:json!({"status":"等待游戏和 GakuActors 插件"}),tx:Some(tx),connected:false,connection_detail:"正在检测游戏".into(),character:String::new(),preset:String::new(),actor:String::new(),resource:String::new(),body:String::new(),head:String::new(),edit_id:String::new(),raw:Default::default(),cache:HashMap::new(),lru:VecDeque::new(),requested:HashSet::new(),portraits:None,list_icons:legacy::music::game_root().ok().as_deref().map(legacy::icons::Cache::load).unwrap_or_default(),picture_queue,visible_pictures:VecDeque::new(),picture_retry:HashMap::new(),tree_rows:Vec::new(),collapsed:HashSet::new(),notes,notes_path:notes_path.clone(),notes_error,yaw_dirty:false,part_people:Vec::new(),part_filter:Default::default(),pages:[0;3],catalog_scan:false,game_configured:notes_path.is_some(),reference:0,cards:Default::default(),confirm:None,undo:None,save:None,message:String::new(),pose_dirty:false,reset:None,reset_yaw:None,version_tx:Some(ver_tx),version_checking:true,release_url:version_check::RepoConfig::gaku_actors().releases_page_url()}));
     let library=Rc::new(RefCell::new(resource_library::Library::new()));
     let weak=ui.as_weak();let lib=library.clone();ui.on_library_action(move|action,arg|{if let Some(ui)=weak.upgrade(){lib.borrow_mut().action(&ui,&action,&arg);}});
     ui.on_inline_move(inline_preview::camera);

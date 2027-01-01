@@ -270,6 +270,117 @@ void crease(){
     x.pose(0);
     for(auto i:band.nodes)assert(x.c.offset[i]==P{});
 }
+void sourceBows(){
+    // A detached bow has a unique supporting panel in the skin data.
+    // Other roots share the same prefix but must share a knot as well.
+    ExternalRig rig;
+    rig.bones={"Hips","Skirt_A0","skirtRibbon_R0","waistRibbonF_LA0","waistRibbonF_RB0","Skirt_B0"};
+    rig.parents={"Root","Hips","","","","Hips"};
+    rig.origins.resize(rig.bones.size());
+    rig.origins[4][0]=.012f;
+    auto& src=rig.parts.emplace_back();
+    src.vertices={{0,0,0},{.1f,0,0},{.2f,0,0}};
+    src.skin={weight(2),weight(3),weight(4)};
+    auto& w=src.skin[0];
+    w.weight[0]=.7f;w.weight[1]=.3f;w.index[1]=1;
+    auto marks=ExternalDrapeSource(rig).fitted(rig);
+    assert(marks.overlays.size()==2&&marks.overlays.contains(1)&&marks.overlays.contains(3));
+    assert(marks.ornaments.at(src.vertices[0]).first==1);
+    assert(marks.ornaments.at(src.vertices[2]).first==3);
+    w.weight[1]=.2f;w.weight[2]=.1f;w.index[2]=5;
+    rig.origins[4][0]=.05f;
+    auto separate=ExternalDrapeSource(rig).fitted(rig);
+    assert(separate.overlays.empty()&&!separate.ornaments.contains(src.vertices[0]));
+    assert(separate.ornaments.at(src.vertices[2]).first==4);
+    rig.origins[4][0]=0;rig.parents[4]="waistRibbonF_LA0";
+    assert(ExternalDrapeSource(rig).fitted(rig).overlays.empty());
+}
+void panelBow(){
+    auto panels=[](TestDress& x){
+        for(int p:{1,2})for(auto v:x.rig.parts[p].vertices)x.plan.panels.insert(v);
+    };
+    TestDress x("skirtRibbon_R0",.20f,.4f,"Skirt_0");
+    panels(x);
+    // A fully rigid last row has no intermediate hem weights.
+    auto& skirt=x.rig.parts[0];
+    ExternalPart edge;
+    edge.vertices={skirt.vertices[1],skirt.vertices[0],{0,1.04f,.16f}};
+    edge.skin={weight(3),weight(3),weight(0)};
+    edge.normals.assign(3,P{0,0,1});edge.triangles={0,1,2};
+    x.rig.parts.push_back(edge);
+    x.build();
+    auto& d=x.c.drape;
+    assert(x.plan.drapes.overlays.contains(3));
+    assert(x.c.faces.size()==16&&d.ribbons.size()==1&&d.overlayRim.size()==1);
+    auto& r=d.ribbons.front();
+    assert(r.overlay&&r.nodes.size()==36);
+    x.pose(0);assert(r.peak==0);
+    x.pose(.10f);assert(r.peak>.02f&&d.required(r)<1.e-4f);
+    for(auto f:r.faces)for(int k=0;k<3;k++){
+        auto a=f[k],b=f[(k+1)%3];
+        auto u=C::sub(x.c.cloth[a].rest,x.c.cloth[b].rest);
+        auto v=C::add(u,C::sub(x.c.offset[a],x.c.offset[b]));
+        assert(std::abs(C::dot(u,u)-C::dot(v,v))<1.e-6f);
+    }
+    x.pose(0);for(auto i:r.nodes)assert(x.c.offset[i]==P{});
+    TestDress hanging("skirtRibbon_L0",.20f,.4f,"Skirt_0");
+    hanging.rig.parts[0]=strip(.05f,1.f,.54f,.16f,3);
+    for(int part:{1,2})for(auto& p:hanging.rig.parts[part].vertices)p[1]-=.08f;
+    panels(hanging);hanging.build();
+    auto& mounted=hanging.c.drape;
+    assert(mounted.ribbons.size()==1&&!mounted.ribbons.front().anchors.empty());
+    auto& bow=mounted.ribbons.front();
+    auto normal=bow.normal;
+    hanging.pose(.06f);
+    assert(bow.peak>.01f&&bow.normal==normal);
+    auto raised=hanging.c.offset;
+    hanging.pose(.06f);assert(raised==hanging.c.offset);
+    hanging.pose(0);
+    for(auto j:bow.nodes)assert(hanging.c.offset[j]==P{});
+    TestDress inside("skirtRibbon_R0",.13f,.4f,"Skirt_0");
+    panels(inside);inside.build();
+    assert(inside.c.drape.ribbons.empty()&&inside.c.faces.size()==48);
+    TestDress alone("skirtRibbon_R0",.20f,.4f,"Skirt_0");
+    alone.rig.parts[0]=ExternalPart{};
+    alone.c.continuous=true;
+    panels(alone);alone.build();
+    assert(alone.c.continuous&&alone.c.faces.size()==32&&alone.c.drape.ribbons.empty());
+}
+void clasp(){
+    C c;c.hip=0;c.skin={identity};
+    auto& d=c.drape;
+    for(P p:{P{0,0,.12f},P{0,-.22f,.2f},P{0,.02f,.11f}})c.cloth.push_back({p,{}});
+    d.boundary=2;
+    d.overlayRim={{0,1,2}};
+    ExternalDrape::Candidate q;
+    std::set<size_t> rim;
+    q.rest={{.1f,.02f,.11f}};
+    assert(!d.fitClasp(c,q,rim)&&rim.empty());
+    q.rest={{0,.03f,.135f}};
+    assert(d.fitClasp(c,q,rim)&&rim.size()==1);
+    d.fitBand(c,rim);
+    assert(d.waistband.size()==1);
+    c.posed={{0,0,.12f},{0,-.22f,.2f}};
+    c.offset={{.015f,.05f,.025f},{0,.05f,.02f}};
+    auto hem=c.offset[1];
+    d.supportBand(c);
+    assert(c.offset[0][0]==.015f&&c.offset[0][2]==.025f);
+    assert(c.offset[0][1]<0&&c.offset[1]==hem);
+    auto result=c.offset;d.supportBand(c);
+    assert(std::abs(c.offset[0][1]-result[0][1])<1.e-6f);
+    ExternalDrape::Part r;
+    r.clasp=r.overlay=true;r.drop=.1f;r.nodes={0,1,2};r.faces={{0,1,2}};r.outer={2};
+    r.tree.push_back({0,1,1,0});
+    d.projected={{-.01f,0,0},{.01f,0,0},{0,.01f,0},
+                 {-1,-1,.01f},{1,-1,.01f},{0,1,.01f}};
+    d.local=d.projected;d.lever.assign(6,1.f);
+    d.active.push_back({{3,4,5},d.boxOf({3,4,5}),false});
+    d.liftOverlay(r,P{},c);
+    assert(r.angle==0&&r.shift>.01f&&r.shift<.012f);
+    for(auto i:r.nodes){
+        assert(d.projected[i][1]==d.local[i][1]&&d.projected[i][2]==r.shift);
+    }
+}
 void excluded(){
     for(auto label:{"hair_02","tail_R","TITE_B","Skirt_04","Arm_R","Spine1","Leg_Pendant"}){
         TestDress x(label);
@@ -300,6 +411,9 @@ int main(){
     palette();
     gradientFalloff();
     crease();
+    sourceBows();
+    panelBow();
+    clasp();
     excluded();
     std::cout<<"Waist drapes, layered overlap, rigid props, rotation and exclusions passed.\n";
 }

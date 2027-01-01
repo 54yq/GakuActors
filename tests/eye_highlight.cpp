@@ -7,6 +7,10 @@ using namespace GakuActors::EyeHighlight;
 using namespace std::literals;
 
 int main(){
+    assert(faceLine("mtl_chr_Eyebrow_00.001"));
+    assert(faceLine("mtl_chr_Eyelash_01"));
+    assert(!faceLine("mtl_chr_eyelash_alpha"));
+    assert(!faceLine("mtl_chr_eye_01"));
     assert(classify("SEKAI","mtl_chr_eye_00")==Layer::Iris);
     assert(classify("SEKAI","MTL_CHR_EHL_11.001")==Layer::Highlight);
     assert(classify("SEKAI","mtl_chr_ehl")==Layer::Highlight);
@@ -28,6 +32,24 @@ int main(){
     assert(!route(Layer::None,true,true,true).material);
 
     using Pixel=std::array<unsigned char,4>;
+    static_assert(litRamp==Pixel{255,255,255,0});
+    // SCSP composite, separate iris/white and SEKAI iris share a base
+    // policy, even when the fallback glint also uses m_eye.
+    for(auto material:{"m_eye","m_ebs"}){
+        assert(useLitRamp(material,true,Layer::None,false));
+        assert(followFace("SCSP",material,true,Layer::None,false));
+        assert(!followFace("SCSP",material,true,Layer::Highlight,false));
+        assert(!followFace("SCSP",material,false,Layer::None,false));
+        assert(!followFace("SCSP",material,true,Layer::None,true));
+        for(auto profile:{"PMX","SEKAI","UMA","CGSS","MLTD"})
+            assert(!followFace(profile,material,true,Layer::None,false));
+        assert(!useLitRamp(material,false,Layer::None,false));
+        assert(!useLitRamp(material,true,Layer::None,true));
+    }
+    assert(useLitRamp(iris.material,true,Layer::Iris,false));
+    assert(!useLitRamp(route(Layer::Highlight,true,false,true).material,true,Layer::Highlight,false));
+    for(auto material:{"m_fce","m_fcp","m_hir","m_hirco","m_ehl","m_bdy"})
+        assert(!useLitRamp(material,true,Layer::None,false));
     constexpr Pixel black{0,0,0,255},gray{91,91,91,255},white{255,255,255,255};
     auto source=std::array{black,black,black,gray,white};
     auto image=source;

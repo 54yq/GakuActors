@@ -100,6 +100,23 @@ static void contactHistory(){
     auto press=Cloth::followContact({},RigPoint{.12f,.06f,0},.15f,true);
     check(press[0]>.018f&&press[0]<=.035f&&std::abs(press[1]-.009f)<1.e-6f,
           "an approaching leg lost its response or boosted the vertical correction");
+    // Body Y points down. A released cell can still share the grid
+    // with a loaded neighbour, so the global release is insufficient.
+    const RigPoint smallLift{0,-.004f,0};
+    auto freed=Cloth::followContact(smallLift,{},.15f,true);
+    check(freed[1]>-.0034f&&freed[1]<-.0021f,"failed to release local lift gradually");
+    auto settling=smallLift;
+    for(int i=0;i<4;++i)settling=Cloth::followContact(settling,{},.15f,true);
+    check(settling[1]>-.001f&&settling[1]<0,"stale lift remained above a millimetre");
+    auto loaded=Cloth::followContact(smallLift,smallLift,.15f,true);
+    check(loaded==smallLift,"weakened sustained knee support");
+    auto lower=Cloth::followContact({0,.004f,0},{},.15f,true);
+    check(std::abs(lower[1]-.0034f)<1.e-7f,"changed downward drape");
+    auto moving=Cloth::followContact(smallLift,{},.65f,true);
+    check(std::abs(moving[1]+.0014f)<1.e-7f,"slowed fast release");
+    auto guard=Cloth::followContact({.004f,-.003f,.002f},{},.15f,true);
+    check(std::abs(guard[0]-.0034f)<1.e-7f&&std::abs(guard[2]-.0017f)<1.e-7f,
+          "altered horizontal leg support");
     Cloth clear;
     clear.lastField={{.0005f,0,0}};
     check(!clear.releaseResponse(.15f),"kept a submillimetre release alive");

@@ -20,11 +20,46 @@ inline Preset ExternalCarrier(const Preset& requested,const std::string& id,
         std::ifstream policy(root/"carrier.json");
         if(!policy)return requested;
         const auto config=Json::parse(policy);
-        if(!config.at("models").contains(id))return requested;
+        const auto& models=config.at("models");
+        if(!models.contains(id)&&!id.starts_with("scsp_look_"))return requested;
+        if(id.find_first_of("/\\:")!=std::string::npos)return requested;
         auto path=bundle.parent_path()/(id+".json");
         if(std::filesystem::file_size(path)>65536)return requested;
         auto card=Json::parse(std::ifstream(path));
-        if(!card.value("nativeSkirt",true)||card.at("source")!=config.at("models").at(id))return requested;
+        if(!card.value("nativeSkirt",true))return requested;
+        if(models.contains(id)){
+            if(card.at("source")!=models.at(id))return requested;
+        }else{
+            // The wardrobe generates a new card for hair and accessories.
+            // Inherit only the verified dress, never a face or hair job.
+            const auto key=card.at("jobKey").get<std::string>();
+            if(!key.starts_with("scsp_m_dress_")||key.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")!=std::string::npos||
+               !models.contains(key)||card.at("game")!="SCSP"||
+               card.at("outfit").at("dress")!="root/assetbundles/"+key.substr(5)+".prefab")return requested;
+            auto original=bundle.parent_path()/(key+".json");
+            if(std::filesystem::file_size(original)>65536)return requested;
+            const auto base=Json::parse(std::ifstream(original));
+            if(base.at("game")!="SCSP"||!base.value("nativeSkirt",true)||
+               base.at("source")!=models.at(key))return requested;
+            const auto source=std::filesystem::u8path(card.at("source").get<std::string>());
+            auto dir=source.parent_path();
+            if(source.filename()!="SCSP.fbx"||!dir.filename().string().starts_with(id+"_")||
+               dir.parent_path().lexically_normal()!=(root.parent_path()/"ExternalModels").lexically_normal()||
+               !std::filesystem::is_regular_file(source))return requested;
+            // The converter also produces looks for trousers and accessories.
+            // Do not replace their carrier just because a base card was listed.
+            auto report=dir/"dynamics.json";
+            if(std::filesystem::file_size(report)>65536)return requested;
+            const auto jobs=Json::parse(std::ifstream(report));
+            if(!jobs.is_array()||jobs.size()!=1||jobs.at(0).at("profile")!="SCSP")return requested;
+            const auto& drivers=jobs.at(0).at("weightedDrivers");
+            if(!drivers.is_array()||std::none_of(drivers.begin(),drivers.end(),[](const Json& v){
+                if(!v.is_string())return false;
+                auto& n=v.get_ref<const std::string&>();
+                return n.ends_with("_S")&&n.find("Skirt")!=std::string::npos;
+            }))return requested;
+        }
         const auto chosen=std::find_if(saved.begin(),saved.end(),[&](const Preset& p){
             return p.id==config.at("preset").get<std::string>()&&p.body==config.at("body").get<std::string>()&&!p.body.empty()&&
                    p.bodyAsset.empty()&&p.factory.empty();

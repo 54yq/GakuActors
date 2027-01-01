@@ -72,64 +72,99 @@ def reflection_center(center, radius, meshes, read_controller):
     return resolved
 
 
+def asset_key(obj):
+    # Unity path IDs are local to one serialized file.
+    return obj.assets_file, obj.path_id
+
+
+def reflection_meshes(env, meshes, ring_materials):
+    """Match the fitted FBX renderers, including real strands attached to accessories."""
+    from scsp_materials import hair_container, source_renderers
+    prefabs = {ref.assetsfile for path, ref in env.container.items()
+               if path.casefold().endswith('.prefab')}
+    hair = {ref.assetsfile for path, ref in env.container.items() if hair_container(path, 'prefab')}
+    primary, extra = {}, set()
+    if hair:
+        for obj in source_renderers(env):
+            if obj.assets_file not in prefabs:
+                continue
+            skin = obj.read()
+            if not skin.m_Mesh.path_id:
+                continue
+            key = asset_key(skin.m_Mesh.deref())
+            if key not in meshes:
+                continue
+            refs = skin.m_Materials[:len(meshes[key].m_SubMeshes)]
+            bound = {asset_key(ref.deref()) for ref in refs if ref.path_id}
+            if obj.assets_file in hair:
+                primary.setdefault(key, set()).update(bound)
+            elif bound and bound <= ring_materials and all(ref.path_id for ref in refs):
+                extra.add(key)
+
+    # Keep the single-hairstyle guard for base meshes. A second prefab may
+    # contribute its own backHair with the same name but different UVs.
+    segments = set()
+    for key, mesh in meshes.items():
+        if hair and key not in primary:
+            continue
+        segment = mesh.m_Name.split('(')[0].casefold()
+        slot = hair_slot(segment)
+        if not slot and primary.get(key, set()) & ring_materials:
+            slot = 'backHair'  # HairDetail_ in the exported FBX
+        if not slot:
+            continue
+        if segment in segments:
+            raise ValueError('Use a single hairstyle per bundle directory')
+        segments.add(segment)
+        yield slot, mesh, True
+    if primary:
+        for key, mesh in meshes.items():
+            if key in extra and key not in primary:
+                yield hair_slot(mesh.m_Name.split('(')[0]) or 'backHair', mesh, False
+
+
 def extract_scsp(bundles, dest, color, highlight=None):
     import UnityPy
     from UnityPy.helpers.MeshHelper import MeshHandler
     meshes,materials,cubes,colors={},{},{},set()
     eyes,high_ids={},set()
-    from scsp_materials import hair_container
-    segments,front_ids=set(),set()
-    selected, candidates_by_mesh = {}, []
-    ring_materials = set()
-    for path in sorted(p for p in bundles.iterdir() if p.suffix.lower() in ('.unity3d','.bundle')):
-        env = UnityPy.load(path.read_bytes())
-        prefab = any(hair_container(name,'prefab') for name in env.container.keys())
-        for obj in env.objects:
-            if prefab and obj.type.name=='SkinnedMeshRenderer':
-                skin = obj.read()
-                selected.setdefault(skin.m_Mesh.path_id,set()).update(m.path_id for m in skin.m_Materials)
-            if obj.type.name=='Material':
-                mat=obj.read()
-                if highlight and mat.m_Name in ('M_eye_L','M_eye_R'):
-                    refs={k:v.m_Texture.path_id for k,v in mat.m_SavedProperties.m_TexEnvs}
-                    eyes.setdefault(refs['_HighLightTex'],{})[mat.m_Name]=dict(mat.m_SavedProperties.m_Floats)['_HighlightLightInfluence']
+    front_ids = set()
+    candidates_by_mesh, ring_materials = {}, {}
+    paths = sorted(p for p in bundles.iterdir() if p.suffix.lower() in ('.unity3d','.bundle'))
+    env = UnityPy.load(*map(str, paths))
+    for obj in env.objects:
+        if obj.type.name=='Material':
+            mat=obj.read()
+            if highlight and mat.m_Name in ('M_eye_L','M_eye_R'):
                 refs={k:v.m_Texture.path_id for k,v in mat.m_SavedProperties.m_TexEnvs}
-                diffuse = refs.get('_MainTex') or refs.get('_BaseTex')
-                if diffuse and refs.get('_AngelRingTex'):
-                    if mat.m_Name.casefold().startswith('m_hair_'):
-                        ring_materials.add(obj.path_id)
-                    materials.setdefault(diffuse, []).append((refs['_AngelRingTex'],obj.read_typetree()))
-            elif obj.type.name=='Texture2D':
-                name=obj.read().m_Name.casefold()
-                if name==color.stem.casefold():
-                    colors.add(obj.path_id)
-                if highlight and name==highlight.stem.casefold():
-                    high_ids.add(obj.path_id)
-            elif obj.type.name=='Cubemap':
-                cube=obj.read()
-                if cube.m_Width==128 and cube.m_MipCount==8 and cube.m_TextureFormat==10:
-                    cubes[obj.path_id]=bytes(cube.get_image_data())
-            elif obj.type.name=='Mesh':
-                mesh=obj.read()
-                if len(mesh.m_VertexData.m_Channels)<3 or mesh.m_VertexData.m_Channels[2].dimension!=4:
-                    continue
-                candidates_by_mesh.append((obj.path_id,mesh))
-    # External references may appear after the mesh in bundle order. Wait for
-    # the selected renderers and their material references before classifying.
-    for mesh_id,mesh in candidates_by_mesh:
-        if selected and mesh_id not in selected:
-            continue
-        segment = mesh.m_Name.split('(')[0].casefold()
-        name = hair_slot(segment)
-        if not name and selected.get(mesh_id,set()) & ring_materials:
-            name = 'backHair'  # same table as the exported HairDetail_ label
-        if not name:
-            continue
-        if segment in segments:
-            raise ValueError('Use a single hairstyle per bundle directory')
-        segments.add(segment)
-        if name == 'frontHair':
-            front_ids.add(mesh_id)
+                eyes.setdefault(refs['_HighLightTex'],{})[mat.m_Name]=dict(mat.m_SavedProperties.m_Floats)['_HighlightLightInfluence']
+            refs={k:v.m_Texture.path_id for k,v in mat.m_SavedProperties.m_TexEnvs}
+            diffuse = refs.get('_MainTex') or refs.get('_BaseTex')
+            if diffuse and refs.get('_AngelRingTex'):
+                if mat.m_Name.casefold().startswith('m_hair_'):
+                    ring_materials[asset_key(obj)] = diffuse
+                materials.setdefault(diffuse, []).append((refs['_AngelRingTex'],obj.read_typetree()))
+        elif obj.type.name=='Texture2D':
+            name=obj.read().m_Name.casefold()
+            if name==color.stem.casefold():
+                colors.add(obj.path_id)
+            if highlight and name==highlight.stem.casefold():
+                high_ids.add(obj.path_id)
+        elif obj.type.name=='Cubemap':
+            cube=obj.read()
+            if cube.m_Width==128 and cube.m_MipCount==8 and cube.m_TextureFormat==10:
+                cubes[obj.path_id]=bytes(cube.get_image_data())
+        elif obj.type.name=='Mesh':
+            mesh=obj.read()
+            if len(mesh.m_VertexData.m_Channels)<3 or mesh.m_VertexData.m_Channels[2].dimension!=4:
+                continue
+            candidates_by_mesh[asset_key(obj)] = mesh
+    # Wait for the active colour and all external references before deciding
+    # which renderers share this hairstyle's reflection tables.
+    active = {key for key, diffuse in ring_materials.items() if diffuse in colors}
+    for name, mesh, primary in reflection_meshes(env, candidates_by_mesh, active):
+        if primary and name == 'frontHair':
+            front_ids.add(mesh.object_reader.path_id)
         h=MeshHandler(mesh)
         h.process()
         # Only a genuinely absent TEXCOORD1 uses the zero vector.

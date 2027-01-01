@@ -13,6 +13,7 @@
 #include "ExternalCarrier.hpp"
 #include "NativeApi.hpp"
 #include "ActorUi.hpp"
+#include "FaceTuningPanel.hpp"
 #include "SceneGate.hpp"
 #include <GakuStageSceneOwnership.h>
 #include "StageLoadHook.hpp"
@@ -60,6 +61,8 @@ struct State {
     GakuHookService hooks{};GakuMainThreadService mainThread{};StageLoadHook stageHook;PreLiveLoadHook preLiveHook;
     GakuPathsV1 paths{};NativeApi native;PresetStore store;ActorUi ui;UiSnapshot snapshot;FreeCamera freeCamera;pmx_preview::PmxPreviewManager pmx;int pmxScene{};
     SnapshotStorage tickStorage;
+    FaceTuning::Channel faceTuning;
+    FaceTuning::Panel facePanel;
     DesktopListener desktopListener,musicListener;
     std::filesystem::path gripAudit;
     std::chrono::steady_clock::time_point gripPoll{},gripDeadline{};
@@ -435,10 +438,13 @@ static std::string DesktopMessage(State& s,const std::string& request) {
         UiSnapshot snapshot;Json motionAssets;std::string thumbnailId,thumbnailData,thumbnailStatus,thumbnailHeadData,thumbnailHeadStatus;
         const bool thumbnailRequest=payload["action"]=="thumbnail_status";
         const bool pmxStatusRequest=payload["action"]=="pmx_status";
+        const bool faceRequest=payload["action"]=="face_tune";
+        bool faceAvailable=false;
         bool accepted=payload["action"]=="snapshot"||thumbnailRequest||pmxStatusRequest;
         {
             std::lock_guard<std::mutex> lock(s.mutex);
-            if(!accepted&&!s.stopped&&s.commands.size()<128) {
+            faceAvailable=!s.stopped&&s.snapshot.admitted&&s.snapshot.runtime&&!s.snapshot.faulted;
+            if(!accepted&&!faceRequest&&!s.stopped&&s.commands.size()<128) {
                 Command command{Action::Reload};
                 if(desktop_protocol::Decode(request,s.snapshot,command)){
                     if(command.action==Action::LoadThumbnail){s.thumbnailId=command.preset.id;s.thumbnailData.clear();s.thumbnailStatus="读取中";s.thumbnailHeadData.clear();s.thumbnailHeadStatus="读取中";}
@@ -450,6 +456,10 @@ static std::string DesktopMessage(State& s,const std::string& request) {
             if(thumbnailRequest){thumbnailId=s.thumbnailId;thumbnailData=s.thumbnailData;thumbnailStatus=s.thumbnailStatus;thumbnailHeadData=s.thumbnailHeadData;thumbnailHeadStatus=s.thumbnailHeadStatus;}
         }
         Json result{{"version",desktop_protocol::kVersion},{"accepted",accepted},{"snapshot",desktop_protocol::Snapshot(snapshot)}};
+        if(faceAvailable&&(faceRequest||!snapshot.actors.empty())){
+            const bool applied=FaceTuning::desktop(s.faceTuning,payload,result["snapshot"]);
+            if(faceRequest)result["accepted"]=applied;
+        }
         if(motionAssets.is_object())result["snapshot"]["motion_assets"]=std::move(motionAssets);
         if(thumbnailRequest)result["thumbnail"]={{"id",thumbnailId},{"status",thumbnailStatus},{"data",thumbnailData},{"head_status",thumbnailHeadStatus},{"head_data",thumbnailHeadData}};
         if(pmxStatusRequest)result["pmx"]={{"status",snapshot.pmxStatus},{"attachments",result["snapshot"]["pmx_attachments"]}};
@@ -1492,6 +1502,7 @@ static void TickImpl(void* context,float) {
             if(s.host.queryService(s.host.hostContext,GakuMotion::control::v1::ServiceName,1,sizeof(api),&api)==GAKU_OK)
                 s.motionControl=api;
         }
+        s.native.UpdateFaceTuning(s.faceTuning,next.actors,currentScene);
         s.native.TickExternalFaces(s.motionControl,s.LatePose());
         EnsureLiveUniforms(s);
         EnsureActorLights(s);
@@ -1633,6 +1644,7 @@ static void DesktopImpl(void* context) {
     // Render the embedded tools in the loader panel.
     ImGui::TextUnformatted("GakuActors · 场景资源管理");
     ImGui::TextWrapped("%s",snapshot.admissionNotice.c_str());
+    s.facePanel.draw(s.faceTuning);
     if(ImGui::Button(s.dialogOpen?"收起模型界面":"模型界面")){s.dialogOpen=!s.dialogOpen;s.preLiveDialogOpen=false;}
     ImGui::SameLine();ImGui::BeginDisabled(!snapshot.runtime);
     if(ImGui::Button(s.preLiveDialogOpen?"收起 Live 入场前换装":"Live 入场前换装")){s.preLiveDialogOpen=!s.preLiveDialogOpen;s.dialogOpen=false;}

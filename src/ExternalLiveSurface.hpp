@@ -1,5 +1,6 @@
 #pragma once
 #include "ExternalLiveFace.hpp"
+#include "ExternalEyeHighlight.hpp"
 #include "ExternalSurfaceFit.hpp"
 #include "ExternalSkinLight.hpp"
 #include <limits>
@@ -231,10 +232,10 @@ inline std::vector<int> NoseInkTriangles(const ExternalPart& part){
 // survive the import. Never transfer vertex positions, UVs or blend shapes.
 struct FaceLightReference {
     struct Sample {float x,y;RigPoint normal;};
-    std::vector<Sample> samples;
+    std::vector<Sample> samples,cheeks;
     bool prepare(const std::vector<RigPoint>& points,const std::vector<RigPoint>& normals,
                  const std::set<int>& skin){
-        samples.clear();
+        samples.clear();cheeks.clear();
         if(points.size()!=normals.size()||skin.size()<100)return false;
         float chin=10,front=0;
         for(int i:skin){
@@ -244,6 +245,11 @@ struct FaceLightReference {
         if(!(chin>1&&chin<1.8f&&front>.06f&&front<.14f))return false;
         for(int i:skin){
             auto p=points[i],n=normals[i];
+            // Keep oblique samples separate from the frontal and oral field.
+            float h=p[1]-chin-.033f;
+            if(std::abs(p[0])>.025f&&p[2]>.012f&&h>-.022f&&h<.079f&&
+               n[2]>.35f&&n[0]*p[0]>0&&n[1]>-.8f)
+                cheeks.push_back({p[0],h,n});
             if(p[2]<front-.04f||n[2]<.70f||std::abs(p[0])>.062f||
                p[1]<chin+.006f||p[1]>chin+.113f)continue;
             samples.push_back({p[0],p[1]-chin-.033f,n});
@@ -252,8 +258,11 @@ struct FaceLightReference {
         return !samples.empty();
     }
     bool lookup(float x,float y,RigPoint& result)const{
+        return interpolate(samples,x,y,result);
+    }
+    static bool interpolate(const std::vector<Sample>& field,float x,float y,RigPoint& result){
         RigPoint sum{};float weights=0;
-        for(const auto& s:samples){
+        for(const auto& s:field){
             float dx=s.x-x,dy=s.y-y;
             float w=1-(dx*dx+dy*dy)/.000225f;
             if(w<=0)continue;
@@ -293,14 +302,18 @@ inline RigPoint FaceLipAnchor(const ExternalPart& part){
 }
 inline size_t FitCentralLight(const ExternalPart& part,std::vector<RigPoint>& out,
                               const FaceLightReference* reference=nullptr,size_t* matched=nullptr,
-                              float* lipHeight=nullptr,float strength=1.f){
-    auto anchor=FaceLipAnchor(part);
+                              float* lipHeight=nullptr,float strength=1.f,bool requireSample=false,
+                              RigPoint anchor={},const std::vector<unsigned char>* skin=nullptr){
+    if(part.normals.size()!=part.vertices.size()||(!out.empty()&&out.size()!=part.vertices.size())||
+       (skin&&skin->size()!=part.vertices.size()))return 0;
+    if(anchor[2]==0)anchor=FaceLipAnchor(part);
     if(anchor[2]<.035f)return 0;
     if(lipHeight)*lipHeight=anchor[1];
     if(out.empty())out=part.normals;
     auto smooth=[](float v){v=std::clamp(v,0.f,1.f);return v*v*(3-2*v);};
     size_t count=0;
     for(size_t i=0;i<part.vertices.size();i++){
+        if(skin&&!(*skin)[i])continue;
         const auto& p=part.vertices[i];
         auto& n=out[i];
         float h=p[1]-anchor[1];
@@ -312,7 +325,9 @@ inline size_t FitCentralLight(const ExternalPart& part,std::vector<RigPoint>& ou
         float x=std::clamp(p[0]*10.5f,-.60f,.60f);
         float y=-.23f+.19f*smooth((h-.007f)/.030f);
         RigPoint target{x,y,std::sqrt(1-x*x-y*y)};
-        if(reference&&reference->lookup(p[0],h,target)&&matched)++*matched;
+        if(reference&&reference->lookup(p[0],h,target)){
+            if(matched)++*matched;
+        }else if(requireSample)continue;
         float dot=0;
         for(int k=0;k<3;k++)dot+=target[k]*n[k];
         weight*=smooth((1.f-dot)/.006f);
@@ -326,6 +341,53 @@ inline size_t FitCentralLight(const ExternalPart& part,std::vector<RigPoint>& ou
         count++;
     }
     return count;
+}
+// FBX exporters can use one mesh label for the entire head, including
+// lashes and overlays. Only the animated lip surface owns a skin field.
+inline bool NativeFaceSkin(const ExternalPart& part,const std::string& profile){
+    const auto name=FaceKey(part.meshName);
+    if(profile=="PMX")return part.pmxSurface==ExternalPart::PmxSurface::Face;
+    if(name!="face"&&name!="m_head"&&(name!="m_face"||profile=="SCSP"))return false;
+    if(profile=="SEKAI")return !EyeHighlight::faceLine(part.authoredName)&&
+        EyeHighlight::classify(profile,part.authoredName)==EyeHighlight::Layer::None&&
+        FaceLipAnchor(part)[2]>=.035f;
+    return true;
+}
+
+// The SCSP mask owns the colour transition. Fit only the lighting stream
+// where we have a native donor, without replacing its UVs or the ink shell.
+inline size_t FitScspFaceNormals(const ExternalPart& part,const FaceLightReference& face,
+                                const SkinLight::Jaw& jaw,float centralStrength,float jawStrength,
+                                std::vector<RigPoint>& out,size_t& matched,size_t& jawMatches){
+    matched=jawMatches=0;
+    if(face.samples.empty()||part.normals.size()!=part.vertices.size()||
+       (centralStrength<=0&&jawStrength<=0))return 0;
+    float lip=0;
+    size_t central=FitCentralLight(part,out,&face,&matched,&lip,centralStrength,true);
+    if(!matched){out.clear();return 0;}
+    if(jawStrength>0&&!jaw.samples.empty()){
+        std::vector<float> underside;
+        SkinLight::JawContour contour;
+        jawMatches=jaw.fit(part,out,underside,lip,jawStrength,&contour);
+    }
+    // Bridge the lateral falloff of FitCentralLight. Fade before the ear,
+    // neck and jaw underside that share the same projected coordinates.
+    if(centralStrength>0&&!face.cheeks.empty()){
+        using SkinLight::smooth;
+        for(size_t i=0;i<out.size();++i){
+            const auto& p=part.vertices[i];
+            const auto& n=part.normals[i];
+            float x=std::abs(p[0]),h=p[1]-lip;
+            if(p[0]*n[0]<=0||n[2]<0)continue;
+            float w=smooth((x-.033f)/.015f)*smooth((h+.015f)/.015f)*
+                    smooth((.068f-h)/.018f)*smooth((p[2]-.008f)/.012f)*
+                    smooth((n[1]+.85f)/.20f);
+            RigPoint target;
+            if(w>0&&face.interpolate(face.cheeks,p[0],h,target))
+                SkinLight::blend(out[i],target,w*centralStrength);
+        }
+    }
+    return centralStrength>0?central:0;
 }
 // The outline pass extrudes raw tangent.xyz. Never overwrite lighting normals.
 inline std::vector<RigPoint> ShellDirections(const ExternalPart& part){

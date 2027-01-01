@@ -62,6 +62,43 @@ pub struct Catalog {
     visible:Value,
 }
 impl Catalog {
+    pub fn cached(game: &Path) -> Option<Self> {
+        let root = game.join("GakuLoader/Cache/gakuactors");
+        let read = |name: &str| -> Option<Value> {
+            serde_json::from_slice(&std::fs::read(root.join(name)).ok()?).ok()
+        };
+        let history = read("model-versions.json")?;
+        let stamp = history["stamp"].as_str()?;
+        if super::offline_catalog::latest_manifest(game).as_deref() != Some(stamp) {
+            return None;
+        }
+        let recent = history["recent"].as_array()?.iter()
+            .map(Value::as_str).collect::<Option<HashSet<_>>>()?;
+        let mut parts = serde_json::Map::new();
+        for item in history["names"].as_array()? {
+            let name = item.as_str()?;
+            if !name.starts_with("mdl_chr_") { return None; }
+            parts.insert(name.to_owned(), json!({"recent":recent.contains(name)}));
+        }
+        // Older installations already have both halves of the directory.
+        // Only join them when they refer to the same game manifest.
+        let mut icons = serde_json::Map::new();
+        if let Some(names) = history.get("costume_icons") {
+            for name in names.as_array()? {
+                icons.insert(name.as_str()?.to_owned(), true.into());
+            }
+        } else {
+            let index = read("model-icons/index.json")?;
+            if index["manifest"] != stamp { return None; }
+            for row in index["records"].as_array()? {
+                icons.insert(row["name"].as_str()?.to_owned(), true.into());
+            }
+        }
+        if parts.is_empty() || icons.is_empty() { return None; }
+        let mut catalog = Self::default();
+        catalog.replace(json!({"stamp":stamp,"parts":parts,"icons":icons}));
+        Some(catalog)
+    }
     pub fn replace(&mut self,data:Value){self.data=data;self.original=Value::Null;}
     pub fn merge(&mut self,snapshot:&Value,local:&Value)->Value{
         let base=super::offline_catalog::merge(snapshot,local);
@@ -141,7 +178,8 @@ fn enrich(mut out:Value, data:&Value)->Value {
                 if parts.contains_key(&face){row["face_resource"]=face.clone().into();ready &=parts[&face]["downloaded"]==true;}
                 else {ready=false;if provisional {row["missing_model"]=true.into();}}
             }
-            row["downloaded"]=ready.into();
+            // The cached directory does not assert local file availability.
+            row["downloaded"]=if parts[&asset]["downloaded"].is_boolean(){ready.into()}else{Value::Null};
             row["recent"]=parts[&asset]["recent"].clone();
             if provisional {
                 row["preview"]=true.into();
@@ -170,6 +208,49 @@ pub fn selection(b:&Value,h:&Value)->Option<[String;3]>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn startup_directory_survives_plugin_snapshots_and_revalidates() {
+        use std::fs;
+        let root=std::env::temp_dir().join(format!("actors-parts-start-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let base=root.join("GakuLoader/Cache/gakuactors");
+        let manifest=root.join("octo/pdb/400/1/octocacheevai");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest,b"first").unwrap();
+        fs::create_dir_all(base.join("model-icons")).unwrap();
+        let stamp=super::super::offline_catalog::latest_manifest(&root).unwrap();
+        let history=base.join("model-versions.json");
+        let index=base.join("model-icons/index.json");
+        let asset="mdl_chr_abc-cstm-1234_body";
+        let icon="img_cos_abc-cstm-1234_body";
+        let mut h=json!({"stamp":stamp,"names":[asset],"recent":[asset]});
+        fs::write(&history,h.to_string()).unwrap();
+        fs::write(&index,json!({"manifest":"old","records":[{"name":icon}]}).to_string()).unwrap();
+        assert!(Catalog::cached(&root).is_none());
+        fs::write(&index,json!({"manifest":stamp,"records":[{"name":icon}]}).to_string()).unwrap();
+        let plugin=json!({"catalog_revision":1,"bodies":[],"heads":[]});
+        let mut legacy=Catalog::cached(&root).unwrap();
+        let first=legacy.merge(&plugin,&Value::Null);
+        assert_eq!(first["bodies"][0]["thumbnail"],icon);
+        assert_eq!(first["bodies"][0]["recent"],true);
+        assert!(first["bodies"][0]["downloaded"].is_null());
+        h["costume_icons"]=json!([icon]);
+        fs::write(&history,h.to_string()).unwrap();
+        fs::remove_file(index).unwrap();
+        let mut saved=Catalog::cached(&root).unwrap();
+        assert_eq!(saved.merge(&plugin,&Value::Null),first);
+        let official=json!({"catalog_revision":2,"bodies":[{"id":"abc-cstm-1234","name":"official"}]});
+        let rows=saved.merge(&official,&Value::Null);
+        assert_eq!(rows["bodies"].as_array().unwrap().len(),1);
+        assert_eq!(rows["bodies"][0]["name"],"official");
+        saved.replace(json!({"parts":{(asset):{"downloaded":true}},"icons":{(icon):true}}));
+        assert_eq!(saved.merge(&plugin,&Value::Null)["bodies"][0]["downloaded"],true);
+        fs::write(&manifest,b"second").unwrap();
+        assert!(Catalog::cached(&root).is_none());
+        fs::write(history,b"{").unwrap();
+        assert!(Catalog::cached(&root).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn shared_outfit_is_per_character_and_uses_specific_icon_first(){
         let base=json!({"bodies":[

@@ -27,6 +27,33 @@ def encode(name, part, shapes):
 
 
 class SourceJob(unittest.TestCase):
+    def test_small_authored_hair_anchor_survives(self):
+        from source_job import combined_head_hair
+        data = surface()
+        data['w'][3] = [.10000007]
+        mask = combined_head_hair(data, data['f'], {}, np.eye(4))
+        np.testing.assert_array_equal(mask, [False] * 3 + [True] * 3)
+
+    def test_sparse_face_anchor_is_not_a_hair_island(self):
+        from source_job import combined_head_hair
+        faces = [np.array([(0, j, j + 1) for j in range(1, 11)] + [(12, 13, 14)])]
+        data = dict(b=surface()['b'], i=[[1]] + [[0]] * 11 + [[1], [0], [0]], w=[[.25]] * 15)
+        shapes = {}
+        for j, name in enumerate(('A', 'eye_l_smile', 'eye_r_smile')):
+            shapes[name] = np.zeros((15, 3))
+            shapes[name][3*j:3*j+3, 1] = .003
+        mask = combined_head_hair(data, faces, shapes, np.eye(4))
+        np.testing.assert_array_equal(mask, [False] * 12 + [True] * 3)
+        split = [np.asarray([f for f in faces[0] if mask[f[0]] == k]) for k in (False, True)]
+        np.testing.assert_array_equal(combined_head_hair(data, split, shapes, np.eye(4)), mask)
+        data['w'][0] = [.10000007]
+        np.testing.assert_array_equal(combined_head_hair(data, faces, shapes, np.eye(4)), mask)
+        data['i'][1] = [1]
+        self.assertTrue(combined_head_hair(data, faces, shapes, np.eye(4)).all())
+        data['i'][1] = [0]
+        del shapes['eye_l_smile']
+        self.assertTrue(combined_head_hair(data, faces, shapes, np.eye(4)).all())
+
     def test_island_split(self):
         text, info = encode('M_Head',surface(),{})
         self.assertIn('Material::ActorsHair_',text)
@@ -45,6 +72,42 @@ class SourceJob(unittest.TestCase):
         _, info = encode('teeth',surface(),{'I':np.ones((6,3))*.001})
         self.assertTrue(set('AIUEO').issubset(info['channels']))
         self.assertIn('mouth_003',info['channels'])
+
+    def test_mltd_panel_skipping_unskinned_joint(self):
+        from types import SimpleNamespace
+        from source_job import unity_parent
+
+        def node(i, name, parent=None):
+            transform = SimpleNamespace(m_Father=parent,
+                m_GameObject=SimpleNamespace(read=lambda: SimpleNamespace(m_Name=name)))
+            return SimpleNamespace(file_id=0, path_id=i, read=lambda: transform)
+
+        hip = node(1, 'KOSHI')
+        panel = node(2, 'skirt_A0', hip)
+        pivot = node(3, 'skirt_A1', panel)
+        ribbon = node(4, 'skirtRibbon_R0', pivot).read()
+        self.assertEqual(unity_parent(ribbon, {1,2,4}), 'skirt_A0')
+        self.assertEqual(unity_parent(ribbon, {1,2,3,4}), 'skirt_A1')
+        self.assertEqual(unity_parent(ribbon, {1,4}), 'skirt_A1')
+        self.assertEqual(unity_parent(ribbon, set()), 'skirt_A1')
+        pivot.read().m_Father = pivot
+        with self.assertRaises(ValueError):
+            unity_parent(ribbon, {1,2,4})
+
+    def test_mltd_full_closure(self):
+        left = np.array([[.001,-.02,0],[0,0,0]])
+        right = np.array([[0,0,0],[0,-.01,-.002]])
+        data = {'E_metoji_l':left, 'E_metoji_r':right, 'E_wink_l':left*.45}
+        out = dict(channels(data))
+        np.testing.assert_allclose(out['eye_003'],left+right)
+        np.testing.assert_allclose(out['eye_013'],(left+right)*.70)
+        np.testing.assert_allclose(out['eye_004'],left)
+        np.testing.assert_allclose(out['eye_005'],right)
+        np.testing.assert_allclose(out['E_wink_l'],left*.45)
+        data['eye_003'] = left*.9
+        authored = [v for key,v in channels(data) if key.lower()=='eye_003']
+        self.assertEqual(len(authored),1)
+        np.testing.assert_allclose(authored[0],left*.9)
 
     def test_eyelid_depth_and_mouth(self):
         shut = np.array([[0.,-.01,0.]])

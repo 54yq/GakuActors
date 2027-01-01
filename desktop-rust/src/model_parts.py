@@ -215,6 +215,9 @@ def run(game, selected, progress=None):
         parts[name] = dict(recent=name in recent, downloaded=all(ready[j] for j in ids))
     if manifest_stamp(game) != stamp:
         raise ValueError('资源清单变更，请重试')
-    atomic_write(history, json.dumps(dict(stamp=stamp, names=sorted(models), recent=sorted(recent))).encode())
+    # Keep the model and costume indexes in one atomic snapshot. Availability
+    # depends on mutable game files and is checked again on every launch.
+    atomic_write(history, json.dumps(dict(stamp=stamp, names=sorted(models), recent=sorted(recent),
+                                          costume_icons=sorted(icons))).encode())
     return dict(parts=parts, icons={x: True for x in icons}, count=count, total=total, stamp=stamp,
                 ready=sum(v['downloaded'] for v in parts.values()), damaged=len(damaged))

@@ -360,9 +360,18 @@
         }
         bool sourceVowels=false;
         size_t faceChanges=liveFace?RefineLiveFace(rig,&sourceVowels):0;
+        const size_t sekaiLipFix=sekaiMotion?SekaiFace::repairLipWinding(rig):0;
         if(sekaiMotion)faceChanges=SekaiFace::adapt(rig);
         const bool sekaiActive=sekaiMotion&&faceChanges!=0;
+        SekaiFace::SurfaceFit sekaiFit;
+        if(sekaiActive)sekaiFit.fit(rig);
         sourceVowels|=sekaiActive;
+        // Direct SEKAI cards have a functioning facial rig without the
+        // legacy Live preset. Do not turn on unrelated hair/hand fitting.
+        const bool sekaiLighting=sekaiActive&&entry.value("anatomicalNormals",true)&&
+            entry.value("nativeSkinLight",true)&&entry.value("nativeFaceField",true);
+        const bool liveLighting=liveFace||sekaiLighting;
+        const bool nativeHeadLight=nativeLight||sekaiLighting;
         for(size_t i=0;i<roles.size();++i)SplitEyeIslands(rig,i,roles[i]);
         auto layers=!wearMask&&(entry.value("sourceEyeReflection",false)||rig.profile=="UMA")?AddEyeReflections(rig):0;
         if(liveFace||sekaiActive||layers||irises){
@@ -373,7 +382,7 @@
         const int neckResponse=entry.value("neckResponse",-1);
         if(neckResponse < -1 || neckResponse > 127)throw std::runtime_error("Invalid neckResponse");
         if(neckResponse>=0)SplitNeckSurface(rig,plan);
-        float chin=nativeLight?ChinLevel(rig):0;
+        float chin=nativeHeadLight?ChinLevel(rig):0;
         if(wearMask&&!outfit&&!swapFace&&!swapHair)HeadParts::retainBase(rig,plan,baseMask,wearableSlots);
         if(wearMask)HeadParts::appendAccessories(rig,plan,target,manifest.parent_path(),id,wearMask,cards);
         auto& driver=externalDrivers_[instance];
@@ -390,6 +399,11 @@
             driver.report["headFit"]=headFit.report();
         }
         driver.report["liveFace"]=liveFace||sekaiActive;
+        if(sekaiMotion){
+            driver.report["sekaiLipWinding"]=sekaiLipFix+sekaiFit.lipFaces;
+            driver.report["sekaiLipNormals"]=sekaiFit.lipNormals;
+            driver.report["sekaiScleraFans"]=sekaiFit.whites;
+        }
         driver.report["translatorFit"]=fit.report();
         driver.report["fitSourceOutline"]=fitSourceOutline;
         if(pmx)driver.report["parentInfluences"]=rig.parentInfluences;
@@ -583,8 +597,12 @@
         };
         if(!pmx)captureRig();
         auto& strands=driver.strands;
-        if((liveFace||swapHair)&&entry.value("strandContact",true)){
+        // A converted face may be active without a shading preset. Keep the
+        // same collision path for either source of live facial motion.
+        if((liveFace||sekaiActive||swapHair)&&entry.value("strandContact",true)){
             strands.prepare(rig,plan);
+            // Only seed the FBX contact correction. PMX drives its own history.
+            strands.continuous=!pmx;
             if(!strands.used.empty()){
                 strands.read=require(On(plan.bones.at(*strands.used.begin()).transform,"get_localToWorldMatrix"),"Hair pose");
                 for(int k:strands.used){
@@ -595,7 +613,9 @@
         }
         auto& cloth=driver.cloth;
         auto& tensile=driver.tensile;
-        if(!plan.nativeSkirt.empty()&&entry.value("fitPanelStrain",true)){
+        const bool nativeContact=!plan.nativeSkirt.empty()&&entry.value("fitPanelStrain",true);
+        const bool wrap=nativeContact&&!pmx&&cloth.prepareNativeWrap(rig,plan);
+        if(nativeContact&&!wrap){
             tensile.prepare(rig,plan);
             if(!tensile.used.empty()){
                 tensile.read=require(On(plan.bones.at(*tensile.used.begin()).transform,"get_localToWorldMatrix"),"Panel pose");
@@ -605,11 +625,11 @@
                 }
             }
         }
-        if(plan.nativeSkirt.empty()&&entry.value("dynamicSkirt",true)){
-            cloth.prepare(rig,plan);
+        if(wrap||(plan.nativeSkirt.empty()&&entry.value("dynamicSkirt",true))){
+            if(!wrap)cloth.prepare(rig,plan);
             cloth.continuous=true;
             if(!cloth.used.empty()){
-                if(skirtChains)cloth.proxy.prepare(*skirtChains,cloth.cloth,cloth.faces);
+                if(!wrap&&skirtChains)cloth.proxy.prepare(*skirtChains,cloth.cloth,cloth.faces);
                 cloth.read=On(plan.bones.at(cloth.hip).transform,"get_localToWorldMatrix");
                 cloth.bind.resize(plan.bones.size());
                 for(int k:cloth.used){
@@ -618,12 +638,16 @@
                 }
             }
         }
+        ScspTeeth::Fit teeth;
         driver.liveFace=liveFace||sekaiActive;
         if(driver.liveFace){
             float span=entry.value("lipTransitionMs",0.f);
             if(!(span>=0&&span<=200))throw std::runtime_error("Invalid lip transition");
             bool probe=entry.value("lipProbe",false);
-            if(driver.lip.fit(rig)){
+            LipTransition::Markers lipAnchors;
+            if(driver.lip.fit(rig,false,&lipAnchors)){
+                if(sourceVowels&&rig.profile=="SCSP"&&entry.value("fitTeeth",true))
+                    teeth.prepare(rig,lipAnchors);
                 driver.report["sourceVowels"]=sourceVowels;
                 if(!sourceVowels&&entry.value("fitOpening",true))driver.lip.fitOpening(tuning.value("lipLimitScale",1.f));
                 driver.report["mouthFit"]={{"widthMm",driver.lip.headWidthMm},{"gapMm",driver.lip.gap[24]},
@@ -765,7 +789,8 @@
         driver.report["materials"]=keys;
         FaceLightReference referenceLight;
         SkinLight::Jaw jawLight;
-        if(liveFace&&templates.count("m_fce")&&entry.value("nativeFaceField",true)&&fieldValue_&&fieldType_){
+        Scsp::ScleraField sclera;
+        if(liveLighting&&templates.count("m_fce")&&entry.value("nativeFaceField",true)&&fieldValue_&&fieldType_){
             try{
                 auto fc=Class("VL.FaceSystem","VLActorFaceModel");
                 auto mf=fc?FindField(fc,"mesh"):nullptr;
@@ -781,23 +806,26 @@
                             auto count=pts.Get()?arrayLength_(pts.Get()):0;
                             if(count&&count<50000&&ns.Get()&&arrayLength_(ns.Get())==count&&check.Get()&&
                                objectClass_(pts.Get())==objectClass_(check.Get())&&objectClass_(ns.Get())==objectClass_(check.Get())){
-                                std::set<int> skin;
+                                std::set<int> skin,eyeWhite;
                                 auto get=Method(objectClass_(src.Get()),"GetTriangles",1,false,{8});
                                 Pin integers(*this,arrayNew_(Class("System","Int32"),0));
                                 Pin slots(*this,invoke(donors.at("m_fce"),"get_sharedMaterials"));
-                                if(get&&integers.Get()&&slots.Get()&&arrayLength_(slots.Get())==9)for(int slot:{2,8}){
+                                if(get&&integers.Get()&&slots.Get()&&arrayLength_(slots.Get())==9)for(int slot:{2,8,4}){
+                                    if(slot==4&&(rig.profile!="SCSP"||!nativeLight))continue;
                                     auto mat=reinterpret_cast<void**>(arrayData(slots.Get()))[slot];
-                                    if(!mat||!Text(mat,"get_name").starts_with("m_fce"))continue;
+                                    if(!mat||!Text(mat,"get_name").starts_with(slot==4?"m_ebs":"m_fce"))continue;
                                     void* arg[]{&slot};Pin tri(*this,Call(get,src.Get(),arg));
                                     if(!tri.Get()||objectClass_(tri.Get())!=objectClass_(integers.Get())||arrayLength_(tri.Get())>300000)continue;
                                     auto first=reinterpret_cast<int*>(arrayData(tri.Get()));
-                                    skin.insert(first,first+arrayLength_(tri.Get()));
+                                    auto& destination=slot==4?eyeWhite:skin;
+                                    destination.insert(first,first+arrayLength_(tri.Get()));
                                 }
                                 auto p=reinterpret_cast<RigPoint*>(arrayData(pts.Get()));
                                 auto normals=reinterpret_cast<RigPoint*>(arrayData(ns.Get()));
                                 std::vector<RigPoint> points(p,p+count),directions(normals,normals+count);
-                                if(referenceLight.prepare(points,directions,skin)&&nativeLight)
+                                if(referenceLight.prepare(points,directions,skin)&&nativeHeadLight)
                                     jawLight.prepare(points,directions,skin);
+                                if(!eyeWhite.empty())sclera.prepare(points,directions,eyeWhite);
                             }
                         }
                     }
@@ -840,7 +868,7 @@
         }
         std::map<std::filesystem::path,std::vector<const ExternalPart*>> mixedSkin;
         std::map<const ExternalPart*,std::vector<unsigned char>> skinSamples;
-        if(nativeLight&&!pmx)for(auto& part:rig.parts){
+        if(nativeHeadLight&&!pmx)for(auto& part:rig.parts){
             auto key=FaceKey(part.meshName);
             if(key=="body"||key=="m_body")mixedSkin[part.texture].push_back(&part);
         }
@@ -879,7 +907,7 @@
             invoke(tex.Get(),"Apply");
             return tex.Get();
         };
-        auto uploadMap=[&](const Palette& palette,auto transform,bool clampEdges=false)->void*{
+        auto uploadMap=[&](const Palette& palette,auto transform,bool clampEdges=false,void** preview=nullptr)->void*{
             if(palette.pixels.empty()||palette.pixels.size()>uploadBudget)return nullptr;
             int width=palette.w,height=palette.h;
             std::vector<Texel> pixels(palette.pixels.size());
@@ -895,7 +923,10 @@
             }
             Pin data(*this,array(klass("Color32"),pixels));void* args[]{data.Get()};
             invoke(tex.Get(),"SetPixels32",1,args);
-            void* finish[]{&yes,&yes};invoke(tex.Get(),"Apply",2,finish);
+            // Only an editable private face map must remain CPU-readable.
+            bool release=!preview;
+            void* finish[]{&yes,&release};invoke(tex.Get(),"Apply",2,finish);
+            if(preview)*preview=pin(tex.Get());
             uploadBudget-=pixels.size();return tex.Get();
         };
         // Sampled at UV0 on Geo_Body skin, independent of the vertex selector.
@@ -911,7 +942,7 @@
         // coefficient for face skin. Native linear face DefMap samples are
         // 188 around the nose. Legacy SCSP has steeper chin normals. Use
         // its measured transition range, retaining explicit overrides.
-        const int requestedFace=entry.value("faceResponse",pmx?188:-1);
+        const int requestedFace=entry.value("faceResponse",pmx||sekaiLighting?188:-1);
         const int faceResponse=entry.value("faceDefRed",tuning.value("faceBaseRed",
             legacyFace?(rig.profile=="SCSP"?205:188):requestedFace));
         const int hairGloss=entry.value("hairGloss",pmx?48:0);
@@ -978,7 +1009,7 @@
 #include "NativeLiveSurface.inl"
         }
         // Compute the jaw field and shared outline before either upload.
-        // The donor normals are analysis inputs only.
+        // Keep authored masks separate from generated jaw fields.
         struct FaceFit {
             size_t jawCount{},fieldMatches{},central{},jawMatches{};
             std::vector<RigPoint> adjusted;
@@ -986,31 +1017,42 @@
             SkinLight::JawContour jawContour;
         };
         std::map<const ExternalPart*,FaceFit> faceFits;
-        struct FaceMap { void* field{};bool maskOnly{}; };
-        std::map<const ExternalPart*,FaceMap> sourceFaces;
+        std::map<const ExternalPart*,void*> sourceFaces;
         const bool customFace=requestedFace!=128||entry.contains("faceDefRed")||tuning.contains("faceBaseRed");
         SkinLight::JawSeam seam;
         const bool fitNeck=skinNeck&&entry.value("nativeThroatSlope",false)&&chin>1&&chin<1.85f;
+        const bool sampledFace=nativeHeadLight&&liveLighting&&faceControl&&
+            !referenceLight.samples.empty()&&entry.value("fitCentralLight",true)&&
+            (pmx||sekaiLighting||rig.profile=="UMA"||rig.profile=="CGSS"||rig.profile=="MLTD");
         for(const auto& part:parts){
+            if(!NativeFaceSkin(part,rig.profile))continue;
             auto label=part.meshName;for(auto& c:label)c=char(std::tolower((unsigned char)c));
-            if(pmx?part.pmxSurface!=ExternalPart::PmxSurface::Face:
-               label!="face"&&label!="m_head"&&(label!="m_face"||rig.profile=="SCSP"))continue;
             auto& [jawCount,fieldMatches,central,jawMatches,adjusted,underside,jawContour]=faceFits[&part];
             if(!scsp.bindings.empty()&&nativeLight&&liveFace&&faceControl&&templates.count("m_fce")&&
                part.uv.size()==part.vertices.size()&&entry.value("fitJawField",true)){
                 auto key=Wearables::lower(label+"/"+textureName(part.texture.stem()));
                 if(auto plane=scsp.find(key)[Scsp::Shade]){
-                    const bool maskOnly=Scsp::maskOnlyFace(*faceOwner,key,legacyFace,customFace);
-                    const int lit=maskOnly?255:faceResponse;
+                    const int lit=Scsp::faceShadeBase(*faceOwner,key,legacyFace,customFace,faceResponse);
                     Palette map{plane->w,plane->h,{}};
-                    map.pixels.reserve(plane->data.size());
-                    float strength=tuning.value("jawDefStrength",1.f);
-                    for(auto r:plane->data)map.pixels.push_back(SkinLight::definition(
-                        Scsp::shadowRed(lit,r,strength),128));
-                    if(auto field=uploadMap(map,[](Texel v){return v;},plane->clampU&&plane->clampV)){
-                        sourceFaces[&part]={field,maskOnly};
+                    const FaceTuning::Values values{lit,tuning.value("jawDefStrength",1.f)};
+                    map.pixels.resize(plane->data.size());
+                    FaceTuning::render(values,plane->data,map.pixels.data());
+                    void* preview=nullptr;
+                    if(auto field=uploadMap(map,[](Texel v){return v;},plane->clampU&&plane->clampV,&preview)){
+                        sourceFaces[&part]=field;
+                        auto& live=driver.tuning;
+                        if(live.maps.empty()){
+                            live.target={SceneOf(GameObject(actor)),instance,++faceGeneration_};
+                            live.current=live.initial=values;
+                        }
+                        live.maps.push_back({preview,nullptr,plane->data});
                         driver.report["sourceFaceShade"]={{"width",plane->w},{"height",plane->h},
-                            {"binding",key},{"maskOnly",maskOnly},{"base",lit}};
+                            {"binding",key},{"maskOnly",false},{"base",lit},{"strength",values.shade},
+                            {"directionNeutral",false},{"selfShadowNeutral",false}};
+                        if(entry.value("fitCentralLight",true))
+                            central=FitScspFaceNormals(part,referenceLight,jawLight,
+                                tuning.value("centralNormalStrength",1.f),tuning.value("jawNormalStrength",.65f),
+                                adjusted,fieldMatches,jawMatches);
                         // A matched seam also protects the outline and nape weights.
                         // Locate it with original normals, without generating a jaw field.
                         auto lip=FaceLipAnchor(part);
@@ -1022,7 +1064,7 @@
                     }
                 }
             }
-            if(cheek){
+            if(cheek&&!sampledFace){
                 adjusted=part.normals;
                 for(auto& n:adjusted){
                     float side=std::clamp((std::abs(n[0])-.10f)*6.f,0.f,1.f);
@@ -1033,13 +1075,23 @@
                     for(auto& v:n)v/=d;
                 }
             }
-            if(contour||pmx)jawCount=FitJawNormals(part,adjusted);
+            if((contour||pmx)&&!sampledFace)jawCount=FitJawNormals(part,adjusted);
             float lipHeight=0;
-            if(faceControl&&templates.count("m_fce")&&liveFace&&entry.value("fitCentralLight",true))
+            pmx_model::StaticFace fixed;
+            const auto& sourceIds=driver.pmx.skin.tab.sourceIndices;
+            const size_t index=&part-parts.data();
+            const bool staticFace=pmx&&sampledFace&&index<sourceIds.size()&&fixed.identify(part,sourceIds[index]);
+            const auto* skinIsland=staticFace?&fixed.skin:nullptr;
+            if(faceControl&&templates.count("m_fce")&&liveLighting&&entry.value("fitCentralLight",true))
                 central=FitCentralLight(part,adjusted,&referenceLight,&fieldMatches,&lipHeight,
-                                        tuning.value("centralNormalStrength",1.f));
+                                        tuning.value("centralNormalStrength",1.f),sampledFace,fixed.anchor,skinIsland);
+            if(staticFace&&fieldMatches){
+                chin=std::min(chin,fixed.chin);
+                driver.report["staticFaceLight"]=fieldMatches;
+            }
             if(central&&!entry.contains("faceDefRed")&&entry.value("fitJawField",true))
-                jawMatches=jawLight.fit(part,adjusted,underside,lipHeight,tuning.value("jawNormalStrength",.65f),&jawContour);
+                jawMatches=jawLight.fit(part,adjusted,underside,lipHeight,tuning.value("jawNormalStrength",.65f),
+                                        staticFace?nullptr:&jawContour,skinIsland);
             if(!jawMatches||!(fitNeck||neckResponse<0))continue;
             for(const auto& body:parts){
                 auto key=FaceKey(body.meshName);
@@ -1176,7 +1228,10 @@
             Pin uv(*this,array(klass("Vector2"),part.uv));
             auto nose=rig.profile=="SCSP"&&liveFace&&entry.value("fitJawInk",true)?
                 NoseInkTriangles(part):std::vector<int>{};
-            Pin tris(*this,array(Class("System","Int32"),nose.empty()?part.triangles:nose));
+            const bool independentEye=white||iris||reflection||sekaiEye||(pmx&&surfaceKind==PS::Glint);
+            const auto eyeView=independentEye?EyeVisibility::orient(part.vertices,part.triangles):EyeVisibility::Sheet{};
+            const auto& indices=eyeView.indices.empty()?(nose.empty()?part.triangles:nose):eyeView.indices;
+            Pin tris(*this,array(Class("System","Int32"),indices));
             set(mesh.Get(),"set_vertices",verts.Get());set(mesh.Get(),"set_uv",uv.Get());set(mesh.Get(),"set_triangles",tris.Get());
             if(!strands.used.empty()&&!strands.parts.at(partIndex).links.empty()){
                 auto& panel=strands.parts.at(partIndex);
@@ -1195,9 +1250,9 @@
                     tensile.write=require(On(mesh.Get(),"set_vertices",1),"Panel vertices");
                 }
             }
-            // Independent eye sheets can bypass the hair depth pass.
-            // Hide the complete sheet including all its material passes.
-            if((white||iris||reflection||sekaiEye)&&target.count("Head")){
+            // Visibility is view-dependent. A single main-camera decision
+            // also disables the mirror. Only fall back for collapsed sheets.
+            if(!eyeView.valid&&(white||iris||reflection||sekaiEye)&&target.count("Head")){
                 auto& g=driver.eyeVisibility;
                 if(!g.head){
                     auto& h=target.at("Head");
@@ -1235,6 +1290,8 @@
             auto [jawCount,fieldMatches,central,jawMatches,adjusted,underside,jawContour]=
                 faceSkin?std::move(faceFits.at(&part)):FaceFit{};
             auto seamCorners=seam.find(part);
+            const size_t eyeNormals=eyeView.valid&&eyeTemplate&&rig.profile=="SCSP"&&
+                label.starts_with("eyesclera_")?sclera.fit(part,adjusted):0;
             const bool oralLight=liveFace&&nativeLight&&faceControl&&templates.count("m_fce")&&
                 (oral||(rig.profile=="SCSP"&&label=="m_face"))&&entry.value("fitCentralLight",true)&&
                 FitOralLight(part,referenceLight,adjusted);
@@ -1288,7 +1345,7 @@
                     // front-facing features rather than outlining each eyelid.
                     const auto& n=part.normals[i];
                     float edge=std::clamp((.99f-n[2])*6.f,0.f,1.f);
-                    if(central){
+                    if(central&&!sourceFaces.contains(&part)){
                         auto p=part.vertices[i];
                         float lateral=std::clamp((std::abs(p[0])-.018f)/.024f,0.f,1.f);
                         float jawEdge=std::clamp((-n[1]-.30f)/.35f,0.f,1.f);
@@ -1359,7 +1416,7 @@
             // Do not reclassify the hand, neck seam, facial overlays or cloth
             // physics. The old mask and final fold guard bound the new ink.
             Outline::Stats inkStats;
-            const bool mixed=nativeLight&&!pmx&&(label=="body"||label=="m_body");
+            const bool mixed=(nativeLight||(sekaiLighting&&seamCorners))&&!pmx&&(label=="body"||label=="m_body");
             auto fitInk=[&](const std::vector<unsigned char>* skin){
                 if(!fitSourceOutline||(!bodyShell&&!hair&&!faceSkin)||translucent||line)return;
                 Outline::Options ink;
@@ -1432,14 +1489,20 @@
             SkinLight::Body skinBand;
             size_t handLight=0,coplanarDepth=0;
             std::vector<int> rimKeys;
+            size_t seamNormals=0;
+            const bool fittedFaceNormals=sampledFace&&faceSkin&&fieldMatches&&
+                (tuning.value("centralNormalStrength",1.f)>0||
+                 (jawMatches&&tuning.value("jawNormalStrength",.65f)>0));
             auto uploadLighting=[&]{
-                if(nativeLight&&(!part.neckSurface||fitNeck)&&(pmx?(finishKind==Finish::Skin||finishKind==Finish::Neck):
+                if(nativeHeadLight&&(!part.neckSurface||fitNeck)&&(pmx?(finishKind==Finish::Skin||finishKind==Finish::Neck):
                    mixed||label.starts_with("bodyskin")||label=="body_hand")){
                     auto samples=mixed?&skinSamples[&part]:nullptr;
+                    if(sekaiLighting&&mixed&&seamCorners)
+                        driver.report["sekaiNeckSamples"]=SekaiFace::extendNeck(part,plan,*seamCorners,*samples);
                     if(mixed&&samples->size()==colors.size())fitInk(samples);
                     skinBand.fit(part,plan,target,samples,!sourceField&&(fitNeck||neckResponse<0)?chin:0,adjusted,
-                                 tuning.value("wristNormalStrength",.38f),tuning.value("elbowNormalStrength",.38f));
-                    handLight=FitHandLight(part,plan,samples,hull,clothWidth,colors,adjusted,skinBand.coverage);
+                                 tuning.value("wristNormalStrength",.38f),tuning.value("elbowNormalStrength",.38f),!nativeLight);
+                    if(nativeLight)handLight=FitHandLight(part,plan,samples,hull,clothWidth,colors,adjusted,skinBand.coverage);
                     if(handLight||inkStats.width){
                         hull.active=0;hull.peak=0;
                         for(const auto& color:colors){
@@ -1459,9 +1522,20 @@
                         colors[i][0]=81;colors[i][1]=0;
                     }
                 }
-                // Preserve the authored head and neck normals. The jaw
-                // contour, shell and nape weights remain independent.
-                if(faceSkin||part.neckSurface||(pmx&&finishKind==Finish::Neck))adjusted.clear();
+                // NativeDrawStreams also uses adjusted when repacking indexed meshes.
+                // Never discard a sampled face when there is no authored SCSP mask.
+                if((faceSkin&&!sourceFaces.contains(&part)&&!fittedFaceNormals)||part.neckSurface||
+                   (pmx&&finishKind==Finish::Neck))adjusted.clear();
+                if(pmx&&nativeLight&&seamCorners&&entry.value("joinNeckNormals",true)&&
+                   (tuning.value("centralNormalStrength",1.f)>0||tuning.value("jawNormalStrength",.65f)>0))
+                    seamNormals=pmx_model::joinJaw(part,*seamCorners,adjusted,skinBand.neck,colors);
+                if(!pmx&&sampledFace&&seamCorners&&
+                   (faceSkin?fittedFaceNormals:!skinBand.neck.empty())&&entry.value("joinNeckNormals",true)&&
+                   (tuning.value("centralNormalStrength",1.f)>0||tuning.value("jawNormalStrength",.65f)>0)){
+                    seamNormals=seam.join(part,adjusted,mixed?&skinSamples[&part]:nullptr);
+                    if(sekaiLighting&&mixed&&seamNormals)
+                        SekaiFace::SurfaceFit::seal(*seamCorners,skinSamples[&part],skinBand.neck,colors);
+                }
                 Pin normals(*this,array(klass("Vector3"),adjusted.empty()?part.normals:adjusted));
                 set(mesh.Get(),"set_normals",normals.Get());
                 if(trackSurface){
@@ -1579,6 +1653,22 @@
                         if(driver.liveFace&&!pmx&&channel->first.starts_with("mouth_"))alt=subtle=-1;
                         driver.links.push_back({pin(renderer),channel->second,index,-1,channel->first,alt,subtle});
                     }
+                }
+            }
+            // Appended frames never change authored indices or weights.
+            if(teeth.part==&part&&driver.face){
+                const int first=Int(mesh.Get(),"get_blendShapeCount");
+                for(int k=0;k<ScspTeeth::Count;++k){
+                    Pin name(*this,NewManagedString(ScspTeeth::names[k]));
+                    Pin data(*this,packedArray(klass("Vector3"),teeth.offsets[k]));
+                    float at=100.f;
+                    void* args[]{name.Get(),&at,data.Get(),nullptr,nullptr};
+                    invoke(mesh.Get(),"AddBlendShapeFrame",5,args);
+                }
+                if(Int(mesh.Get(),"get_blendShapeCount")==first+ScspTeeth::Count){
+                    driver.teeth.renderer=pin(renderer);
+                    driver.teeth.first=first;
+                    driver.report["teethFit"]="scspFoldedArches";
                 }
             }
             // Append after all authored frames so their indices and weights stay unchanged.
@@ -1849,13 +1939,14 @@
             // Keep the original template and alpha clip on the lip ink.
             const bool mouth=oral||(rig.profile=="SCSP"&&(label=="mouthline"||label=="m_face"))||
                              (pmx&&pmx_model::oralDetail(part));
-            const auto shadowSurface=translucent||eyeSheet||line||reflection||overlay?ShadowSurface::Overlay:
+            const bool faceLine=sekaiLighting&&label=="face"&&!faceSkin&&!sekaiEye&&
+                EyeHighlight::faceLine(part.authoredName);
+            const auto shadowSurface=translucent||eyeSheet||line||faceLine||reflection||overlay?ShadowSurface::Overlay:
                 mouth?ShadowSurface::Mouth:pmx&&detail?ShadowSurface::Overlay:
                 faceSkin?ShadowSurface::Face:ShadowSurface::Solid;
             const auto faceMap=sourceFaces.find(&part);
-            const bool maskOnlyFace=faceMap!=sourceFaces.end()&&faceMap->second.maskOnly;
             auto [castMode,receive]=SurfaceShadow(shadowSurface,castShadows,twoSided&&!detail,
-                                                  entry.value("faceReceiveShadows",!maskOnlyFace));
+                                                  entry.value("faceReceiveShadows",true));
             if(overlay){
                 invoke(child.Get(),"SetActive",1,off);
                 driver.report["skippedTranslucentOverlays"].push_back(part.authoredName);
@@ -1896,24 +1987,25 @@
                 definitionMap=sourceField;
                 skinField=shadeMap!=nullptr||fill.filled!=0;
             }else if(!pmx&&!skinBand.coverage.empty()){
-                auto mask=SkinLight::field(part,skinBand.coverage,256,nullptr,nullptr,handLight!=0);
-                auto neck=SkinLight::field(part,skinBand.neck,256,seamCorners);
+                const int side=sampledFace?SkinLight::neckFieldSide(part,seamCorners,uploadBudget):256;
+                auto mask=SkinLight::field(part,skinBand.coverage,side,nullptr,nullptr,handLight!=0);
+                auto neck=SkinLight::field(part,skinBand.neck,side,seamCorners);
                 if(!mask.empty()){
-                    Palette map{256,256,{}};
+                    Palette map{side,side,{}};
                     map.pixels.reserve(mask.size());
                     for(size_t i=0;i<mask.size();++i)
                         map.pixels.push_back(SkinLight::definition(127.5f*(neck.empty()?1:1-neckStrength*neck[i]),
                                                                   skinGreen*mask[i]));
                     if(auto field=uploadMap(map,[](Texel v){return v;},seamCorners!=nullptr)){
                         definitionMap=field;skinField=true;
-                        if(part.neckSurface)driver.report["throatField"]=map.w;
+                        if(part.neckSurface||seamCorners)driver.report["throatField"]=map.w;
                     }
                 }
             }
             if(faceMap!=sourceFaces.end()){
-                definitionMap=faceMap->second.field;
+                definitionMap=faceMap->second;
             }else if(jawMatches){
-                int side=jawContour.span?512:256;
+                int side=jawContour.span?(sekaiLighting&&uploadBudget>=1024*1024?1024:512):256;
                 auto mask=SkinLight::field(part,underside,side,seamCorners,&jawContour);
                 if(!mask.empty()){
                     Palette map{side,side,{}};
@@ -1939,6 +2031,17 @@
                     }
                 }
             }
+            const bool isolateRamp=!pmx&&SurfaceFit::isolateCostumeRamp(kind,translucent);
+            if(isolateRamp){
+                Pin keyword(*this,NewManagedString("_RAMPADD_ON"));void* args[]{keyword.Get()};
+                Call(Method(materialType,"DisableKeyword",1,false,{0x0e}),material.Get(),args);
+                // Some passes retain the lookup even with the keyword off.
+                if(property(material.Get(),"_RampAddMap")){
+                    auto& black=controls[{0,0,0,0}];
+                    if(!black)black=surfaceControl(0,0,0,0);
+                    apply(material.Get(),"_RampAddMap",black);
+                }
+            }
             void* highlight=nullptr;
             if(pmx){
                 // Only the ramp lookup is reusable. The donor's secondary
@@ -1958,17 +2061,19 @@
                 }
                 // Identical response on both sides of a PMX material cut.
                 if((finishKind==Finish::Skin||finishKind==Finish::Neck)&&!skinBand.neck.empty()){
-                    auto mask=SkinLight::field(part,skinBand.neck,256,seamCorners);
+                    const int side=SkinLight::neckFieldSide(part,seamCorners,uploadBudget);
+                    auto mask=SkinLight::field(part,skinBand.neck,side,seamCorners);
                     if(!mask.empty()){
                         auto base=pmx_model::definition(Finish::Skin);
                         auto throatBase=pmx_model::definition(Finish::Neck);
-                        Palette map{256,256,{}};
+                        Palette map{side,side,{}};
                         map.pixels.reserve(mask.size());
                         for(float w:mask)
                             map.pixels.push_back(SkinLight::definition(
                                 std::lerp(float(base[0]),float(throatBase[0]),w*neckStrength),skinGreen));
                         if(auto field=uploadMap(map,[](Texel v){return v;},seamCorners!=nullptr)){
                             definitionMap=field;skinField=true;
+                            if(seamCorners)driver.report["throatField"]=map.w;
                         }
                     }
                 }
@@ -1998,6 +2103,36 @@
                     {"shade",shade!=texture},{"hairHighlight",highlight!=nullptr},{"template",materialKind}});
             }
             const bool nativeHighlight=sekaiHighlight&&std::strcmp(kind,"m_ehl")==0;
+            bool eyeRampBound=false;
+            const bool faceEye=EyeHighlight::followFace(rig.profile,materialKind,eyeSheet,eyeLayer,receive);
+            if(faceEye){
+                // Campus takes min(directional, visibility). Zero the shadow
+                // strength on this clone only, leaving the camera light live.
+                Pin strength(*this,NewManagedString("_ActorShadowParams"));
+                float noShadow[4]{};
+                void* values[]{strength.Get(),noShadow};
+                Call(require(Method(materialType,"SetVector",2,false,{0x0e,0x11}),"Eye shadow strength"),material.Get(),values);
+                if(faceControl)definitionMap=faceControl;
+                if(templates.contains("m_fce")&&property(templates.at("m_fce"),"_RampMap")&&property(material.Get(),"_RampMap")){
+                    Pin key(*this,NewManagedString("_RampMap"));void* args[]{key.Get()};
+                    auto getMap=Method(materialType,"GetTexture",1,false,{0x0e});
+                    if(getMap)if(auto ramp=Call(getMap,templates.at("m_fce"),args)){
+                        apply(material.Get(),"_RampMap",ramp);
+                        eyeRampBound=Call(getMap,material.Get(),args)==ramp;
+                    }
+                }
+            }else if(EyeHighlight::useLitRamp(materialKind,eyeSheet,eyeLayer,receive)&&property(material.Get(),"_RampMap")){
+                // The same lookup controls directional and cast shadow tint
+                // in both Forward and GBuffer. Keep the original eye pass,
+                // depth, reflection, source alpha and animated tint intact.
+                constexpr auto texel=EyeHighlight::litRamp;
+                auto& ramp=controls[texel];
+                if(!ramp)ramp=surfaceControl(texel[0],texel[1],texel[2],texel[3]);
+                apply(material.Get(),"_RampMap",ramp);
+                Pin key(*this,NewManagedString("_RampMap"));void* args[]{key.Get()};
+                auto getMap=Method(materialType,"GetTexture",1,false,{0x0e});
+                eyeRampBound=getMap&&Call(getMap,material.Get(),args)==ramp;
+            }
             apply(material.Get(),"_ShadeMap",nativeHighlight?nullptr:shade);
             if(face&&!eyeTemplate){
                 driver.report["faceTemplate"]=kind;
@@ -2010,49 +2145,17 @@
             if(styledHair&&!(gpuHair&&ring&&!hairGloss))apply(material.Get(),"_HighlightMap",pmx?(highlight?highlight:controls.at({0,0,0,0})):(packedAlpha>=0?loadTexture(part.texture):texture));
             float zero=0,one=1;
             float back=2.f;
-            if(!sekaiEye)apply(material.Get(),"_Cull",opaqueFabric||(contour&&part.neckSurface)||
-                ((central||sourceFaces.contains(&part))&&entry.value("faceBackCull",true))?&back:&zero,true);
+            if(eyeView.valid){
+                apply(material.Get(),"_Cull",&back,true);
+                Pin code(*this,NewManagedString("_CULL_OFF"));void* args[]{code.Get()};
+                Call(Method(materialType,"DisableKeyword",1,false,{0x0e}),material.Get(),args);
+                driver.report["viewEyeLayers"].push_back({{"index",partIndex},{"mesh",label},{"flipped",eyeView.flipped}});
+            }else if(!sekaiEye)apply(material.Get(),"_Cull",opaqueFabric||(contour&&part.neckSurface)||
+                ((central||sourceFaces.contains(&part))&&entry.value("faceBackCull",!sekaiLighting))?&back:&zero,true);
             apply(material.Get(),"_ZWrite",translucent||sekaiEye?&zero:&one,true);
             apply(material.Get(),"_ReceiveShadows",receive?&one:&zero,true);
-            // The actor pass samples its shadow atlas independently of
-            // Renderer.receiveShadows. In the source mask-only variant the
-            // directional term is neutral and the self-shadow factor is 1.
-            // Override only this cloned face material. The neck, earrings
-            // and costume must still cast and receive their own shadows.
-            if(maskOnlyFace){
-                auto write=Method(materialType,"SetVector",2,false,{0x0e,0x11});
-                auto vec=Class("UnityEngine","Vector4");
-                bool supported=write&&vec&&fromType_(param_(write,1))==vec;
-                if(supported){
-                    auto neutralize=[&](const char* key){
-                        Pin name(*this,NewManagedString(key));
-                        std::array<float,4> value{};
-                        void* args[]{name.Get(),value.data()};
-                        Call(write,material.Get(),args);
-                    };
-                    neutralize("_MatCapMainLight");
-                    if(!receive)neutralize("_ActorShadowParams");
-                    // Bind once on each private face clone. Share the view
-                    // and global light samples with other active imports.
-                    auto& rim=driver.rim;
-                    if(rim.main&&!pose.links.empty()){
-                        auto shader=Class("UnityEngine","Shader");
-                        auto read=shader?Method(shader,"GetGlobalVector",1,true,{0x0e}):nullptr;
-                        if(read&&fromType_(result_(read))==vec){
-                            auto& light=rim.face;
-                            if(!light.param){
-                                light.read=read;light.write=write;
-                                light.light=pin(NewManagedString("_MatCapMainLight"));
-                                light.param=pin(NewManagedString("_MatCapParam"));
-                            }
-                            light.materials.push_back(pin(material.Get()));
-                        }
-                    }
-                }
-                auto& sourceShade=driver.report["sourceFaceShade"];
-                sourceShade["directionNeutral"]=supported;
-                sourceShade["selfShadowNeutral"]=supported&&!receive;
-            }
+            // Inherit the current camera's main light, ramp bias and shadow
+            // atlas. Never pin global lighting vectors on a face material.
             if(!receive&&!translucent){
                 Pin keyword(*this,NewManagedString("_ACTOR_SHADOWS_OFF"));void* args[]{keyword.Get()};
                 Call(Method(materialType,"EnableKeyword",1,false,{0x0e}),material.Get(),args);
@@ -2133,6 +2236,12 @@
             }
             set(renderer,"set_sharedMaterial",material.Get());
             bool eyePass=gpuEye&&(iris||(label.starts_with("eyesclera_")&&part.texture.stem().string().ends_with("_eye_composite")));
+            if(eyePass&&eyeView.valid&&liveFace&&!pmx){
+                // The extra glint pass is double-sided. Only shade pixels
+                // whose native eye pass wrote the sclera stencil in this view.
+                float equal=3.f;
+                apply(eyeMaterial,"_Test",&equal,true);
+            }
             void* secondPass=eyePass?eyeMaterial:styledHair?gpuHair:nullptr;
             if(blendInk&&shell){
                 // A transparent garment uses the same skinned mesh for both
@@ -2175,7 +2284,7 @@
                 driver.lightMaterials.push_back(pin(material.Get()));
             auto donor=donors.at(kind);
             const bool tintDress=litDress&&property(templates.at(kind),"_MultiplyColor");
-            if((tintDress||(!translucent&&(liveFace||sekaiEye||(seamFit.applied()&&part.neckSurface))))&&entry.value("syncLiveTint",true)){
+            if((tintDress||(!translucent&&(liveLighting||sekaiEye||(seamFit.applied()&&part.neckSurface))))&&entry.value("syncLiveTint",true)){
                 if(!driver.tintKey){
                     driver.tintKey=pin(NewManagedString("_MultiplyColor"));
                     driver.getTint=Method(materialType,"GetColor",1,false,{0x0e});
@@ -2185,7 +2294,7 @@
                         fromType_(result_(driver.getTint))!=color||fromType_(param_(driver.setTint,1))!=color;
                 }
                 if(!driver.tintFailed){
-                    auto source=templates.at(kind);
+                    auto source=faceEye&&templates.contains("m_fce")&&property(templates.at("m_fce"),"_MultiplyColor")?templates.at("m_fce"):templates.at(kind);
                     auto& groups=driver.tints;
                     auto it=std::find_if(groups.begin(),groups.end(),[&](auto& g){return handleTarget_(g.source)==source;});
                     if(it==groups.end()){
@@ -2216,7 +2325,7 @@
                     it->targets.push_back(pin(material.Get()));
                 }
             }
-            if((liveFace||sekaiEye)&&entry.value("syncHeadMatrix",true)&&
+            if((liveLighting||sekaiEye)&&entry.value("syncHeadMatrix",true)&&
                (std::strcmp(kind,"m_fce")==0||std::strcmp(kind,"m_fcp")==0||
                 std::strcmp(kind,"m_eye")==0||std::strcmp(kind,"m_ehl")==0||std::strcmp(kind,"m_ebs")==0)){
                 if(!driver.reflectionName){
@@ -2287,10 +2396,11 @@
             driver.report["shadowParts"].push_back({{"mesh",pmx?part.authoredName:part.meshName},{"material",materialKind},
                 {"rendererId",Int(renderer,"GetInstanceID")},{"donorId",Int(donor,"GetInstanceID")},
                 {"jawLightMatches",jawMatches},{"oralLight",oralLight},{"skinWrist",skinBand.wrists},{"skinElbow",skinBand.elbows},
-                {"seamCorners",seamCorners?seamCorners->size():0},{"seamNormals",0},{"napeCorners",napeCorners},
+                {"seamCorners",seamCorners?seamCorners->size():0},{"seamNormals",seamNormals},{"napeCorners",napeCorners},
+                {"pmxFaceNormals",pmx&&fittedFaceNormals},{"nativeFaceNormals",fittedFaceNormals},{"scleraNormals",eyeNormals},{"eyeRampBound",eyeRampBound},{"eyeFaceLighting",faceEye},{"isolatedCostumeRamp",isolateRamp},
                 {"skinThroat",skinBand.throat},{"skinHand",handLight},{"skinField",skinField},
                 {"packedVertices",packing.source.size()},{"reusedIndices",reusedIndices},{"centralLight",central},{"faceFieldMatches",fieldMatches},{"removedInkTriangles",nose.empty()?0:(part.triangles.size()-nose.size())/3},
-                {"jawFieldNormals",jawCount},{"jawNormals",0},{"throatNormals",0},{"joinedNeckCorners",0},{"eyeReflection",reflection},
+                {"jawFieldNormals",jawCount},{"jawNormals",fittedFaceNormals?jawMatches:0},{"throatNormals",0},{"joinedNeckCorners",!faceSkin?seamNormals:0},{"eyeReflection",reflection},
                 {"fabricBackCull",opaqueFabric},{"reverseTriangles",sides.added},{"outlineShell",shell},{"shellWidth",hull.peak},{"shellVertices",hull.active},
                 {"sourceCoverage",!surface?"legacy":route.clip?"clip":route.blend?"blend":"opaque"},
                 {"inkSource",inkStats.origin},{"inkColorVertices",inkStats.ink},{"inkWidthChanges",inkStats.width},{"inkDepthVertices",inkStats.depth},

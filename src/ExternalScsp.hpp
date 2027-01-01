@@ -13,66 +13,23 @@
 namespace GakuActors::Scsp {
 enum Channel { Shade, Rim, Line, Spec, RimGreen, EyeBase, EyeHigh, Ring, Count };
 
-// The source forward pass with _ShadeOn=0 keeps ShadeTex and stage colour,
-// excluding directional normal lighting and self-shadow from this material.
-// Only infer a missing flag for the original generated preset with a matching
-// authored face shade plane. An empty map explicitly records an unknown state.
+// Match m_fce's linear DefMap.R on the front of the face. The private
+// sRGB texture is encoded separately by SkinLight::definition.
 template<class Json>
-inline bool maskOnlyFace(const Json& card,const std::string& key,bool legacy,bool custom){
-    if(custom||!key.starts_with("face/"))return false;
+inline int faceShadeBase(const Json& card,const std::string& key,bool legacy,bool custom,int configured){
+    if(custom||!key.starts_with("face/"))return configured;
+    constexpr int nativeFace=188;
     auto fields=card.find("scspFaceShadeOn");
     if(fields!=card.end()){
-        if(!fields->is_object())return false;
+        if(!fields->is_object())return configured;
         auto flag=fields->find(key);
-        return flag!=fields->end()&&flag->is_boolean()&&!flag->template get<bool>();
+        return flag!=fields->end()&&flag->is_boolean()&&!flag->template get<bool>()?nativeFace:configured;
     }
+    // Only infer missing metadata for the original generated preset.
     auto end=key.find_first_not_of("0123456789",5);
-    return legacy&&card.is_object()&&end!=key.npos&&end>5&&key.compare(end,key.npos,"_face_00_col")==0;
+    return legacy&&card.is_object()&&end!=key.npos&&end>5&&key.compare(end,key.npos,"_face_00_col")==0
+        ?nativeFace:configured;
 }
-
-// Mask-only SCSP faces have no per-vertex lighting term. Evaluate the
-// performer light once in the head frame so their authored mask can move
-// between the host's lit and shadow ramps without lighting the nose twice.
-struct FaceLight {
-    using V=std::array<float,4>;
-    struct Globals { V main{},param{}; };
-    static float dot(RigPoint a,RigPoint b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
-    static RigPoint cross(RigPoint a,RigPoint b){
-        return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
-    }
-    static bool unit(RigPoint& v){
-        float n=dot(v,v);
-        if(!(n>1.e-10f&&std::isfinite(n)))return false;
-        float s=1.f/std::sqrt(n);for(auto& x:v)x*=s;
-        return true;
-    }
-    static V sample(const Globals& g,const RigMatrix& view,const RigPoint& eye,
-                    bool ortho,const RigMatrix& head){
-        V out=g.param;
-        RigPoint f{head[8],head[9],head[10]},l{g.main[0],g.main[1],g.main[2]};
-        if(!unit(f)||!(dot(l,l)>1.e-8f))return out;
-        if(g.main[3]<=.5f){
-            // Unity camera forward is -Z in view space. A perspective
-            // camera uses the ray to the head, not the optical axis.
-            RigPoint v{},up{view[1],view[5],view[9]};
-            for(int i=0;i<3;++i)v[i]=ortho?view[4*i+2]:
-                -(view[4*i]*eye[0]+view[4*i+1]*eye[1]+view[4*i+2]*eye[2]);
-            if(!unit(v))return out;
-            auto x=cross(v,up);
-            if(!unit(x))return out;
-            auto y=cross(x,v);
-            for(int i=0;i<3;++i)l[i]=x[i]*g.main[0]+y[i]*g.main[1]+v[i]*g.main[2];
-        }
-        float nd=dot(f,l);
-        if(!std::isfinite(nd))return out;
-        // The shader evaluates R + (N.L - bias)/2. Full mask coverage
-        // already adds the entire lit half. Preserve its front-lit value,
-        // and map grazing incidence to the native terminator. Never
-        // replace stage colour, shadow strength or exposure.
-        out[0]+=std::clamp(.70f-nd,0.f,1.70f);
-        return out;
-    }
-};
 
 // The SCSP per-character buffer is unavailable in the host. Use projected
 // character size to drive its two endpoints, independently of native Fresnel.

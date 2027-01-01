@@ -37,15 +37,15 @@ struct Discovery {
 
 // Bound the extra fingertip travel in prop space. Piecewise envelope of
 // the native handle (metres), with a small clearance for the mesh facets.
+inline float clearance(const std::array<float,3>& p){
+    float y=p[1];
+    float radius=y<.015f?.0155f+.015f*y:
+        (y<.035f?.0158f+.065f*(y-.015f):.0171f+.15f*(y-.035f));
+    return std::hypot(p[0],p[2])-radius-.00018f;
+}
 inline float travel(const std::array<float,3>& p,const std::array<float,3>& q){
     if(p[1]<-.105f||p[1]>.043f)return 1.f;
-    auto gap=[](const auto& v){
-        float y=v[1];
-        float radius=y<.015f?.0155f+.015f*y:
-            (y<.035f?.0158f+.065f*(y-.015f):.0171f+.15f*(y-.035f));
-        return std::hypot(v[0],v[2])-radius-.00018f;
-    };
-    float a=gap(p),b=gap(q);
+    float a=clearance(p),b=clearance(q);
     if(!std::isfinite(a)||!std::isfinite(b))return 0.f;
     if(b>=0||b>=a)return 1.f;
     return std::clamp(a/(a-b),0.f,1.f);

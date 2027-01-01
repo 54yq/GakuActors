@@ -2,6 +2,7 @@
 #include "ExternalFbx.hpp"
 #include "ExternalPublish.hpp"
 #include "ExternalSkirtProxy.hpp"
+#include "ExternalSkirtCap.hpp"
 #include "ExternalSkirtLayers.hpp"
 #include "ExternalDrape.hpp"
 #include "ExternalSkirtSupport.hpp"
@@ -192,6 +193,7 @@ struct ExternalCloth {
     std::vector<Altitude> altitudes;
     std::vector<P> radial;
     std::vector<std::array<size_t,3>> caps;
+    bool shortWrap{};
     std::vector<int> outward;
     std::vector<std::pair<size_t,size_t>> edges;
     std::vector<P> body;
@@ -414,6 +416,15 @@ struct ExternalCloth {
         }
         return true;
     }
+    // Select a single contact solver after the native skin was bound.
+    // Swing still provides every matrix. Never add two offset streams.
+    bool prepareNativeWrap(const ExternalRig& rig,const RigPlan& plan){
+        if(plan.nativeSkirt.empty()||rig.profile!="SCSP"||!plan.drapes.ornaments.empty())return false;
+        prepare(rig,plan);
+        if(shortWrap&&!used.empty())return true;
+        *this=ExternalCloth{};
+        return false;
+    }
     void prepare(const ExternalRig& rig,const RigPlan& plan){
         sourceContact=rig.profile=="PMX"&&plan.pmxSource;
         parts.resize(rig.parts.size());
@@ -430,6 +441,7 @@ struct ExternalCloth {
             pmxHipWidth=std::clamp(std::sqrt(dot(width,width)),.08f,.22f);
         }
         ExternalDrape::Pieces pieces(parts.size());
+        std::map<size_t,std::vector<bool>> overlaid;
         std::map<P,size_t> sewn;
         std::map<P,size_t> samples;
         std::set<std::pair<size_t,size_t>> segments;
@@ -451,7 +463,16 @@ struct ExternalCloth {
                     if(name.ends_with("UpLeg")||name=="LeftLeg"||name=="RightLeg")thigh+=w.weight[k];
                     if(name.find("Skirt")!=std::string::npos)skirt+=w.weight[k];
                 }
-                if(!pieces[i].owns(j)&&(plan.panels.count(v)||(skirt>.05f&&thigh<=.55f))){
+                const bool owned=pieces[i].owns(j);
+                // Native weight diffusion can reach a cuff or a shirt.
+                // Only authored panel corners may take a contact offset.
+                const bool panel=plan.panels.count(v)||(plan.nativeSkirt.empty()&&skirt>.05f&&thigh<=.55f);
+                if(owned&&panel&&plan.drapes.overlays.contains(pieces[i].tags[j])){
+                    auto& claims=overlaid[i];
+                    if(claims.empty())claims.resize(dst.count);
+                    claims[j]=true;
+                }
+                if(!owned&&panel){
                     auto [it,fresh]=sewn.emplace(v,cloth.size());
                     if(fresh)cloth.push_back({v,w});
                     ids[j]=it->second;dst.links.emplace_back(j,it->second);
@@ -470,26 +491,52 @@ struct ExternalCloth {
                 if(a!=SIZE_MAX&&b!=SIZE_MAX&&c!=SIZE_MAX)faces.push_back({a,b,c});
             }
         }
-        if(legs.empty()||cloth.empty())return;
+        auto restorePanels=[&]{
+            // A rejected mount must not take corners out of the original
+            // garment. Retry once without the extra overlay candidates.
+            auto plain=plan;
+            std::erase_if(plain.drapes.ornaments,[&](const auto& p){
+                return plan.drapes.overlays.contains(p.second.first);
+            });
+            plain.drapes.overlays.clear();
+            bool moving=continuous;
+            *this=ExternalCloth{};
+            continuous=moving;
+            prepare(rig,plain);
+        };
+        if(legs.empty()||cloth.empty()){
+            if(!legs.empty()&&!overlaid.empty())restorePanels();
+            return;
+        }
         if(rig.profile!="PMX")ExternalSkirtBend::sew(*this);
         pairLayers(rig);
-        // A closed underskirt often has a horizontal triangle fan through
-        // the body. Its centre cannot be projected onto the outside wall.
-        std::vector<unsigned> degree(cloth.size());
-        for(auto f:faces)for(auto i:f)++degree[i];
-        std::erase_if(faces,[&](auto f){
-            for(auto i:f){
-                auto v=sub(cloth[i].rest,center);
-                if(degree[i]>=10&&std::hypot(v[0],v[2])<.055f){
-                    caps.push_back(f);return true;
-                }
+        ExternalSkirtCap::separate(*this,rig.profile=="SCSP"&&plan.drapes.ornaments.empty());
+        // A short wrap has little room between its fixed waist and hem.
+        // Verify coverage around both legs in the fitted rest frame.
+        if(rig.profile=="SCSP"&&!faces.empty()&&plan.drapes.ornaments.empty()){
+            auto width=sub(pivot(left),pivot(right));
+            float span=std::sqrt(dot(width,width)),longest=0;
+            unsigned sectors=0;
+            for(auto& node:cloth){
+                auto p=sub(node.rest,center);
+                longest=std::max(longest,-p[1]);
+                if(p[1]>0||std::hypot(p[0],p[2])<span*.5f)continue;
+                int sector=int(std::round(std::atan2(p[2],p[0])*8.f/3.14159265f));
+                sectors|=1u<<((sector+16)%16);
             }
-            return false;
-        });
+            shortWrap=span>.01f&&longest<span*1.25f&&sectors==0xffff;
+        }
 
         prepareLining();
         skirtLayers.prepare(rig,*this);
         drape.prepare(rig,plan,*this,pieces);
+        for(auto& [i,claims]:overlaid){
+            for(auto [j,k]:parts[i].links)claims[j]=false;
+            if(std::find(claims.begin(),claims.end(),true)!=claims.end()){
+                restorePanels();
+                return;
+            }
+        }
         // A pleat usually stays near its rest sector. Try this separating
         // plane first, falling back to the full search for contacts.
         for(auto ids:faces){
@@ -667,7 +714,14 @@ struct ExternalCloth {
         if(!panel)return add(prev,mul(move,gain));
         // Bound only the extra push, below the spacing of two samples.
         gain=response+std::min(gain-response,.017f/(std::sqrt(dot(move,move))+.0001f));
-        return add(prev,P{gain*move[0],response*move[1],gain*move[2]});
+        // Remove stale upward lift only. Keep horizontal leg guards and
+        // downward motion intact. The body frame has positive Y down.
+        float vertical=response;
+        if(prev[1]<0 && now[1]==0){
+            constexpr float radius2=.006f*.006f;
+            vertical+=std::max(0.f,.40f-response)*(radius2/(radius2+dot(prev,prev)));
+        }
+        return add(prev,P{gain*move[0],vertical*move[1],gain*move[2]});
     }
     bool continuous{};
     void solve(){solvePose<true>();}
@@ -807,6 +861,13 @@ struct ExternalCloth {
                 auto v=mul(add(add(mul(x,t[0]),mul(down,t[1])),mul(z,t[2])),scale);
                 offset[i]=add(offset[i],mul(v,1-response));
             }
+            // A single grid cell can span almost a whole short skirt.
+            // Prefer the current skinned shape to the coarse prediction.
+            // Every triangle still receives the full local contact solve.
+            if(shortWrap){
+                offset[i]=mul(offset[i],.25f);
+                base=mul(base,.25f);
+            }
             // Save the unmodified sample for subtraction after projection.
             if(panel)lastResidual[i]=base;
         }
@@ -833,11 +894,12 @@ struct ExternalCloth {
         // and phase changes require a complete pass in mesh order.
         if(Cache&&continuous)proxy.reset();
         for(int pass=0;pass<(continuous?20:16);pass++){
-            if(!separate(true,.008f,visit(separation),bounds))break;
+            if(!separate(true,shortWrap?.003f:.008f,visit(separation),bounds))break;
             constrain(.48f,visit(strain));
         }
         for(int pass=0;pass<6;pass++)if(!constrain(.48f,visit(strain)))break;
         skirtLayers.bend.limitSpan(*this);
+        drape.supportBand(*this);
         // A different margin or strain limit requires a full first sweep.
         separation=strain=0;
         if(Cache&&continuous)proxy.reset();
@@ -968,6 +1030,7 @@ struct ExternalCloth {
                 auto u=cross(base,sub(posed[p],posed[a])),v=cross(sub(posed[q],posed[a]),base);
                 if(dot(u,v)<.55f*std::sqrt(dot(u,u)*dot(v,v)))continue;
                 if(checkFold)return true;
+                if(bend.shareSides(*this,e)){changed=true;continue;}
                 auto mean=mul(add(add(offset[p],offset[q]),add(offset[a],offset[b])),.25f);
                 for(auto i:{a,b,p,q})offset[i]=add(offset[i],mul(sub(mean,offset[i]),.42f));
                 changed=true;

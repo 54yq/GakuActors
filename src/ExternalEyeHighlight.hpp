@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -9,26 +10,29 @@ enum class Layer { None, Iris, Highlight };
 
 // All five SEKAI face sections can be named Face. Use the FBX material,
 // including the optional numeric variant and Blender's duplicate suffix.
+inline bool matches(std::string_view name,std::string_view key){
+    if(name.size()<key.size())return false;
+    for(size_t i=0;i<key.size();++i){
+        char c=name[i];
+        if(c>='A'&&c<='Z')c=char(c-'A'+'a');
+        if(c!=key[i])return false;
+    }
+    auto rest=name.substr(key.size());
+    for(char sep:{'_','.'})if(rest.starts_with(sep)){
+        rest.remove_prefix(1);
+        auto n=rest.find_first_not_of("0123456789");
+        if(n==0||rest.empty())return false;
+        rest=rest.substr(n==rest.npos?rest.size():n);
+    }
+    return rest.empty();
+}
+inline bool faceLine(std::string_view name){
+    return matches(name,"mtl_chr_eyebrow")||matches(name,"mtl_chr_eyelash");
+}
 inline Layer classify(std::string_view profile,std::string_view name){
     if(profile!="SEKAI")return Layer::None;
-    auto matches=[&](std::string_view key){
-        if(name.size()<key.size())return false;
-        for(size_t i=0;i<key.size();++i){
-            char c=name[i];
-            if(c>='A'&&c<='Z')c=char(c-'A'+'a');
-            if(c!=key[i])return false;
-        }
-        auto rest=name.substr(key.size());
-        for(char sep:{'_','.'})if(rest.starts_with(sep)){
-            rest.remove_prefix(1);
-            auto n=rest.find_first_not_of("0123456789");
-            if(n==0||rest.empty())return false;
-            rest=rest.substr(n==rest.npos?rest.size():n);
-        }
-        return rest.empty();
-    };
-    if(matches("mtl_chr_ehl"))return Layer::Highlight;
-    if(matches("mtl_chr_eye"))return Layer::Iris;
+    if(matches(name,"mtl_chr_ehl"))return Layer::Highlight;
+    if(matches(name,"mtl_chr_eye"))return Layer::Iris;
     return Layer::None;
 }
 
@@ -46,6 +50,19 @@ inline Route route(Layer layer,bool eye,bool highlight,bool cutout){
         // An opaque face fallback would hide the entire iris.
     }
     return {};
+}
+
+// Campus' eye-reflection variants sample the actor shadow even when the
+// renderer opts out. Use the lit end of the native ramp for the diffuse
+// eye sheet only. RGB is a multiplier and alpha controls shadow tint.
+inline constexpr std::array<unsigned char,4> litRamp{255,255,255,0};
+inline bool useLitRamp(std::string_view material,bool eyeSheet,Layer layer,bool receive){
+    return eyeSheet&&!receive&&layer!=Layer::Highlight&&
+           (material=="m_eye"||material=="m_ebs");
+}
+
+inline bool followFace(std::string_view profile,std::string_view material,bool eyeSheet,Layer layer,bool receive){
+    return profile=="SCSP"&&useLitRamp(material,eyeSheet,layer,receive);
 }
 
 // Same strict mask test as the downloader. Color32 (RGBA) and GDI+ (BGRA)

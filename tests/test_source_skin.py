@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'/'ExternalModel'))
-from live_hair import hair_slot, reflection_center, transform_offset
+from live_hair import hair_slot, reflection_center, reflection_meshes, transform_offset
 from source_skin import resolve_skin
 
 
@@ -58,6 +58,47 @@ class SourceSkin(unittest.TestCase):
         self.assertEqual(list(source_renderers(env)),env.objects)
         env.container['m_hair_04_001.prefab']=hair
         self.assertEqual(list(source_renderers(env)),[hair,other])
+
+    def test_accessory_hair_keeps_its_own_uv_mesh(self):
+        ns = SimpleNamespace
+
+        def pointer(file, key):
+            return ns(path_id=key, deref=lambda: ns(assets_file=file, path_id=key))
+
+        def renderer(owner, file, material):
+            skin = ns(m_Mesh=pointer(file, 1), m_Materials=[pointer(material, 7)])
+            return ns(assets_file=owner, type=ns(name='SkinnedMeshRenderer'), read=lambda: skin)
+
+        # The same name and even the same local ID can refer to separate geometry.
+        meshes = {(file, 1): ns(m_Name='backHair', m_SubMeshes=[0], source=file)
+                  for file in ('base', 'extension', 'pin', 'embedded')}
+        env = ns(container={'m_hair_01.prefab': ns(assetsfile='hair'),
+                            'm_acce_02.prefab': ns(assetsfile='accessory'),
+                            'm_hair_01.fbx': ns(assetsfile='model')},
+                 objects=[renderer('accessory', 'extension', 'ring'),
+                          renderer('hair', 'base', 'ring'),
+                          renderer('accessory', 'base', 'ring'),
+                          renderer('accessory', 'pin', 'ornament'),
+                          renderer('model', 'embedded', 'ring')])
+
+        def sections():
+            return [(slot, mesh.source, main) for slot, mesh, main in
+                    reflection_meshes(env, meshes, {('ring', 7)})]
+
+        self.assertEqual(sections(), [('backHair', 'base', True), ('backHair', 'extension', False)])
+        meshes['extension', 1].m_Name = 'Wisps'
+        self.assertEqual(sections()[-1], ('backHair', 'extension', False))
+        meshes['extension', 1].m_Name = 'sideHair'
+        self.assertEqual(sections()[-1], ('sideHair', 'extension', False))
+        env.objects.append(renderer('hair', 'pin', 'ring'))
+        with self.assertRaisesRegex(ValueError, 'single hairstyle'):
+            sections()
+
+    def test_reflection_without_prefabs_preserves_legacy_meshes(self):
+        env = SimpleNamespace(container={}, objects=[])
+        mesh = SimpleNamespace(m_Name='frontHair')
+        self.assertEqual(list(reflection_meshes(env, {('old', 1): mesh}, set())),
+                         [('frontHair', mesh, True)])
 
     def test_segmented_hair_slots(self):
         for name, slot in [('FrontHair', 'frontHair'), ('frontHair02', 'frontHair'),

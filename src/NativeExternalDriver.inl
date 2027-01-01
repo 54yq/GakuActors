@@ -18,6 +18,13 @@
             uint64_t reads{},changedBones{},tinyChanges{},hairStageNs{},skirtStageNs{};
             uint64_t panelSolveNs{},panelStageNs{}; // Batch work, separate from Unity-side panelNs.
         } costs;
+        struct FacePreview {
+            struct Map {void* texture{};void* pixels{};std::vector<unsigned char> mask;};
+            FaceTuning::Target target;
+            FaceTuning::Values initial,current;
+            std::vector<Map> maps;
+            uint64_t updates{};
+        } tuning;
         struct SourcePose {
             ExternalFrame timing;
             Scsp::Pivots pivots;
@@ -66,7 +73,12 @@
             RigMatrix bind{};
             bool hidden{},failed{},useEnabled{};
         } eyeVisibility;
-        struct Shading {void *source,*target;size_t group;bool cleared{};};
+        struct Shading {
+            void *source,*target;size_t group;bool cleared{};
+            ExternalVisibility::Offscreen offscreen{};
+        };
+        size_t suspendedSkins{};
+        uint64_t skinErrors{};
         struct BlockSource {void *source,*block;bool empty{};};
         std::vector<BlockSource> blockSources;
         const void *blockEmpty{},*hasBlock{};
@@ -116,6 +128,12 @@
         bool shadingFailed{};
         bool liveFace{};
         LipTransition lip;
+        struct DentalDrive {
+            void* renderer{};
+            int first{};
+            ScspTeeth::Weights last{};
+            bool failed{};
+        } teeth;
         bool probeLips{};
         std::chrono::steady_clock::time_point lipTime{};
         std::vector<std::vector<int>> lipRows;
@@ -157,14 +175,6 @@
                 size_t count{};
                 std::vector<Scsp::RimVertex> vertices;
             };
-            struct Face {
-                std::vector<void*> materials;
-                void *light{},*param{};
-                const void *read{},*write{};
-                Scsp::FaceLight::V last{};
-                uint64_t writes{};
-                bool failed{};
-            } face;
             std::vector<Part> parts;
             void* head{};
             const void *position{},*main{},*view{},*projection{};
@@ -283,37 +293,9 @@
             ++s.updates;
         }catch(...){s.failed=true;Trace("Live surface matrix update failed");}
     }
-    void TickScspFaceLight(ExternalDriver::Rim::Face& face,const RigMatrix& view,
-                           RigPoint eye,bool ortho,const RigMatrix& head,
-                           std::optional<Scsp::FaceLight::Globals>& globals){
-        if(face.materials.empty()||face.failed)return;
-        try{
-            auto key=handleTarget_(face.param);
-            if(!key)return;
-            if(!globals){
-                auto read=[&](void* name){
-                    if(!name)throw std::runtime_error("SCSP light key");
-                    void* args[]{name};
-                    auto box=Call(face.read,nullptr,args);
-                    if(!box)throw std::runtime_error("SCSP light vector");
-                    Scsp::FaceLight::V result{};
-                    std::memcpy(result.data(),unbox_(box),sizeof(result));
-                    for(auto x:result)if(!std::isfinite(x))throw std::runtime_error("SCSP light value");
-                    return result;
-                };
-                globals=Scsp::FaceLight::Globals{read(handleTarget_(face.light)),read(key)};
-            }
-            auto value=Scsp::FaceLight::sample(*globals,view,eye,ortho,head);
-            if(face.writes&&value==face.last)return;
-            void* args[]{key,value.data()};
-            for(auto h:face.materials)
-                if(auto mat=handleTarget_(h))Call(face.write,mat,args);
-            face.last=value;++face.writes;
-        }catch(...){face.failed=true;Trace("SCSP face lighting stopped");}
-    }
-    void TickScspRim(ExternalDriver& d,std::optional<Scsp::FaceLight::Globals>& globals){
+    void TickScspRim(ExternalDriver& d){
         auto& r=d.rim;
-        if(!r.main||r.failed||(r.parts.empty()&&r.face.materials.empty()))return;
+        if(!r.main||r.failed||r.parts.empty())return;
         try{
             auto camera=Call(r.main);if(!camera)return;
             const auto& pose=d.sourcePose;
@@ -333,7 +315,6 @@
             std::memcpy(m.data(),unbox_(projection),sizeof(m));
             float w=m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15];
             if(!(w>.001f))return;
-            if(sampled)TickScspFaceLight(r.face,cameraView,p,std::abs(m[15])>.5f,head,globals);
             // Project a 1.6 m reference height. Perspective and orthographic
             // cameras both include zoom in the vertical projection coefficient.
             int step=Scsp::rimStep(.8f*std::abs(m[5])/w);
@@ -386,6 +367,7 @@
 #endif
     void ForgetRig(int id){
         auto i=externalDrivers_.find(id);if(i==externalDrivers_.end())return;
+        if(i->second.suspendedSkins)SyncOffscreen(i->second,false);
 #ifdef GKMS_ACTORS_INTEGRATED
         VertexStream::remove(i->second.vertexStreams);
 #endif
@@ -410,6 +392,80 @@
         externalDrivers_.erase(i);
         if(externalDrivers_.empty())ReleaseLightList();
     }
+    uint64_t faceGeneration_{};
+    void UpdateFaceTuning(FaceTuning::Channel& channel,const std::vector<SceneActor>& actors,int scene){
+        using namespace FaceTuning;
+        std::vector<Edit> edits;
+        if(!channel.take(edits))return;
+        std::vector<Row> rows;
+        std::string message;
+        for(const auto& edit:edits){
+            auto it=externalDrivers_.find(edit.target.instance);
+            if(!scene||scene!=edit.target.scene||it==externalDrivers_.end()||
+               it->second.tuning.target!=edit.target||it->second.tuning.maps.empty()){
+                message="人物已变化，请重新选择";continue;
+            }
+            auto& d=it->second;
+            auto& live=d.tuning;
+            if(Busy()||Faulted()||!edit.values.valid()){
+                message="当前不可调整，请稍后再试";continue;
+            }
+            // Keep the original managed texture and its material bindings.
+            // Allocate a reusable Color32 buffer only for a face being edited.
+            auto upload=[&](FaceTuning::Values values){
+                for(auto& m:live.maps){
+                    auto texture=handleTarget_(m.texture);
+                    if(!texture)throw std::runtime_error("Face texture expired");
+                    if(!m.pixels){
+                        auto color=Class("UnityEngine","Color32");
+                        auto data=color?arrayNew_(color,m.mask.size()):nullptr;
+                        m.pixels=data?newHandle_(data,false):nullptr;
+                        if(!m.pixels)throw std::runtime_error("Face buffer unavailable");
+                        d.pins.push_back(m.pixels);
+                    }
+                    auto array=handleTarget_(m.pixels);
+                    if(!array||arrayLength_(array)!=m.mask.size())throw std::runtime_error("Face buffer expired");
+                    auto pixels=reinterpret_cast<FaceTuning::Texel*>(static_cast<char*>(array)+4*sizeof(void*));
+                    FaceTuning::render(values,m.mask,pixels);
+                    auto write=On(texture,"SetPixels32",1),apply=On(texture,"Apply",2);
+                    if(!write||!apply)throw std::runtime_error("Face texture API unavailable");
+                    void* args[]{array};Call(write,texture,args);
+                    bool mip=true,release=false;
+                    void* flags[]{&mip,&release};Call(apply,texture,flags);
+                }
+            };
+            if(edit.values!=live.current){
+                try{upload(edit.values);}
+                catch(...){
+                    try{upload(live.current);}catch(...){Trace("Face preview rollback unavailable");}
+                    message="面部贴图更新失败，请重新导入人物";continue;
+                }
+                live.current=edit.values;
+                auto& shade=d.report["sourceFaceShade"];
+                shade["base"]=live.current.base;
+                shade["strength"]=live.current.shade;
+                shade["previewUpdates"]=++live.updates;
+            }
+            message.clear();
+            if(edit.save){
+                try{
+                    FaceTuning::save(externalBundle.parent_path().parent_path(),live.current);
+                    message="已保存，之后导入的 SCSP 人物将使用这组参数";
+                }catch(...){message="预览已生效，保存失败。请检查 TranslatorFit.json 和目录写入权限";}
+            }
+        }
+        if(scene)for(auto& [id,d]:externalDrivers_){
+            auto& live=d.tuning;
+            if(live.maps.empty()||live.target.scene!=scene)continue;
+            auto actor=std::find_if(actors.begin(),actors.end(),[&](const auto& a){
+                return a.instance==id&&a.scene==scene;
+            });
+            auto name=actor==actors.end()?d.report.value("externalId",""):actor->name;
+            if(name.find(std::to_string(id))==std::string::npos)name+="  ("+std::to_string(id)+")";
+            rows.push_back({live.target,std::move(name),live.initial,live.current});
+        }
+        channel.publish(std::move(rows),edits,std::move(message));
+    }
     Json ExternalStatus(){
         auto rows=Json::array();
         for(auto& [id,d]:externalDrivers_){
@@ -419,7 +475,8 @@
                 {"draws",g->draws.load()},{"copies",g->copies.load()},{"bytes",g->bytes.load()}};
 #endif
             row["visibility"]={{"asleep",d.visibility.asleep},{"skips",d.visibility.skips},
-                {"wakes",d.visibility.wakes},{"draws",d.shading.size()}};
+                {"wakes",d.visibility.wakes},{"draws",d.shading.size()},
+                {"suspendedSkins",d.suspendedSkins},{"skinErrors",d.skinErrors}};
             row["motionHold"]={{"active",d.hold.pose.held},{"reused",d.hold.pose.reused},
                 {"captures",d.hold.pose.captures},{"controls",d.hold.controls.size()},
                 {"bones",d.hold.bones.size()},{"draws",d.hold.draws.size()},{"failed",d.hold.failed}};
@@ -427,6 +484,7 @@
                 const auto& p=d.pmx;
                 row["pmxBdefParts"]=p.streams.size();
                 row["pmxStage"]={{"native",p.carriers.size()},{"proxies",p.proxies.size()},{"eyes",p.eyes.size()},
+                    {"gripReady",p.stage.grip.available()},{"gripWeights",p.grip},{"wristErrorMm",p.wristErrorMm},
                     {"modelScale",p.stage.displayScale},{"bodyScale",p.inherited},{"displayScale",p.applied},
                     {"swingHairBones",p.hair.size()},{"swingHairSamples",p.hairSamples},
                     {"swingHairPeakMm",p.hairPeakMm},{"swingHairDeltaMm",p.hairDeltaMm},
@@ -449,11 +507,6 @@
                 row["poseTiming"]={{"frame",t.frame},{"renders",t.renders},{"fallbacks",t.fallbacks},
                     {"earlyPairs",t.earlyPairs},{"earlyRepeats",t.earlyRepeats},{"renderPairs",t.renderPairs},
                     {"renderRepeats",t.renderRepeats},{"advancedLate",t.advancedLate},{"changedAfterTick",t.changedAfterTick}};
-            }
-            if(!d.rim.face.materials.empty()){
-                auto& light=d.rim.face;
-                row["sourceFaceLighting"]={{"parts",light.materials.size()},{"param",light.last},
-                    {"writes",light.writes},{"active",d.rim.main&&!d.rim.failed&&!light.failed}};
             }
             if(!d.rim.parts.empty())row["sourceRimDriver"]={{"parts",d.rim.parts.size()},
                 {"step",d.rim.step},{"writes",d.rim.writes},{"active",d.rim.main&&!d.rim.failed}};
@@ -536,6 +589,10 @@
                 }
                 if(count)row["dynamicSkirt"]["hem"]={{"samples",count},{"restMm",rest*1000/count},
                     {"posedMm",posed*1000/count},{"finalMm",finalDrop*1000/count}};
+            }
+            if(d.teeth.renderer){
+                row["teethWeights"]=d.teeth.last;
+                row["teethError"]=d.teeth.failed;
             }
             if(d.lip.initialized){
                 row["lipMotion"]={{"target",d.lip.before},{"applied",d.lip.after},{"spanMs",d.lip.spanMs},{"emptyHolds",d.lip.emptyHolds}};
@@ -841,6 +898,25 @@
     };
     const void *externalForceOff_{},*externalEnabled_{};
     bool externalVisibilityChecked_{};
+    void SyncOffscreen(ExternalDriver& d,bool sleep){
+        d.suspendedSkins=0;
+        for(auto& draw:d.shading){
+            try{
+                if(auto r=handleTarget_(draw.target)){
+                    auto set=On(r,"set_updateWhenOffscreen",1);
+                    if(set)draw.offscreen.sync(sleep,[&]{
+                        auto get=On(r,"get_updateWhenOffscreen");
+                        auto value=get?Call(get,r):nullptr;
+                        return value&&*static_cast<bool*>(unbox_(value));
+                    },[&](bool on){
+                        void* args[]{&on};
+                        Call(set,r,args);
+                    });
+                }
+            }catch(...){++d.skinErrors;}
+            d.suspendedSkins+=draw.offscreen.changed;
+        }
+    }
     bool SkipHiddenSurface(ExternalDriver& d){
         using Draw=ExternalVisibility::Draw;
         if(!externalVisibilityChecked_){
@@ -871,12 +947,14 @@
                 return *static_cast<bool*>(unbox_(force))?Draw::Forced:Draw::Unmasked;
             }catch(...){return Draw::Unknown;}
         });
+        if(skip!=sleeping||(!skip&&d.suspendedSkins))SyncOffscreen(d,skip);
         if(skip&&!sleeping){
             // Restore any held Motion palette. Do not stop the live animator.
             HoldExternal(d.hold,nullptr,{});
         }else if(!skip&&sleeping){
             // The next visible pose may be a different song or a seek.
             d.cloth.resetHistory();
+            d.strands.resetHistory();
             d.lip.initialized=false;d.lip.hadChannels=false;
         }
         return skip;
@@ -961,7 +1039,7 @@
             }else if(!pose.links.empty()&&!pose.timing.begin(*frameId,render))continue;
             ++d.costs.frames;
             ContactTimer total{d.costs.totalNs};
-            auto grip=SampleGrip(d.grip,discovery,constraints);
+            auto grip=SampleGrip(d.grip,discovery,constraints,stage&&pmx.stage.grip.available());
             auto& item=independent?pending[order.entries[n].ordinal]:pending.emplace_back();
             item.driver=&d;item.grip=grip;
             if(!d.hold.controls.empty()){
@@ -973,7 +1051,7 @@
                 }
             }
             if(stage){
-                TickPmxStage(pmx,frameId.value_or(-1));
+                TickPmxStage(pmx,frameId.value_or(-1),grip.value_or(GripChannels::Mix{}),&d.grip);
                 if(pmx.failed){pending.pop_back();continue;}
             }else TickSourcePose(d.sourcePose,frameId.value_or(-1),grip.value_or(GripChannels::Mix{}));
             if(!d.tensile.used.empty()){
@@ -1002,7 +1080,6 @@
         for(auto& p:pending)if(!p.early&&p.panel.solver)batch.add(p.panel);
         uint64_t wall=0;
         if(!batch.tasks.empty()){ContactTimer wait{wall};batch.solve();}
-        std::optional<Scsp::FaceLight::Globals> faceGlobals;
         for(auto& item:pending){
             if(!item.driver)continue;
             auto& d=*item.driver;
@@ -1022,7 +1099,7 @@
             TickEyeVisibility(d);
             TickHair(d.hair);
             TickSurface(d.surface);
-            TickScspRim(d,faceGlobals);
+            TickScspRim(d);
             if(!d.tintFailed&&!d.tints.empty())try{
                 auto key=handleTarget_(d.tintKey);
                 if(!key)throw std::runtime_error("Released tint key");
@@ -1212,6 +1289,21 @@
                     void* args[]{&l.target,&v};Call(d.write,renderer,args);
                     l.last=v;d.writes++;
                 }
+                // Use the final, smoothed visemes, never the raw carrier weights.
+                if(d.teeth.renderer&&!d.teeth.failed)try{
+                    const auto weights=ScspTeeth::weights(d.current);
+                    for(int k=0;k<ScspTeeth::Count;++k){
+                        float value=weights[k];
+                        if(std::abs(value-d.teeth.last[k])<.001f&&value!=0.f)continue;
+                        if(value==d.teeth.last[k])continue;
+                        auto renderer=handleTarget_(d.teeth.renderer);
+                        if(!renderer)break;
+                        int index=d.teeth.first+k;
+                        void* args[]{&index,&value};
+                        Call(d.write,renderer,args);
+                        d.teeth.last[k]=value;
+                    }
+                }catch(...){d.teeth.failed=true;Trace("External teeth adjustment unavailable");}
                 for(auto& b:d.brows)if(!b.failed)try{
                     float weight=b.mix.update(d.current)*(100.f/SurfaceFit::BrowMix::range);
                     if(weight==b.last)continue;

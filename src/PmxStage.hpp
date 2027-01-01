@@ -2,6 +2,7 @@
 #include "ExternalPmx.hpp"
 #include "ExternalCloth.hpp"
 #include "PmxBdef.hpp"
+#include "PmxGrip.hpp"
 #include "ExternalProportion.hpp"
 #include <functional>
 
@@ -23,6 +24,7 @@ struct Stage {
     enum class Input { Source, Native };
     std::vector<M> nativeRest;
     float displayScale=1;
+    Grip grip;
     int torso=-1;
     // Transfer only simulated sleeve chains to native sleeve bones. The
     // driven arm is established by ancestry, never by a spatial guess at
@@ -84,6 +86,7 @@ struct Stage {
         return C::compose(r,b);
     }
     void calibrate(const std::map<std::string,int>& keys){
+        grip.prepare(keys,joint,parents);
         nativeRest.assign(native.size(),eye);
         displayScale=1;
         auto real=[&](const char* key){
@@ -154,9 +157,26 @@ struct Stage {
             }
         }
     }
-    std::vector<M> evaluate(const std::vector<M>& carrier,Input input=Input::Source)const{
+    std::vector<M> evaluate(const std::vector<M>& carrier,Input input=Input::Source,
+                            std::array<float,2> weights={},const M* handle=nullptr)const{
         if(carrier.size()!=native.size())throw std::runtime_error("PMX carrier changed");
         std::vector<M> skin(pivots.size()),local(pivots.size());
+        evaluatePose(carrier,input,skin,local,{});
+        if(input==Input::Native&&(weights[0]>0||weights[1]>0)){
+            auto correction=grip.solve(skin,carrier,pivots,carrierPivots,displayScale,weights);
+            if(!correction.empty())evaluatePose(carrier,input,skin,local,correction);
+            if(handle&&!correction.empty())for(int i=0;i<4;++i){
+                if(!grip.contact(correction,skin,pivots,*handle,weights,i==0)){
+                    if(i==0)continue;
+                    break;
+                }
+                evaluatePose(carrier,input,skin,local,correction);
+            }
+        }
+        return skin;
+    }
+    void evaluatePose(const std::vector<M>& carrier,Input input,std::vector<M>& skin,
+                      std::vector<M>& local,const std::vector<M>& correction)const{
         for(auto i:order){
             int p=parents[i];
             const M& parent=p<0?eye:skin[p];
@@ -170,6 +190,7 @@ struct Stage {
                 // Keep the carrier unmodified for secondary displacement below.
                 if(input==Input::Native&&!nativeRest.empty()&&nativeRest[i]!=eye)
                     r=C::compose(r,nativeRest[i]);
+                if(!correction.empty()&&correction[i]!=eye)r=C::compose(correction[i],r);
                 local[i]=relative(pr,r);
                 if(i==hips){
                     shift=C::sub(C::point(carrier[i],carrierPivots[i]),carrierPivots[i]);
@@ -193,7 +214,6 @@ struct Stage {
             std::copy(t.begin(),t.end(),r.begin()+12);
             skin[i]=r;
         }
-        return skin;
     }
     RigPlan bind(ExternalRig& rig,const TargetRig& target,const NativeSkirtSkin* skirt,
                  const SourceTables& tab,const DisplayRest& rest){
@@ -367,6 +387,7 @@ struct Stage {
         }
         calibrate(keys);
         rest.restore(rig);
+        grip.capture(rig,pivots,displayScale);
         plan.panels.clear();
         for(auto [i,j]:panels)plan.panels.emplace(rig.parts[i].vertices[j]);
         std::vector<unsigned char> state(pivots.size());

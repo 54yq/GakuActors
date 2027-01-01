@@ -8,6 +8,22 @@ namespace GakuActors {
 // Only an explicit mask on every draw, with a disabled renderer as evidence
 // of the cast handoff, can suspend the private mesh work.
 struct ExternalVisibility {
+    // Only for renderers created by the external mesh builder. A disabled
+    // actor can still have explicit offscreen skinning enabled. Keep the
+    // original flag of each renderer and never touch the shared animator.
+    struct Offscreen {
+        bool changed{};
+        template<class Read,class Write>
+        void sync(bool sleep,Read read,Write write){
+            if(sleep==changed)return;
+            if(sleep&&!read())return;
+            // Keep ownership until a successful restore, even if the
+            // managed call fails after changing the renderer.
+            changed=true;
+            write(!sleep);
+            changed=sleep;
+        }
+    };
     enum class Draw { Unknown, Unmasked, Forced, Disabled };
     bool asleep{};
     uint64_t skips{},wakes{};

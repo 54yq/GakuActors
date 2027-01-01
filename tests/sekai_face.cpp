@@ -1,10 +1,43 @@
 #include "ExternalSekaiFace.hpp"
+#include "ExternalSekaiCuff.hpp"
 #include <cassert>
 #include <limits>
 using namespace GakuActors;
 using namespace GakuActors::SekaiFace;
 using Values=std::map<std::string,float>;
 static void near(float a,float b){assert(std::abs(a-b)<.0001f);}
+static void testLipWinding(){
+    ExternalRig rig;
+    rig.profile="SEKAI";
+    auto& p=rig.parts.emplace_back();
+    p.meshName="Face";
+    // Expanded FBX corners. The middle triangle faces into the mouth
+    // and runs along both of its visible neighbours' directed edges.
+    RigPoint a{0,0,.07f},b{0,.002f,.07f},c{.002f,0,.07f};
+    p.vertices={a,b,{-.002f,0,.07f},a,b,c,b,c,{.002f,.002f,.07f}};
+    p.triangles={0,1,2,3,4,5,6,7,8};
+    for(auto v:p.vertices)p.uv.push_back({v[0],v[1]});
+    p.normals.assign(9,{0,0,1});
+    p.morphs.push_back({"BS_mouth.mouth_a",std::vector<RigPoint>(9,{0,-.005f,0})});
+    auto unchanged=[&](ExternalRig trial){
+        const auto before=trial.parts[0].triangles;
+        assert(!repairLipWinding(trial)&&trial.parts[0].triangles==before);
+    };
+    for(auto profile:{"SCSP","PMX","UMA","CGSS","MLTD"}){
+        auto other=rig;other.profile=profile;unchanged(other);
+    }
+    auto eye=rig;eye.parts[0].authoredName="mtl_chr_eye_00";unchanged(eye);
+    auto drift=rig;drift.parts[0].morphs[0].delta[3][1]=-.00001f;unchanged(drift);
+    auto seam=rig;seam.parts[0].uv[7][0]+=.1f;unchanged(seam);
+    auto one=rig;one.parts[0].triangles.resize(6);unchanged(one);
+    auto empty=rig;empty.parts[0].morphs.clear();unchanged(empty);
+    auto before=p;
+    assert(repairLipWinding(rig)==1);
+    assert((p.triangles==std::vector<int>{0,1,2,3,5,4,6,7,8}));
+    assert(p.vertices==before.vertices&&p.normals==before.normals&&p.uv==before.uv);
+    assert(p.morphs[0].delta==before.morphs[0].delta);
+    unchanged(rig);
+}
 static ExternalRig sample(){
     ExternalRig rig;
     rig.profile="SEKAI";
@@ -93,7 +126,99 @@ static void testClosedTracks(){
     near(lip.after,0);
     assert(lip.emptyHolds==0);
 }
+static void testSekaiSurface(){
+    ExternalRig rig;rig.profile="SEKAI";rig.parts.resize(2);
+    auto& p=rig.parts[0];p.meshName="Face";
+    auto& iris=rig.parts[1];iris.authoredName="mtl_chr_eye_00";
+    iris.vertices={{.04f,1.36f,.061f},{-.04f,1.36f,.061f}};
+    p.vertices={{0,1.3f,.075f},{-.04f,1.36f,.064f},{.04f,1.36f,.064f},
+                {0,1.3f,.075f},{-.01f,1.301f,.063f},{.01f,1.301f,.063f}};
+    p.triangles={0,1,2,3,4,5};
+    p.uv.resize(6);p.uv[3]={.9f,.5f};
+    for(int side:{-1,1}){
+        // The FBX reader emits a separate corner for every triangle.
+        auto ring=[&](int j){
+            float angle=.78539816f*(j%8);
+            return RigPoint{.04f*side+.02f*std::cos(angle),1.36f+.012f*std::sin(angle),.056f};
+        };
+        for(int j=0;j<8;j++){
+            int base=int(p.vertices.size());
+            p.vertices.push_back({.04f*side,1.36f,.053f});
+            p.vertices.push_back(ring(j));p.vertices.push_back(ring(j+1));
+            p.triangles.insert(p.triangles.end(),{base,base+1,base+2});
+        }
+    }
+    p.uv.resize(p.vertices.size());
+    p.normals.resize(p.vertices.size(),{0,0,1});
+    p.normals[0]=p.normals[3]={0,0,-1};
+    auto& open=p.morphs.emplace_back();
+    open.name="mouth_024";open.delta.resize(p.vertices.size());
+    open.delta[0]=open.delta[3]={0,-.004f,0};
+    auto source=rig;
+    SekaiFace::SurfaceFit fit;
+    fit.fit(rig);
+    assert(fit.lipNormals==1&&fit.lipFaces==1&&fit.whites==2);
+    assert(p.normals[0][2]>.9f&&p.normals[3][2]==-1);
+    assert(p.triangles[1]==2&&p.triangles[4]==4);
+    assert(p.morphs[0].delta==source.parts[0].morphs[0].delta&&p.uv==source.parts[0].uv);
+    assert(p.vertices[6][2]<source.parts[0].vertices[6][2]&&iris.vertices==source.parts[1].vertices);
+    for(auto profile:{"SCSP","PMX","CGSS","MLTD","UMA"}){
+        auto other=source;other.profile=profile;
+        SekaiFace::SurfaceFit{}.fit(other);
+        assert(other.parts[0].vertices==source.parts[0].vertices&&other.parts[0].normals==source.parts[0].normals);
+    }
+    auto single=source;single.parts[1].vertices.pop_back();
+    SekaiFace::SurfaceFit{}.fit(single);
+    assert(single.parts[0].vertices==source.parts[0].vertices);
+
+    ExternalPart neck=source.parts[0];neck.skin.resize(neck.vertices.size());
+    for(auto& w:neck.skin)w.weight[0]=1;
+    neck.skin[2].index[0]=1;
+    RigPlan plan;plan.targets={"Neck","Spine2"};
+    std::map<int,RigPoint> rim{{0,{0,-1,0}},{1,{0,0,1}}};
+    std::vector<unsigned char> samples(neck.vertices.size());
+    assert(extendNeck(neck,plan,rim,samples)==2);
+    assert(samples[0]&&samples[1]&&!samples[2]&&!samples[3]);
+    std::vector<float> shade(samples.size());
+    std::vector<std::array<unsigned char,4>> colors(samples.size(),{0,0,0,63});
+    SekaiFace::SurfaceFit::seal(rim,samples,shade,colors);
+    assert(shade[0]==1&&shade[1]==0&&colors[0][3]==15&&colors[3][3]==63);
+}
+static void testSekaiCuff(){
+    ExternalRig rig;rig.profile="SEKAI";
+    auto& p=rig.parts.emplace_back();p.meshName="Body";
+    RigPlan plan;plan.targets={"RightForeArm","RightHand","RightHandThumb3","RightHandIndex1"};
+    std::map<std::string,RigPoint> pivots{
+        {"RightHand",{.5f,1.f,0}},{"RightHandIndex1",{.57f,1.f,0}},
+        {"RightHandThumb2",{.54f,.97f,.01f}},{"RightHandThumb3",{.56f,.96f,.02f}}};
+    for(int side=0;side<2;side++){
+        int offset=int(p.vertices.size());
+        for(int i=0;i<12;i++){
+            p.vertices.push_back({.49f+.007f*i,.98f+.002f*(i%2),.02f});
+            p.uv.push_back({.04f*i,float(side)});
+            RigWeight w{};w.index[0]=i<3?0:i<9?1:2;w.weight[0]=1;
+            if(!i){w.index[1]=1;w.weight[0]=.6f;w.weight[1]=.4f;}
+            p.skin.push_back(w);
+            if(i>1)p.triangles.insert(p.triangles.end(),{offset,offset+i-1,offset+i});
+        }
+    }
+    auto other=rig;other.profile="SCSP";
+    assert(SekaiCuff::fit(other,plan,pivots)==0);
+    other=rig;other.parts[0].skin[3].index[0]=3;
+    assert(SekaiCuff::fit(other,plan,pivots)==0);
+    assert(SekaiCuff::fit(rig,plan,pivots)==24);
+    assert(p.vertices[0][1]<.98f&&p.vertices[11][1]<.982f);
+    for(int i=0;i<12;i++){
+        assert(p.vertices[i]==p.vertices[i+12]);
+        const auto& w=p.skin[i];
+        near(w.weight[0]+w.weight[1],1);
+        assert(w.weight[0]>=w.weight[1]);
+    }
+}
 int main(){
+    testSekaiCuff();
+    testSekaiSurface();
+    testLipWinding();
     testClosedTracks();
     for(auto name:{"UMA","CGSS","SCSP","MLTD","PMX","Humanoid"}){
         auto rig=sample();rig.profile=name;

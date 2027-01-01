@@ -9,6 +9,30 @@ namespace GakuActors {
 // Only the skin influences of the installed costume are cached. The actual
 // transform references, bind poses and animation jobs belong to this actor.
 struct NativeSkirtSkin {
+    struct SourceCorner { RigPoint point; RigWeight skin; };
+    // Material splits can differ by a float rounding step. Thigh clearance
+    // can round those points together after native weight smoothing. Only
+    // share a driver when source influences agree and final positions match.
+    static void keepSeams(ExternalRig& rig,const std::vector<std::pair<size_t,size_t>>& panels,
+                          const std::vector<SourceCorner>& source){
+        if(source.empty())return;
+        std::map<RigPoint,size_t> first;
+        for(size_t k=0;k<panels.size();++k){
+            auto [i,j]=panels[k];
+            auto [it,added]=first.emplace(rig.parts[i].vertices[j],k);
+            if(added)continue;
+            auto [a,b]=panels[it->second];
+            if(a==i)continue;
+            auto& x=source[it->second];auto& y=source[k];
+            bool same=true;
+            for(int d=0;d<3;++d)if(std::abs(x.point[d]-y.point[d])>1.e-7f)same=false;
+            for(int d=0;d<4&&same;++d){
+                if(x.skin.weight[d]!=y.skin.weight[d])same=false;
+                else if(x.skin.weight[d]>0&&rig.bones[x.skin.index[d]]!=rig.bones[y.skin.index[d]])same=false;
+            }
+            if(same)rig.parts[i].skin[j]=rig.parts[a].skin[b];
+        }
+    }
     struct Sample {RigPoint p;float weights[4];uint16_t ids[4];};
     static_assert(sizeof(Sample)==36);
     std::string source;
@@ -137,8 +161,11 @@ struct NativeSkirtSkin {
         std::map<RigPoint,RigWeight> lining;
     };
     static void clearThighs(ExternalRig& rig,const std::vector<std::pair<size_t,size_t>>& panels,
-                            RigPoint left,RigPoint right,const Cuffs& cuffs={}){
+                            RigPoint left,RigPoint right,const Cuffs& cuffs={},bool coupled=false){
         float unit=std::abs(left[0]-right[0])*.5f;
+        // Independent SCSP panels use posed contacts. Sewn cuffs still
+        // need their skin weights, and coupled ornaments keep their fit.
+        if(rig.profile=="SCSP"&&!coupled&&cuffs.anchors.empty())return;
         if(unit<.025f||unit>.2f)return;
         auto fade=[](float x){x=std::clamp(x,0.f,1.f);return x*x*(3.f-2.f*x);};
         for(auto [i,j]:panels){

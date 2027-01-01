@@ -619,17 +619,21 @@ component Tag inherits Rectangle {
 }
 
 component HeadingSlider inherits Rectangle {
+    in property <float> minimum: -180;
+    in property <float> maximum: 180;
+    in property <float> interval: 0.1;
+    in property <string> description: "人物朝向";
     in-out property <float> value;
     in property <bool> enabled;
     callback changed();
     height: 22px;
-    property <float> portion: Math.clamp((root.value + 180) / 360, 0, 1);
+    property <float> portion: Math.clamp((root.value - root.minimum) / (root.maximum - root.minimum), 0, 1);
     Rectangle { x: 6px; y: 9px; width: parent.width - 12px; height: 4px; border-radius: 2px; background: ActorsTheme.line; }
     Rectangle { x: 6px; y: 9px; width: (parent.width - 12px) * root.portion; height: 4px; border-radius: 2px; background: root.enabled ? ActorsTheme.accent : ActorsTheme.muted; }
     Rectangle { x: (parent.width - 12px) * root.portion; y: 4px; width: 14px; height: 14px; border-radius: 7px;
         background: root.enabled ? ActorsTheme.primary-cta : ActorsTheme.muted;
         border-width: 2px; border-color: root.enabled ? ActorsTheme.accent : ActorsTheme.line; }
-    native := Slider { x: 0px; y: 0px; width: parent.width; height: parent.height; opacity: 0.001; minimum: -180; maximum: 180; step: 0.1; value <=> root.value; enabled: root.enabled; accessible-label: "人物朝向"; changed => { root.changed(); } }
+    native := Slider { x: 0px; y: 0px; width: parent.width; height: parent.height; opacity: 0.001; minimum: root.minimum; maximum: root.maximum; step: root.interval; value <=> root.value; enabled: root.enabled; accessible-label: root.description; changed => { root.changed(); } }
 }
 
 component Picture inherits Rectangle {
@@ -822,6 +826,12 @@ export component Manager inherits Window {
     in-out property <bool> scene-dock-open: false;
     in-out property <bool> tools-menu: false;
     in property <string> actor-selection;
+    in property <bool> face-tuning-ready;
+    in property <bool> face-enabled;
+    in property <string> face-message;
+    in-out property <float> face-base;
+    in-out property <float> face-strength;
+    property <bool> face-open: true;
     in property <string> actor-number;
     in property <int> library-running;
     property <bool> show-path;
@@ -955,6 +965,9 @@ export component Manager inherits Window {
     in-out property <[string]> mix-donors;
     in-out property <[string]> mix-bodies;
     in-out property <[string]> mix-saved;
+    in-out property <[string]> saved-actors;
+    in-out property <string> saved-keys;
+    in-out property <int> saved-actor;
     in-out property <int> mix-base;
     in-out property <int> mix-head;
     in-out property <int> mix-donor;
@@ -1822,6 +1835,43 @@ export component Manager inherits Window {
                                                         overflow: elide;
                                                     }
                                                 }
+                                                if root.face-tuning-ready: VerticalLayout { spacing: 4px;
+                                                    Divider {}
+                                                    HorizontalLayout { spacing: 5px; height: 23px;
+                                                        Caption { text: "面部受光"; font-size: 13px; vertical-alignment: center; }
+                                                        PillBadge { text: "SCSP"; accent: true; cross-axis-self-alignment: center; }
+                                                        Rectangle { horizontal-stretch: 1; }
+                                                        Button { height: 23px; preferred-width: 66px; quiet: true;
+                                                            text: root.face-open ? "收起" : "展开";
+                                                            clicked => { root.face-open = !root.face-open; } }
+                                                    }
+                                                    if root.face-open: VerticalLayout { spacing: 4px;
+                                                        HorizontalLayout { spacing: 4px;
+                                                            Button { text: "深影 128"; horizontal-stretch: 1; height: 24px; primary: root.face-base == 128; enabled: root.face-enabled; clicked => { root.action("face", "128"); } }
+                                                            Button { text: "均衡 160"; horizontal-stretch: 1; height: 24px; primary: root.face-base == 160; enabled: root.face-enabled; clicked => { root.action("face", "160"); } }
+                                                        }
+                                                        HorizontalLayout { spacing: 4px;
+                                                            Button { text: "柔和 188"; horizontal-stretch: 1; height: 24px; primary: root.face-base == 188; enabled: root.face-enabled; clicked => { root.action("face", "188"); } }
+                                                            Button { text: "浅影 205"; horizontal-stretch: 1; height: 24px; primary: root.face-base == 205; enabled: root.face-enabled; clicked => { root.action("face", "205"); } }
+                                                        }
+                                                        HorizontalLayout { spacing: 4px; height: 22px;
+                                                            Text { text: "明暗 " + Math.round(root.face-base); width: 63px; color: ActorsTheme.text; font-size: 12px; vertical-alignment: center; }
+                                                            Button { text: "-1"; preferred-width: 32px; height: 22px; enabled: root.face-enabled && root.face-base > 0; clicked => { root.action("face", "-"); } }
+                                                            HeadingSlider { value <=> root.face-base; minimum: 0; maximum: 255; interval: 1; description: "脸部明暗"; horizontal-stretch: 1; enabled: root.face-enabled; changed => { root.action("face", "preview"); } }
+                                                            Button { text: "+1"; preferred-width: 34px; height: 22px; enabled: root.face-enabled && root.face-base < 255; clicked => { root.action("face", "+"); } }
+                                                        }
+                                                        HorizontalLayout { spacing: 4px; height: 22px;
+                                                            Text { text: "遮罩 " + Math.round(root.face-strength) + "%"; width: 72px; color: ActorsTheme.text; font-size: 12px; vertical-alignment: center; }
+                                                            HeadingSlider { value <=> root.face-strength; minimum: 0; maximum: 100; interval: 1; description: "脸部遮罩强度"; horizontal-stretch: 1; enabled: root.face-enabled; changed => { root.action("face", "preview"); } }
+                                                        }
+                                                        HorizontalLayout { spacing: 4px;
+                                                            Button { text: "恢复导入值"; height: 26px; horizontal-stretch: 1; enabled: root.face-enabled; clicked => { root.action("face", "reset"); } }
+                                                            Button { text: "保存为 SCSP 默认值"; height: 26px; horizontal-stretch: 1; tonal: true; enabled: root.face-enabled; clicked => { root.action("face", "save"); } }
+                                                        }
+                                                        Text { text: root.face-message != "" ? root.face-message : "仅预览所选人物。保存后用于以后导入。"; color: ActorsTheme.muted; font-size: 11px; wrap: word-wrap; }
+                                                    }
+                                                    Divider {}
+                                                }
                                                 // 3D Position Scrubbers
                                                 HorizontalLayout { spacing: 6px;
                                                     Text { text: "位置坐标（左右拖动数值微调）"; color: ActorsTheme.muted; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
@@ -2403,7 +2453,7 @@ export component Manager inherits Window {
                                     text: "我的预设";
                                     active: root.closet-tab == 2;
                                     badge: Math.max(0, root.mix-saved.length - 1);
-                                    clicked => { root.closet-tab = 2; root.delete-index = 0; root.mix-status = ""; }
+                                    clicked => { root.closet-tab = 2; root.mix-status = ""; root.action("mix-show-all", ""); }
                                 }
                             }
                             Rectangle { horizontal-stretch: 1; min-width: 0px; }
@@ -2423,7 +2473,9 @@ export component Manager inherits Window {
                                 content-width: Math.max(1px, self.visible-width - 8px);
                                 VerticalLayout { spacing: 9px; alignment: start; padding-right: 4px;
                                     // Whole-model FBX View
-                                    if root.mix-full: VerticalLayout { spacing: 10px;
+                                    if root.mix-full: Button { height: 32px; text: root.closet-tab == 2 ? "返回整模预览" : "我的预设";
+                            clicked => { root.closet-tab = root.closet-tab == 2 ? 0 : 2; root.action("mix-show-all", ""); } }
+                        if root.mix-full && root.closet-tab != 2: VerticalLayout { spacing: 10px;
                                         Rectangle {
                                             border-radius: 10px; background: #181b22; border-width: 1px; border-color: #2a303d;
                                             VerticalLayout { padding: 12px; spacing: 7px;
@@ -2632,17 +2684,20 @@ export component Manager inherits Window {
                                     }
 
                                     // Tab 2: 已保存预设
-                                    if !root.mix-full && root.closet-tab == 2: Rectangle {
+                                    if root.closet-tab == 2: Rectangle {
                                         border-radius: 10px; background: #181b22; border-width: 1px; border-color: #2a303d;
                                         VerticalLayout { padding: 11px; spacing: 8px;
                                             HorizontalLayout { height: 20px; spacing: 6px;
                                                 Text { text: "已保存预设"; color: ActorsTheme.text; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                                                 Note { text: "共 " + Math.max(0, root.mix-saved.length - 1) + " 项"; font-size: 11px; vertical-alignment: center; }
                                             }
-                                            Note { text: root.mix-saved.length > 1 ? "仅显示当前基底的已保存预设，点击即可恢复穿搭。" : "当前基底还没有已保存预设，可在搭配完成后点右下角「保存为预设」。"; font-size: 11px; }
+                                            ClosetPicker { height: 34px; boundary: root.height; model: root.saved-actors;
+                                                current-index <=> root.saved-actor; enabled: root.saved-actors.length > 1;
+                                                selected => { root.action("mix-filter", ""); } }
+                                            Note { text: root.fitting-parts ? "正在读取服装和配件，完成后即可恢复。" : root.mix-saved.length > 1 ? "点击预设可切换角色并恢复整套搭配。" : "暂无预设，搭配完成后可点「保存为预设」。"; font-size: 11px; }
                                             for name[i] in root.mix-saved: VerticalLayout {
                                                 if i > 0: HorizontalLayout { height: 34px; spacing: 6px;
-                                                    Button { height: 34px; text: name; horizontal-stretch: 1; preferred-width: 0px; tonal: root.mix-saved-index == i;
+                                                    Button { height: 34px; text: name; horizontal-stretch: 1; preferred-width: 0px; tonal: root.mix-saved-index == i; enabled: !root.fitting-parts;
                                                         clicked => { root.mix-saved-index = i; root.action("mix-restore", ""); } }
                                                     Button { height: 34px; text: "删除"; quiet: true; danger: true;
                                                         clicked => { root.delete-index = i; } }

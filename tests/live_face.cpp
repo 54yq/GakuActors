@@ -1,4 +1,5 @@
 #include "ExternalLiveFace.hpp"
+#include "ExternalScspTeeth.hpp"
 #include <cassert>
 
 using namespace GakuActors;
@@ -102,7 +103,57 @@ static void scspJawInk(){
     edited=ink;edited.morphs.push_back({"u",{{0,-.001f,0},{}}});check("SCSP",face,edited,false,true);
 }
 
+static void scspTeeth(){
+    using namespace ScspTeeth;
+    ExternalRig rig;
+    rig.profile="SCSP";
+    auto jaw=vowelMesh("teeth",0);
+    jaw.vertices={{0,.98f,.044f},{0,1.02f,.044f},{0,.98f,.044f},{0,1.02f,.044f}};
+    for(auto& m:jaw.morphs)m.delta.resize(4);
+    jaw.morphs[1].delta={{.018f,.019f,.027f},{.018f,-.019f,.027f},
+                         {-.018f,.019f,.027f},{-.018f,-.019f,.017f}};
+    rig.parts={vowelMesh("face",.018f),jaw};
+    bool source=false;
+    RefineLiveFace(rig,&source);
+    LipTransition lip;
+    LipTransition::Markers anchors;
+    assert(source&&lip.fit(rig,false,&anchors));
+    auto& teeth=rig.parts.back();
+    Fit fit;
+    assert(fit.prepare(rig,anchors)&&fit.part==&teeth);
+    const auto mix=weights({{"mouth_015",40.f},{"mouth_024",50.f},{"eye_003",80.f}});
+    assert((mix==Weights{10,50,0,0,0,0}));
+    auto p=teeth.vertices;
+    for(size_t j=0;j<p.size();++j){
+        for(int c=0;c<3;++c){
+            p[j][c]+=.4f*Fit::channel(teeth,15)->at(j)[c];
+            for(int k=0;k<Count;++k)p[j][c]+=.01f*mix[k]*fit.offsets[k][j][c];
+        }
+    }
+    assert(p[1][1]>1&&p[1][1]<1.002f&&std::abs(p[0][1]-.99012f)<.00001f);
+    assert(std::abs((p[3][1]-p[1][1])-.0036f)<.00001f);
+    assert(p[1][2]>.069f&&p[1][0]>.014f);
+    assert(weights({})==Weights{}&&weights({{"mouth_024",90.f}})==Weights{});
+    assert(weights({{"mouth_025",100.f}})==Weights{});
+    assert(weights({{"mouth_015",60.f},{"mouth_025",40.f}})==Weights{});
+    auto rise=weights({{"mouth_015",11.f}});
+    assert(std::abs(rise[Retract]-100)<.001f);
+    auto overlap=weights({{"mouth_015",50.f},{"mouth_024",80.f},{"mouth_023",20.f}});
+    assert(overlap[A]==40&&overlap[O]==10);
+    for(auto profile:{"MLTD","CGSS","UMA","SEKAI","PMX"}){
+        rig.profile=profile;
+        assert(!fit.prepare(rig,anchors)&&!fit.part);
+    }
+    rig.profile="SCSP";
+    teeth.vertices[1][0]=.016f;
+    assert(!fit.prepare(rig,anchors));
+    teeth.vertices[1][0]=0;
+    for(auto& m:teeth.morphs)if(m.name=="mouth_024")m.delta[0][0]=.001f;
+    assert(!fit.prepare(rig,anchors));
+}
+
 int main(){
+    scspTeeth();
     scspJawInk();
     mltdClosure();
     for(auto profile:{"SCSP","MLTD","CGSS","UMA"}){

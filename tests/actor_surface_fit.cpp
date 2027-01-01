@@ -218,6 +218,83 @@ static void testHandLight(){
     assert(raster().empty());
 }
 
+static void testImportedFaceLight(){
+    ExternalPart p;
+    p.meshName="Face";
+    p.vertices={{0,1.34f,.07f},{.01f,1.36f,.07f},{.02f,1.33f,.07f}};
+    p.normals.assign(3,{0,0,1});
+    p.uv={{.1f,.3f},{.2f,.3f},{.1f,.303f}};
+    p.triangles={0,1,2};
+    assert(!NativeFaceSkin(p,"SEKAI"));
+    p.morphs.push_back({"mouth_024",{{0,-.008f,0},{},{}}});
+    assert(NativeFaceSkin(p,"SEKAI"));
+    for(auto name:{"mtl_chr_eyelash_00","mtl_chr_Eyebrow_00.002","mtl_chr_eye_00","mtl_chr_ehl_00"}){
+        p.authoredName=name;
+        assert(!NativeFaceSkin(p,"SEKAI"));
+    }
+    p.meshName="M_Face";
+    assert(NativeFaceSkin(p,"UMA")&&!NativeFaceSkin(p,"SCSP"));
+    p.meshName="M_Head";
+    assert(NativeFaceSkin(p,"CGSS"));
+    assert(!NativeFaceSkin(p,"PMX"));
+    p.pmxSurface=ExternalPart::PmxSurface::Face;
+    assert(NativeFaceSkin(p,"PMX"));
+    SkinLight::JawSeam::Corners seam{{0,p.normals[0]},{1,p.normals[1]}};
+    auto side=[&](size_t budget){return SkinLight::neckFieldSide(p,&seam,budget);};
+    assert(SkinLight::neckFieldSide(p,nullptr,1024*1024)==256);
+    assert(side(1024*1024)==1024&&side(512*512)==512&&side(512*512-1)==256);
+    p.uv[2][1]=.31f;
+    assert(side(1024*1024)==512);
+    p.uv[2][1]=.5f;
+    assert(side(1024*1024)==256);
+    p.uv[2][1]=.3f;
+    assert(side(1024*1024)==256);
+    p.uv.pop_back();
+    assert(side(1024*1024)==256);
+}
+
+static void testScspFaceNormals(){
+    ExternalPart p;
+    p.meshName="face";
+    p.vertices={{0,1.33f,.09f},{.027f,1.34f,.08f},{0,1.33f,.09f},{0,1.25f,.09f}};
+    p.normals={{.6f,0,.8f},{.6f,0,.8f},{0,0,-1},{0,-1,0}};
+    p.morphs.push_back({"mouth_024",{{0,-.004f,0},{},{},{}}});
+    const auto original=p.normals;
+    FaceLightReference ref;
+    SkinLight::Jaw jaw;
+    std::vector<RigPoint> out;
+    size_t matches=0,jawMatches=0;
+    auto fit=[&](float strength,float lower){
+        out.clear();
+        return FitScspFaceNormals(p,ref,jaw,strength,lower,out,matches,jawMatches);
+    };
+    assert(!fit(1,.65f)&&out.empty());
+    ref.samples.push_back({0,0,{0,-.2f,.98f}});
+    assert(!fit(0,0)&&out.empty());
+    assert(fit(1,.65f)==1&&matches==1&&!jawMatches);
+    assert(out[0][2]>.97f&&out[0][1]<-.19f);
+    for(int i=1;i<4;++i)assert(out[i]==original[i]);
+    assert(fit(.5f,0)==1&&out[0][0]>0&&out[0][0]<.6f);
+    assert(p.normals==original&&p.morphs[0].delta[0][1]==-.004f);
+    // Oblique cheek outside the central field, mirrored left/right. The
+    // same projected position at the ear or on an inward layer stays raw.
+    for(float sign:{-1.f,1.f}){
+        p.vertices[1]={sign*.060f,1.35f,.026f};
+        p.normals[1]={sign*.96f,0,.28f};
+        ref.cheeks={{sign*.060f,.020f,{sign*.6f,0,.8f}}};
+        assert(fit(1,0)==1&&std::abs(out[1][2]-.8f)<1e-5f);
+        assert(fit(.5f,0)==1&&out[1][2]>.28f&&out[1][2]<.8f);
+        assert(fit(0,1)==0&&out[1]==p.normals[1]);
+        p.vertices[1][2]=.004f;
+        assert(fit(1,0)==1&&out[1]==p.normals[1]);
+        p.vertices[1][2]=.026f;
+        p.normals[1][0]*=-1;
+        assert(fit(1,0)==1&&out[1]==p.normals[1]);
+    }
+    p.morphs.clear();
+    assert(!fit(1,1)&&out.empty()&&!matches);
+}
+
 static void testSurfaceShadows(){
     FaceLightReference donor;
     ExternalPart tongue;
@@ -622,6 +699,14 @@ static void testExternalFrame(){
     assert(!a.rendered(-1));
 }
 int main(){
+    for(auto role:{"m_bdy","m_bdyco"}){
+        assert(GakuActors::SurfaceFit::isolateCostumeRamp(role,false));
+        assert(!GakuActors::SurfaceFit::isolateCostumeRamp(role,true));
+    }
+    for(auto role:{"m_hir","m_hirco","m_eye","m_ebs","m_fce","m_fcp","m_ehl"})
+        assert(!GakuActors::SurfaceFit::isolateCostumeRamp(role,false));
+    testImportedFaceLight();
+    testScspFaceNormals();
     testExternalFrame();
     testSkirtContacts();
     {

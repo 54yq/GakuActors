@@ -1,6 +1,7 @@
 #pragma once
 #include "ExternalLiveFace.hpp"
 #include "ExternalEyeHighlight.hpp"
+#include "ExternalSekaiSurface.hpp"
 
 namespace GakuActors::SekaiFace {
 inline bool sheet(const ExternalPart& p){
@@ -8,6 +9,65 @@ inline bool sheet(const ExternalPart& p){
 }
 inline bool internal(const std::string& name){
     return name.starts_with("ga_sekai_");
+}
+// The outer lip shares inward-pointing shading normals with the inner
+// mouth. Aligning each triangle to its vertex normals can turn every
+// other triangle of the lower lip inside out. Restore only isolated
+// reversals corroborated by two adjacent faces on the same UV island.
+inline size_t repairLipWinding(ExternalRig& rig){
+    if(rig.profile!="SEKAI")return 0;
+    size_t fixed=0;
+    for(auto& p:rig.parts){
+        if(FaceKey(p.meshName)!="face"||sheet(p)||p.triangles.empty()||
+           p.triangles.size()%3||p.uv.size()!=p.vertices.size())continue;
+        auto open=std::find_if(p.morphs.begin(),p.morphs.end(),[&](const RigMorph& m){
+            const auto name=FaceKey(m.name);
+            return (name=="mouth_a"||name=="mouth_024")&&m.delta.size()==p.vertices.size();
+        });
+        if(open==p.morphs.end())continue;
+        using Point=std::pair<RigPoint,std::array<float,2>>;
+        using Edge=std::pair<Point,Point>;
+        auto point=[&](int i)->Point{return {p.vertices[i],p.uv[i]};};
+        auto edge=[&](size_t i,int k)->Edge{
+            return {point(p.triangles[i+k]),point(p.triangles[i+(k+1)%3])};
+        };
+        std::map<Edge,RigPoint> front;
+        std::vector<std::pair<size_t,RigPoint>> back;
+        for(size_t i=0;i<p.triangles.size();i+=3){
+            const int a=p.triangles[i],b=p.triangles[i+1],c=p.triangles[i+2];
+            // Authored A opens the lower lip downwards. Reject stationary
+            // geometry, tiny export drift and the upper lip.
+            auto lower=[&](int j){return size_t(j)<p.vertices.size()&&open->delta[j][1]<-.0001f;};
+            if(!lower(a)||!lower(b)||!lower(c))continue;
+            auto u=p.vertices[b],v=p.vertices[c];
+            for(int k=0;k<3;++k){u[k]-=p.vertices[a][k];v[k]-=p.vertices[a][k];}
+            RigPoint n{u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]};
+            float length=std::sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]);
+            if(!(length>1e-10f))continue;
+            for(auto& x:n)x/=length;
+            if(n[2]<-.5f)back.emplace_back(i,n);
+            if(n[2]>.5f)for(int k=0;k<3;++k){
+                auto [it,unique]=front.emplace(edge(i,k),n);
+                if(!unique)it->second={}; // ambiguous edge
+            }
+        }
+        for(const auto& [i,n]:back){
+            int votes=0;
+            for(int k=0;k<3;++k){
+                // Consistent neighbours traverse their common edge in
+                // opposite directions. Same direction means a reversal.
+                auto it=front.find(edge(i,k));
+                if(it==front.end())continue;
+                const auto& v=it->second;
+                if(n[0]*v[0]+n[1]*v[1]+n[2]*v[2]<-.8f)++votes;
+            }
+            if(votes>=2){
+                std::swap(p.triangles[i+1],p.triangles[i+2]);
+                ++fixed;
+            }
+        }
+    }
+    return fixed;
 }
 // A SEKAI eye has its own signed, curved left/right/up/down shapes on both
 // the iris and the highlight. Measure the combined two-eye motion once on

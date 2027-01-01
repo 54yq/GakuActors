@@ -297,6 +297,75 @@ fn capture(window: &MinimalSoftwareWindow, output: Option<&Path>, state: &str, s
 }
 
 #[test]
+#[ignore = "isolated software window, run separately"]
+fn face_tuning_preview() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ReviewPlatform(window.clone()))).unwrap();
+    crate::music_window::platform::configure_font_fallback();
+    let ui = Manager::new().unwrap();
+    let mut fixture: Value = serde_json::from_str(include_str!("../../tests/visual-fixtures/night-workspace.json")).unwrap();
+    for name in ["runtime", "admitted", "in_live", "playing"] {
+        fixture[name] = true.into();
+    }
+    fixture["actors"][0]["owned"] = true.into();
+    fixture["actors"][0]["name"] = "SCSP · 测试人物".into();
+    fixture["face_tuning"] = json!([{"scene":10, "instance":100, "generation":8, "base":128,
+        "shade":1, "initial_base":128, "initial_shade":1}]);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let mut state = State { snapshot: fixture, tx: Some(tx), connected: true, ..Default::default() };
+    state.act(&ui, "nav", "1");
+    state.act(&ui, "actor", &key(&state.snapshot["actors"][0]));
+    ui.show().unwrap();
+    assert!(ui.get_face_tuning_ready() && ui.get_face_enabled());
+    let command = || {
+        let super::Work::Command(req) = rx.try_recv().unwrap() else { panic!("expected face command") };
+        assert_eq!(req["generation"], 8);
+        assert_eq!(req["instance"], 100);
+        assert_eq!(req["action"], "face_tune");
+        req
+    };
+    for n in [128, 160, 205, 188] {
+        state.act(&ui, "face", &n.to_string());
+        let req = command();
+        assert_eq!(req["base"], n);
+        assert_eq!(req["save"], false);
+        state.render(&ui);
+        assert_eq!(ui.get_face_base(), n as f32);
+    }
+    let output = std::env::var_os("GAKUACTORS_VISUAL_OUTPUT").map(PathBuf::from);
+    if let Some(dir) = &output { fs::create_dir_all(dir).unwrap(); }
+    capture(&window, output.as_deref(), "face", &SIZES, None);
+    ui.set_face_strength(50.);
+    state.act(&ui, "face", "preview");
+    assert_eq!(command()["shade"], 0.5);
+    for (op, expected) in [("+", 189), ("-", 188)] {
+        state.act(&ui, "face", op);
+        assert_eq!(command()["base"], expected);
+    }
+    state.act(&ui, "face", "save");
+    let save = command();
+    assert_eq!(save["save"], true);
+    assert_eq!(save["shade"], 0.5);
+    state.snapshot["face_ack"] = save["serial"].clone();
+    state.snapshot["face_tuning"][0]["base"] = 205.into();
+    state.render(&ui);
+    assert_eq!(ui.get_face_base(), 205.);
+    state.act(&ui, "face", "reset");
+    let reset = command();
+    assert_eq!(reset["base"], 128);
+    assert_eq!(reset["shade"], 1.);
+    assert_eq!(reset["save"], false);
+    state.snapshot["face_tuning"][0]["generation"] = 9.into();
+    state.render(&ui);
+    assert_eq!(ui.get_face_base(), 205.);
+    state.act(&ui, "actor", &key(&state.snapshot["actors"][1]));
+    assert!(!ui.get_face_tuning_ready());
+    state.act(&ui, "face", "save");
+    assert!(rx.try_recv().is_err());
+    ui.hide().unwrap();
+}
+
+#[test]
 fn render_native_review_matrix() {
     let output = std::env::var_os("GAKUACTORS_VISUAL_OUTPUT").map(PathBuf::from);
     if let Some(dir) = &output { fs::create_dir_all(dir).unwrap(); }
@@ -911,38 +980,29 @@ fn external_cards() {
     state.act(&ui,"external","");
     ui.show().unwrap();
     assert_eq!(ui.get_page(),5);
-    // The list shows all outfits of the selected person, independent of page size.
-    let check_group = || {
-        let person=ui.get_ext_people().row_data(ui.get_ext_person_index() as usize).unwrap();
-        let cards=ui.get_external_models();
-        assert!(person.selected && person.body_count>0);
-        assert_eq!(person.label,ui.get_ext_person_name());
-        assert_eq!(person.body_count,ui.get_ext_total());
-        assert_eq!(cards.row_count(),person.body_count as usize);
-        let card=cards.row_data(ui.get_ext_index() as usize).unwrap();
-        assert!(card.selected && card.body_ready && card.body.size().width>0 && card.head.size().width>0);
-        card
-    };
-    check_group();
+    let cards=ui.get_external_models();
+    assert_eq!(cards.row_count(),ui.get_ext_total().min(8) as usize);
+    for j in 0..4 {
+        let e=cards.row_data(j).unwrap();
+        assert!(e.body_ready && e.body.size().width>0 && e.head.size().width>0);
+    }
     let out=std::env::var_os("GAKUACTORS_VISUAL_OUTPUT").map(PathBuf::from);
     capture(&window,out.as_deref(),"external",&SIZES,None);
+    if ui.get_ext_total()>8 {
+        state.act(&ui,"ext-page","8");
+        assert_eq!(ui.get_ext_start(),8);
+        state.act(&ui,"ext-page","-8");
+    }
     for (i,title) in ["闪耀色彩","百万现场","灰姑娘女孩","赛马娘"].iter().enumerate(){
         ui.set_ext_group(i as i32+1);state.act(&ui,"ext-filter","");
-        assert_eq!(check_group().tags.as_str(),*title);
+        assert_eq!(ui.get_external_models().row_data(0).unwrap().tags.as_str(),*title);
     }
     state.act(&ui,"ext-mode","pmx");
     capture(&window,out.as_deref(),"external-pmx",&SIZES,None);
     if std::env::var_os("ACTORS_TEST_LIBRARY").is_some(){assert!(ui.get_ext_total()>0);}
     state.act(&ui,"ext-mode","fbx");
     ui.set_ext_query("甜花".into());state.act(&ui,"ext-filter","");
-    let card=check_group();
-    assert_eq!(ui.get_ext_person_name().as_str(),"大崎甜花");
-    let path=super::external::folder().join(format!("{}.json",card.key));
-    let manifest:Value=serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(manifest["name"],ui.get_ext_person_name().as_str());
-    let costume=manifest["costume"].as_str().unwrap().trim();
-    assert!(!costume.is_empty());
-    assert_eq!(card.label.as_str(),costume);
+    assert_eq!(ui.get_external_models().row_data(0).unwrap().label.as_str(),"大崎甜花");
 }
 
 #[test]
@@ -1020,6 +1080,66 @@ fn wardrobe_library_scope(){
 }
 
 #[test]
+#[ignore = "read-only, requires installed wardrobe, catalog and ACTORS_TEST_PEOPLE"]
+fn wardrobe_restore_library() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(ReviewPlatform(window.clone()))).unwrap();
+    crate::music_window::platform::configure_font_fallback();
+    let ui = Manager::new().unwrap();
+    ui.set_page(5);
+    ui.set_outfit_open(true);
+    ui.show().unwrap();
+    let read = |path: PathBuf| -> Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    let game = super::legacy::music::game_root().unwrap();
+    let mut snapshot = read(game.join("GakuLoader/Cache/gakuactors/desktop-catalog.json"))["catalog"].clone();
+    if std::env::var_os("ACTORS_TEST_CATALOG_ONLY").is_none() {
+        let user = read(game.join("GakuLoader/Configs/gakuactors/actor_presets.json"));
+        snapshot["presets"].as_array_mut().unwrap().extend(rows(&user,"presets"));
+    }
+    let people = read(std::env::var_os("ACTORS_TEST_PEOPLE").unwrap().into());
+    let mut cards = super::outfit::manifests();
+    let fitted = read(std::env::var_os("ACTORS_TEST_CARDS").unwrap().into());
+    for c in &mut cards {
+        if let Some(f) = fitted.as_array().unwrap().iter().find(|f| f["id"] == c["id"]) {
+            for key in ["canHair", "canFace", "mask"] { c[key] = f[key].clone(); }
+        }
+    }
+    let path = game.join("GakuActors/WardrobeLooks.json");
+    let all = read(path.clone());
+    let items = all.as_array().unwrap();
+    assert!(!items.is_empty());
+    ui.set_mix_data(snapshot.to_string().into());
+    super::outfit::init_mode(&ui, people.as_array().unwrap().clone(), cards, "", super::outfit::OpenMode::Native);
+    assert_eq!(ui.get_mix_saved().row_count(), items.len()+1);
+    for (i,item) in items.iter().enumerate().rev().chain(items.iter().enumerate()) {
+        let look = &item["look"];
+        ui.set_mix_saved_index(i as i32 + 1);
+        super::outfit::restore(&ui).unwrap_or_else(|e| panic!("{}: {}",item["name"],e));
+        let req = super::outfit::request(&ui).unwrap();
+        if look["parts"].is_object() {
+            assert_eq!(req["parts"],look["parts"]);
+        } else if req["whole"] == true {
+            assert_eq!(req["card"],look["card"]);
+        } else {
+            for key in ["head","body"] { assert_eq!(req["native"][key],look[key]); }
+            assert_eq!(req["native"]["headPermille"],look["size"]);
+            for key in ["mask","hair_card","face_card"] { assert_eq!(req[key],look[key]); }
+            assert_eq!(req["donor"],look["card"]);
+            if look["accessory_cards"].is_array() { assert_eq!(req["accessory_cards"],look["accessory_cards"]); }
+        }
+        eprintln!("restored {} {}", i+1, look["base"]);
+    }
+    if let Some(dir) = std::env::var_os("GAKUACTORS_VISUAL_OUTPUT") {
+        let sizes = [("normal",1280,800,1.), ("small",960,540,1.)];
+        capture(&window,Some(Path::new(&dir)),"wardrobe-all",&sizes,None);
+        ui.set_saved_actor(1);
+        super::outfit::saved(&ui);
+        capture(&window,Some(Path::new(&dir)),"wardrobe-filter",&sizes[..1],None);
+    }
+    assert_eq!(all,read(path));
+}
+
+#[test]
 #[ignore = "run separately with an isolated software window and temporary library"]
 fn wardrobe_preset_roundtrip(){
     let root=std::env::temp_dir().join(format!("actors-preset-{}",std::process::id()));
@@ -1044,7 +1164,7 @@ fn wardrobe_preset_roundtrip(){
     assert_eq!(ui.get_source_name(),"A");
     assert_eq!(super::outfit::request(&ui).unwrap()["card"],"old");
     assert_eq!(ui.get_mix_donors().row_count(),2);
-    super::outfit::init(&ui,people,cards,"blue");
+    super::outfit::init(&ui,people.clone(),cards,"blue");
     assert_eq!(super::outfit::spawn(&ui,&json!(-1),"ref").unwrap()["external_id"],"blue");
     ui.set_cross_parts(true);
     super::outfit::change_scope(&ui);
@@ -1077,7 +1197,7 @@ fn wardrobe_preset_roundtrip(){
     assert_eq!(ui.get_mix_bases().row_count(),1);
     assert_eq!(ui.get_mix_bases().row_data(0).unwrap().as_str(),"Saki");
     ui.set_mix_data(snapshot.to_string().into());
-    super::outfit::init(&ui,vec![],cards,"");
+    super::outfit::init(&ui,people,cards,"");
     for i in 0..4 {super::outfit::pick_accessory(&ui,&format!("{i}:1"));}
     ui.set_mix_size(1120);
     ui.set_save_name("四件混搭".into());
@@ -1085,21 +1205,33 @@ fn wardrobe_preset_roundtrip(){
     assert_eq!(cmd["accessory_cards"],json!(ids));
     assert_eq!(cmd["wear_mask"],15);
     super::outfit::save(&ui).unwrap();
+    assert_eq!(ui.get_mix_saved().row_count(),3);
+    assert_eq!(ui.get_saved_actors().row_count(),3);
+    ui.set_mix_saved_index(1);
+    super::outfit::restore(&ui).unwrap();
+    assert!(!ui.get_wear_mode());
+    assert_eq!(super::outfit::request(&ui).unwrap(),mixed);
+    ui.set_saved_actor(2);
+    super::outfit::saved(&ui);
     assert_eq!(ui.get_mix_saved().row_count(),2);
+    assert_eq!(ui.get_mix_saved().row_data(1).unwrap().as_str(),"四件混搭");
     super::outfit::pick_accessory(&ui,"clear");
     ui.set_mix_size(1000);
     ui.set_mix_saved_index(1);
     super::outfit::restore(&ui).unwrap();
+    assert!(ui.get_wear_mode());
     assert_eq!(ui.get_mix_size(),1120);
     assert_eq!(super::outfit::request(&ui).unwrap()["accessory_cards"],json!(ids));
     ui.set_delete_index(1);
     super::outfit::delete(&ui).unwrap();
-    assert_eq!(ui.get_mix_saved().row_count(),1);
+    assert_eq!(ui.get_saved_actor(),0);
+    assert_eq!(ui.get_mix_saved().row_count(),2);
     let saved:Value=serde_json::from_slice(&fs::read(root.join("WardrobeLooks.json")).unwrap()).unwrap();
     assert!(saved.to_string().contains("long"));
     assert!(!saved.to_string().contains("四件混搭"));
     assert_eq!(fs::read_dir(&dir).unwrap().count(),0);
     std::env::remove_var("ACTORS_TEST_LIBRARY");
+    fs::remove_file(root.join("WardrobeLooks.json.lock")).unwrap();
     fs::remove_file(root.join("WardrobeLooks.json")).unwrap();
     fs::remove_dir(dir).unwrap();
     fs::remove_dir(root).unwrap();

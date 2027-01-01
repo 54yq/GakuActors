@@ -48,8 +48,11 @@ def channels(shapes):
         for i,value in partial.items():
             yield f'eye_{i:03}',value
     elif 'e_metoji_l' in keys and 'e_metoji_r' in keys:
-        for i,t in [(3,.77),(6,.22),(7,.27),(10,.30),(13,.70)]:
-            yield f'eye_{i:03}',(keys['e_metoji_l']+keys['e_metoji_r'])*t
+        closed = keys['e_metoji_l']+keys['e_metoji_r']
+        if 'eye_003' not in keys:
+            yield 'eye_003',closed
+        for i,t in [(6,.22),(7,.27),(10,.30),(13,.70)]:
+            yield f'eye_{i:03}',closed*t
     for i, a, b in [(1,'sad','hati'),(2,'up','agari'),(3,'serious','v'),(4,'down','v'),(5,'sad','hati'),(6,'serious','v'),(7,'up','odoroki'),(9,'sad','hati'),
                     (13,'up','agari'),(14,'down','v')]:
         parts = [keys[k] for side in 'lr' for k in ('eyebrow_'+side+'_'+a,'b_'+b+'_'+side) if k in keys]
@@ -65,6 +68,45 @@ def channels(shapes):
         if blink is not None:
             yield f'eye_{index:03}', blink
             yield f'eye_{index+7:03}', keys.get('eye_'+side+'_smile',blink)
+
+
+def combined_head_hair(p, faces, shapes, base):
+    """Separate hair from a combined face atlas without flooding facial skin."""
+    bones = [i for i, (name, _, _) in enumerate(p['b']) if 'hair' in name.lower()]
+    # A nominal 10% skin anchor can round above 0.1. Keep this threshold
+    # for real locks and check the expression island before assigning a shader.
+    seeds = (np.isin(p['i'], bones) & (np.asarray(p['w']) > .1)).any(1)
+    hair = seeds.copy()
+    triangles = np.concatenate(faces)
+    while True:
+        count = hair.sum()
+        hair[triangles[hair[triangles].any(1)]] = True
+        if hair.sum() == count:
+            break
+
+    # Even a stronger hair anchor should not give a whole face the hair
+    # shader. Require three independent facial channels on the same island.
+    channels = ('A', 'eye_l_smile', 'eye_r_smile')
+    if not all(name in shapes for name in channels) or not hair.any():
+        return hair
+    votes = [np.max(np.abs(np.asarray(shapes[name]) @ base[:3, :3].T), axis=1) > .0002
+             for name in channels]
+    if not all((mask & hair).sum() >= 3 for mask in votes):
+        return hair
+    remaining = hair & votes[0]
+    while remaining.any():
+        island = np.zeros_like(hair)
+        island[np.flatnonzero(remaining)[0]] = True
+        while True:
+            count = island.sum()
+            island[triangles[island[triangles].any(1)]] = True
+            if island.sum() == count:
+                break
+        remaining &= ~island
+        if (seeds & island).sum() * 8 < island.sum() and all(
+                (mask & island).sum() >= 3 for mask in votes):
+            hair[island] = False
+    return hair
 
 
 class Writer:
@@ -121,14 +163,7 @@ Objects: {
         # connected triangles seeded by authored hair influences.
         hair_slots = set()
         if name == 'M_Head':
-            seeds = [i for i,(bone,_,_) in enumerate(p['b']) if 'hair' in bone.lower()]
-            hair = (np.isin(p['i'],seeds)&(np.asarray(p['w'])>.1)).any(1)
-            triangles = np.concatenate(faces)
-            while True:
-                count = hair.sum()
-                hair[triangles[hair[triangles].any(1)]] = True
-                if hair.sum()==count:
-                    break
+            hair = combined_head_hair(p, faces, shapes, base)
             if 0<hair.mean()<.85:
                 split, labels = [], []
                 for sub,tex in zip(faces,textures):
@@ -221,15 +256,37 @@ Objects: {
         self.stats[name] = dict(vertices=len(xyz),triangles=len(idx),textures=textures,channels=used)
 
 
+def unity_parent(tr, panel_ids):
+    link = tr.m_Father
+    if not link.path_id:
+        return ''
+    parent = link.read()
+    direct = name = parent.m_GameObject.read().m_Name
+    # MLTD can omit a middle skirt pivot from m_Bones while still skinning
+    # both its parent panel and its child ribbons. Follow Transform links
+    # within the same asset and panel. Bind matrices remain in world space.
+    seen = set()
+    while panel_ids and not link.file_id and name.casefold().startswith('skirt'):
+        if link.path_id in panel_ids:
+            return name
+        if link.path_id in seen:
+            raise ValueError('Cyclic skirt hierarchy')
+        seen.add(link.path_id)
+        link = parent.m_Father
+        if not link.path_id or link.file_id:
+            break
+        parent = link.read()
+        name = parent.m_GameObject.read().m_Name
+    return direct
+
+
 def unity_parts(job, writer, out, game):
-    from scsp_materials import renderer_name
+    from scsp_materials import renderer_name, source_renderers
     inputs = sorted(p for p in (job/'source').iterdir() if p.is_file())
     if any(p.name.startswith('ch_') for p in inputs):
         inputs = [p for p in inputs if not p.name.startswith('ca_')]
     env = UnityPy.load(*map(str,inputs))
-    for obj in env.objects:
-        if obj.type.name != 'SkinnedMeshRenderer':
-            continue
+    for obj in source_renderers(env):
         skin = obj.read()
         mesh = skin.m_Mesh.read()
         name = mesh.m_Name.split('(')[0]
@@ -264,9 +321,10 @@ def unity_parts(job, writer, out, game):
         h = MeshHandler(mesh)
         h.process()
         bones = []
+        panel_ids = {b.path_id for b in skin.m_Bones if not b.file_id} if game == 'MLTD' else set()
         for bone,m in zip(skin.m_Bones,mesh.m_BindPose):
             tr = bone.read()
-            parent = tr.m_Father.read().m_GameObject.read().m_Name if tr.m_Father.path_id else ''
+            parent = unity_parent(tr, panel_ids)
             bones.append((tr.m_GameObject.read().m_Name,parent,[[getattr(m,f'e{i}{j}') for j in range(4)] for i in range(4)]))
         indices, weights = resolve_skin(h, len(bones), name)
         if game == 'SCSP':

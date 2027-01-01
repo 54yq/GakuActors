@@ -1,5 +1,6 @@
 #pragma once
 #include "PmxAdaptation.hpp"
+#include "ExternalSkinLight.hpp"
 #include <tuple>
 
 namespace GakuActors::pmx_model {
@@ -24,6 +25,101 @@ inline Finish finish(const ExternalPart& p){
             return Finish::Skin;
     if(containsAny(n,{"skin","肌","皮肤","皮膚","胳膊","素体","素肌","腕肌","手臂"}))return Finish::Skin;
     return Finish::Fabric;
+}
+// A static PMX may group the head, lips, lashes and inner mouth in one
+// material. Look for a single bilateral lip island below a complete face.
+// Use authored PMX indices: separate parts can share positions across a UV cut.
+struct StaticFace {
+    RigPoint anchor{};
+    float chin{};
+    std::vector<unsigned char> skin;
+    bool identify(const ExternalPart& part,const std::vector<int>& ids){
+        *this={};
+        if(part.pmxSurface!=Surface::Face||!part.morphs.empty()||ids.size()!=part.vertices.size()||
+           ids.size()<300||ids.size()%3||ids.size()>150000||part.normals.size()!=ids.size())return false;
+        std::map<int,int> parent;
+        auto root=[&](int id){
+            while(parent.at(id)!=id){
+                parent[id]=parent.at(parent.at(id));id=parent[id];
+            }
+            return id;
+        };
+        for(size_t i=0;i<ids.size();i+=3){
+            for(int k=0;k<3;++k)parent.emplace(ids[i+k],ids[i+k]);
+            for(int k=1;k<3;++k)parent[root(ids[i+k])]=root(ids[i]);
+        }
+        struct Bounds {RigPoint lo{10,10,10},hi{-10,-10,-10};int count{};};
+        std::map<int,Bounds> bounds;
+        for(size_t i=0;i<ids.size();++i){
+            auto& b=bounds[root(ids[i])];++b.count;
+            for(int k=0;k<3;++k){
+                b.lo[k]=std::min(b.lo[k],part.vertices[i][k]);
+                b.hi[k]=std::max(b.hi[k],part.vertices[i][k]);
+            }
+        }
+        int face=-1,lip=-1;
+        for(auto& [id,b]:bounds){
+            if(b.count<300||b.lo[0]>-.045f||b.hi[0]<.045f||b.hi[1]-b.lo[1]<.09f||
+               b.hi[2]<.05f||b.hi[2]>.14f||b.lo[1]<1||b.lo[1]>1.85f)continue;
+            if(face!=-1)return false;
+            face=id;
+        }
+        if(face<0)return false;
+        auto& head=bounds.at(face);
+        // A centered tongue or oral cavity can also have lip-like bounds.
+        // Only the exposed lip patch lies entirely forward of the chin.
+        float level=0,depth=0;
+        if(!SkinLight::Jaw::landmark(part.vertices,level,depth))return false;
+        for(auto& [id,b]:bounds){
+            float w=b.hi[0]-b.lo[0],h=b.hi[1]-b.lo[1],center=(b.hi[1]+b.lo[1])*.5f;
+            if(id==face||b.count<60||w<.038f||w>.082f||h<.015f||h>.05f||
+               std::abs(b.lo[0]+b.hi[0])>.003f||b.lo[2]<depth||
+               b.hi[2]>head.hi[2]||head.hi[2]-b.hi[2]>.022f||
+               center-head.lo[1]<.02f||center-head.lo[1]>.055f)continue;
+            if(lip!=-1)return false;
+            lip=id;
+        }
+        if(lip<0)return false;
+        auto& mouth=bounds.at(lip);
+        anchor={0,(mouth.lo[1]+mouth.hi[1])*.5f,mouth.hi[2]};
+        chin=head.lo[1];
+        skin.resize(ids.size());
+        for(size_t i=0;i<ids.size();++i){
+            int id=root(ids[i]);skin[i]=id==face||id==lip;
+        }
+        return true;
+    }
+};
+
+// A PMX can split a single continuous jaw between the face and a separate
+// neck atlas. JawSeam has already verified shared edges and head/neck bones.
+// Publish the same fitted direction at both ends before BDEF captures it.
+// Do not smooth neighbouring skin, move a vertex, or extend onto a collar.
+inline size_t joinJaw(const ExternalPart& part,const SkinLight::JawSeam::Corners& seam,
+                      std::vector<RigPoint>& normals,std::vector<float>& neck,
+                      std::vector<Texel>& colors){
+    const auto kind=finish(part);
+    const bool face=kind==Finish::Face;
+    const size_t count=part.vertices.size();
+    if((!face&&kind!=Finish::Neck&&kind!=Finish::Skin)||part.attachment!=ExternalPart::Attachment::None||
+       part.normals.size()!=count||colors.size()!=count||(!normals.empty()&&normals.size()!=count)||
+       (!neck.empty()&&neck.size()!=count))return 0;
+    size_t joined=0;
+    for(const auto& [i,n]:seam){
+        if(size_t(i)>=count||!(SkinLight::dot(part.normals[i],n)>.5f)||
+           !(std::abs(SkinLight::dot(n,n)-1.f)<.01f))continue;
+        if(normals.empty())normals=part.normals;
+        normals[i]=n;
+        // The face mask is feathered to full strength on this edge. Give
+        // its downward-facing counterpart the same bilinear UV gutter.
+        // Upright necks and custom control strengths remain independent.
+        if(!face&&!neck.empty()&&n[1]<-.55f)neck[i]=1.f;
+        // A rim light on only one side traces an artificial line. Keep
+        // the depth bias, silhouette width and other colour channels.
+        colors[i][3]&=15;
+        ++joined;
+    }
+    return joined;
 }
 // Some PMX exporters repeat part of the preceding body mesh to give skin
 // its own toon response. Material alpha stays 1, coverage is in the PNG.

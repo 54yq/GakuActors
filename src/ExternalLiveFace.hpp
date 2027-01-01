@@ -59,7 +59,10 @@ struct LipTransition {
         int i=10*(k[7]-'0')+k[8]-'0';
         return i<=33?i:0;
     }
-    bool fit(const ExternalRig& rig,bool separateLips=false){
+    // Optional import-time anchors, in the same fitted space as the oral meshes.
+    struct Markers {const ExternalPart* face{};size_t lower{},upper{};};
+    bool fit(const ExternalRig& rig,bool separateLips=false,Markers* markers=nullptr){
+        if(markers)*markers={};
         sourceMotion=rig.profile=="UMA"||rig.profile=="CGSS";
         float best=0;
         const ExternalPart* surface=nullptr;
@@ -89,6 +92,7 @@ struct LipTransition {
                     if(delta<.005f||score<=best)continue;
                     best=score;
                     surface=&part;center=u;
+                    if(markers)*markers={surface,i,j};
                     gap={};
                     for(auto& m:part.morphs)if(auto n=role(FaceKey(m.name)))
                         gap[n]=1000.f*(m.delta[j][1]-m.delta[i][1]);

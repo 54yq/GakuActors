@@ -74,6 +74,10 @@ struct ExternalDrape : ExternalDrapeMath {
         std::vector<Stencil> relaxed;
         std::vector<std::pair<int,float>> weights;
         size_t branch{};
+        bool overlay{},clasp{};
+        struct Anchor{size_t id;float w,u,v;};
+        std::vector<Anchor> anchors;
+        P center{};
         P anchor{},right{},along{},normal{};
         float angle{},peak{},drop{},support{},radius{};
         bool compact=false;float shift{},gradient{};
@@ -86,7 +90,7 @@ struct ExternalDrape : ExternalDrapeMath {
     std::vector<Part> ribbons;
     size_t boundary{},surfaceEnd{};
     std::vector<size_t> sourceBranch;
-    std::vector<Face> topFaces;
+    std::vector<Face> topFaces,overlayRim;
     struct Candidate {
         std::map<P,size_t> weld;
         std::vector<P> rest;
@@ -98,13 +102,13 @@ struct ExternalDrape : ExternalDrapeMath {
     };
     // Look through the garment in bind space. Only consider the same side
     // of the body. A nearby attachment over one pleat is not sufficient.
-    template<class C>float bindClearance(P p,const C& c,size_t branch)const{
+    template<class C>float bindClearance(P p,const C& c,size_t branch,bool overlay=false)const{
         auto d=sub(p,c.center);d[1]=0;
         float radius=std::sqrt(dot(d,d));
         if(radius<.045f)return 1.e3f;
         d=mul(d,1/radius);
         float best=1.e3f;
-        for(const auto* list:{&c.faces,&topFaces})for(const auto& f:*list){
+        for(const auto* list:{&c.faces,&topFaces,&overlayRim})if(overlay||list!=&overlayRim)for(const auto& f:*list){
             if(sourceBranch[f[0]]==branch&&sourceBranch[f[1]]==branch&&sourceBranch[f[2]]==branch)continue;
             auto a=c.cloth[f[0]].rest,b=c.cloth[f[1]].rest,h=c.cloth[f[2]].rest;
             if((a[1]<p[1]&&b[1]<p[1]&&h[1]<p[1])||(a[1]>p[1]&&b[1]>p[1]&&h[1]>p[1]))continue;
@@ -153,6 +157,23 @@ struct ExternalDrape : ExternalDrapeMath {
                 if(std::any_of(f.begin(),f.end(),[&](size_t i){return pieces[pi].owns(i);}))continue;
                 bool seam=false;
                 for(auto i:f)if(marks.border.contains(src.vertices[i]))seam=true;
+                // Some waists finish abruptly: one row is fully supported by
+                // the pelvis and has no intermediate skirt weight. Include
+                // triangles connecting it to an actual moving skirt row.
+                bool extra=false;
+                if(!seam&&!marks.overlays.empty()){
+                    bool support=false,connected=true;
+                    for(auto i:f)if(ids[i]!=SIZE_MAX)support=true;
+                    else{
+                        auto& w=src.skin[i];
+                        for(int k=0;k<4;++k)if(w.weight[k]>0){
+                            const auto& bone=plan.targets.at(w.index[k]);
+                            if(bone!="Hips"&&!bone.starts_with("Spine"))connected=false;
+                        }
+                    }
+                    extra=support&&connected;
+                    seam=extra;
+                }
                 if(seam){
                     if(std::any_of(f.begin(),f.end(),[&](size_t i){return marks.ornaments.contains(src.vertices[i]);}))continue;
                 }else if(!std::all_of(f.begin(),f.end(),[&](size_t i){return ids[i]!=SIZE_MAX||
@@ -163,7 +184,7 @@ struct ExternalDrape : ExternalDrapeMath {
                     if(added)c.cloth.push_back({src.vertices[i],src.skin[i]});
                     i=it->second;
                 }
-                topFaces.push_back(f);
+                (extra?overlayRim:topFaces).push_back(f);
             }
         }
         surfaceEnd=c.cloth.size();
@@ -221,7 +242,7 @@ struct ExternalDrape : ExternalDrapeMath {
             parent[root(src.triangles[j-2])]=a;
         }
         struct Island {
-            size_t count{},active{},panel{},branch=SIZE_MAX;
+            size_t count{},active{},panel{},branch=SIZE_MAX,overlay{};
             std::map<size_t,float> used;
             float best=0;
             bool mixed{},take{},ignore{},shell{};
@@ -231,15 +252,19 @@ struct ExternalDrape : ExternalDrapeMath {
         for(auto& [p,i]:welded){
             auto& t=islands[root(i)];++t.count;
             if(!supported(src.skin.at(i),plan))t.mixed=true;
-            if(plan.panels.contains(p)){++t.panel;continue;}
+            if(marks.overlays.contains(tags[i]))++t.overlay;
+            else if(plan.panels.contains(p)){++t.panel;continue;}
             if(tags[i]==SIZE_MAX)continue;
             ++t.active;
             float f=t.used[tags[i]]+=mass[i];
-            if(f>t.best){t.best=f;t.branch=tags[i];}
+            if(f>t.best||t.branch==SIZE_MAX){t.best=f;t.branch=tags[i];}
         }
         for(auto& [k,t]:islands)if(t.active){
-            t.take=!t.mixed&&t.panel==0&&t.active*4>=t.count;
-            t.ignore=t.active*8<t.count&&t.best<4;
+            // A tagged overlay can borrow panel weights along its edge.
+            // Isolated knots need every welded point on one source branch.
+            bool cover=(t.overlay==t.count||(t.overlay*2>=t.count&&t.best*5>=t.count))&&t.used.size()==1;
+            t.take=!t.mixed&&((t.panel==0&&t.active*4>=t.count)||cover);
+            t.ignore=!cover&&t.active*8<t.count&&t.best<4;
             // A closed ornament may borrow skirt weights along a tiny
             // part of its rim. Do not pin those corners to a second solver.
             t.shell=!t.mixed&&t.panel&&t.panel*20<=t.count&&t.active*2>=t.count&&t.best*4>=t.count;
@@ -424,6 +449,91 @@ struct ExternalDrape : ExternalDrapeMath {
             break;
         }
     }
+    // A panel-mounted bow needs the translation and tilt of the moving
+    // cloth under its knot, not just a push away from the leg. Cache a
+    // weighted plane fit in bind space. Its tangent derivatives recover
+    // rotation without copying the strain of the supporting skirt.
+    template<class C>void fitMount(const C& c,Part& r,const Candidate& q,float top,float bottom)const{
+        float w=0;
+        for(auto p:q.rest){
+            float mass=std::exp(-4.f*(top-p[1])/(top-bottom));
+            r.center=add(r.center,mul(p,mass));w+=mass;
+        }
+        r.center=mul(r.center,1.f/w);
+        P mean{};float total=0;
+        const size_t stride=(q.rest.size()+511)/512;
+        for(size_t j=0;j<boundary;++j){
+            auto b=c.cloth[j].rest;
+            float d=.09f*.09f;
+            for(size_t i=0;i<q.rest.size();i+=stride){
+                auto x=sub(b,q.rest[i]);d=std::min(d,dot(x,x));
+            }
+            if(d>=.09f*.09f)continue;
+            auto delta=sub(b,r.center);
+            float a=std::exp(-d/(.048f*.048f)-dot(delta,delta)/(.135f*.135f));
+            r.anchors.push_back({j,a,0,0});total+=a;
+            mean=add(mean,mul(b,a));
+        }
+        if(total>0&&r.anchors.size()>=3){
+            mean=mul(mean,1.f/total);
+            float xx=0,xy=0,yy=0;
+            for(auto& a:r.anchors){
+                auto p=r.project(add(sub(c.cloth[a.id].rest,mean),r.anchor));
+                a.w/=total;a.u=p[0];a.v=p[1];
+                xx+=a.w*a.u*a.u;xy+=a.w*a.u*a.v;yy+=a.w*a.v*a.v;
+            }
+            auto den=xx*yy-xy*xy;
+            if(den>1.e-9f){
+                for(auto& a:r.anchors){
+                    float du=a.w*(yy*a.u-xy*a.v)/den;
+                    a.v=a.w*(xx*a.v-xy*a.u)/den;
+                    a.u=du;
+                }
+            }else r.anchors.clear();
+        }else r.anchors.clear();
+    }
+    // A short clasp sewn into a rigid belt cannot swing like a pendant.
+    // Identify it from the rigid ends of triangles crossing the moving
+    // skirt boundary. Do not infer a fastening from the label alone.
+    template<class C>bool fitClasp(const C& c,const Candidate& q,std::set<size_t>& rim)const{
+        bool seated=false;
+        for(auto& f:overlayRim)for(auto j:f)if(j>=boundary){
+            auto p=c.cloth[j].rest;
+            for(auto v:q.rest){
+                auto d=sub(p,v);
+                if(dot(d,d)<.045f*.045f){rim.insert(j);seated=true;break;}
+            }
+        }
+        return seated;
+    }
+    std::vector<std::pair<size_t,float>> waistband;
+    template<class C>void fitBand(const C& c,const std::set<size_t>& rim){
+        if(rim.empty())return;
+        for(size_t i=0;i<boundary;++i){
+            float gap=1.f;
+            for(auto j:rim){
+                auto d=sub(c.cloth[i].rest,c.cloth[j].rest);
+                gap=std::min(gap,dot(d,d));
+            }
+            // Follow the first row, taper smoothly into the free skirt.
+            float u=std::clamp((std::sqrt(gap)-.03f)/.14f,0.f,1.f);
+            if(u<1)waistband.emplace_back(i,1.f-u*u*(3.f-2.f*u));
+        }
+    }
+    // Keep the moving skirt from folding up over its fixed seam. Retain
+    // outward clearance and the downward slope of a flared waist, then
+    // let the ordinary leg, strain and winding constraints finish.
+    template<class C>void supportBand(C& c)const{
+        if(waistband.empty())return;
+        auto up=unit(C::col(c.skin.at(c.hip),4));
+        for(auto [i,w]:waistband){
+            auto d=c.offset[i],p=c.posed[i];
+            auto radial=unit(sub(p,mul(up,dot(p,up))));
+            float lift=dot(d,up);
+            float flare=std::max(0.f,dot(sub(d,mul(up,lift)),radial));
+            c.offset[i]=sub(d,mul(up,w*std::max(0.f,lift+.6f*flare)));
+        }
+    }
     template<class C>void prepare(const ExternalRig& rig,const RigPlan& plan,C& c,Pieces& pieces){
         const auto& marks=plan.drapes;
         boundary=c.cloth.size();
@@ -431,8 +541,10 @@ struct ExternalDrape : ExternalDrapeMath {
         std::vector<std::vector<size_t>> remap(c.parts.size());
         buildRim(rig,plan,c,marks,pieces);
         auto candidates=gather(rig,plan,c,pieces);
+        std::set<size_t> rim;
         for(auto& [branch,q]:candidates){
             if(q.faces.size()<4)continue;
+            const bool layered=marks.overlays.contains(branch);
             float bottom=1.e6f,top=-1.e6f;
             for(auto v:q.rest){bottom=std::min(bottom,v[1]);top=std::max(top,v[1]);}
             if(top-bottom<.04f||bottom>c.center[1]+.115f||top>c.center[1]+.265f||top<c.center[1]-.18f)continue;
@@ -443,13 +555,17 @@ struct ExternalDrape : ExternalDrapeMath {
                 auto v=q.rest[j];if(q.mass[j]<.5f)continue;
                 if(v[1]<bottom+.2f*(top-bottom)){tip=add(tip,v);++tips;}
                 if(j%stride)continue;
-                auto h=bindClearance(v,c,branch);
+                auto h=bindClearance(v,c,branch,layered);
                 if(h>.25f)continue;
                 if(h>.002f)++outer;
                 if(h<-.01f)++negative;
                 low=std::min(low,v[1]);high=std::max(high,v[1]);
                 median=add(median,v);++samples;
             }
+            // A sculpted accessory may end in its support-weighted backing.
+            // Only infer that edge for an already well-covered outer shell.
+            if(layered&&!tips&&samples>20&&outer*10>=samples*9&&negative==0)
+                for(auto p:q.rest)if(p[1]<bottom+.2f*(top-bottom)){tip=add(tip,p);++tips;}
             if(samples<2||outer*4<3*samples||negative*10>samples||high-low<.004f||!tips)continue;
             P root{};size_t roots=0;
             for(auto v:q.rest)if(v[1]>=top-.012f){root=add(root,v);++roots;}
@@ -461,7 +577,7 @@ struct ExternalDrape : ExternalDrapeMath {
             float tilt=std::clamp(dot(fall,radial)/(top-bottom),0.f,1.5f);
             auto down=P{0,-1,0};
             Part r;
-            r.anchor=root;r.right=cross(radial,down);
+            r.overlay=layered;r.anchor=root;r.right=cross(radial,down);
             r.along=unit(add(down,mul(radial,tilt)));
             r.normal=unit(sub(radial,mul(down,tilt)));
             // Fit the strip itself, rather than a radial plane. A sash
@@ -475,7 +591,7 @@ struct ExternalDrape : ExternalDrapeMath {
                 aa+=u[0]*u[0];bb+=u[1]*u[1];ab+=u[0]*u[1];az+=u[0]*u[2];bz+=u[1]*u[2];
             }
             float determinant=aa*bb-ab*ab;
-            if(determinant>1.e-8f){
+            if(!layered&&determinant>1.e-8f){
                 auto candidate=unit(sub(r.normal,add(mul(r.right,(az*bb-bz*ab)/determinant),
                                                         mul(r.along,(bz*aa-az*ab)/determinant))));
                 if(dot(candidate,r.normal)>.72f&&dot(candidate,radial)>.5f&&candidate[1]>-.12f){
@@ -484,12 +600,17 @@ struct ExternalDrape : ExternalDrapeMath {
                     r.along=unit(cross(r.right,candidate));
                 }
             }
-            r.compact=top-bottom<.28f&&bottom>c.center[1]-.13f;
+            r.compact=r.overlay||(top-bottom<.28f&&bottom>c.center[1]-.13f);
             if(r.compact){
-                float theta=.72f;
+                // A long pendant hangs close to vertical. A belt knot sits
+                // over the sloping upper rim rather than a vertical wall.
+                r.clasp=layered&&top>=c.center[1]&&top-bottom<.18f&&fitClasp(c,q,rim);
+                float theta=layered?(top-bottom>.28f?.12f:.85f):.72f;
+                if(r.clasp)theta=1.2f;
                 r.normal=sub(mul(radial,std::cos(theta)),mul(down,std::sin(theta)));
                 r.along=add(mul(down,std::cos(theta)),mul(radial,std::sin(theta)));r.right=cross(radial,down);
             }
+            if(layered&&top<c.center[1])fitMount(c,r,q,top,bottom);
             r.support=*std::min_element(q.mass.begin(),q.mass.end())>.05f?.055f:0.f;
             if(!r.compact&&r.support>0){
                 // A thick bow needs a longer lever and a wider local
@@ -526,7 +647,7 @@ struct ExternalDrape : ExternalDrapeMath {
                 r.nodes.push_back(c.cloth.size());
                 c.cloth.push_back({q.rest[j],q.skin[j]});
             }
-            fitWeights(r,q,start);
+            if(!r.overlay)fitWeights(r,q,start);
             if(!r.compact)r.flex.setup(q.rest,q.faces);
             std::vector<bool> connected(q.rest.size());for(auto f:q.faces)for(auto i:f)connected[i]=true;
             for(auto [i,k]:q.pins)if(connected[k]&&(r.pins.empty()||r.pins.back()!=i))r.pins.push_back(i);
@@ -543,7 +664,8 @@ struct ExternalDrape : ExternalDrapeMath {
             indexFaces(r,q,c,start);
             ribbons.push_back(std::move(r));
         }
-        if(ribbons.empty()){c.cloth.resize(boundary);surfaceEnd=boundary;topFaces.clear();sourceBranch.clear();}
+        fitBand(c,rim);
+        if(ribbons.empty()){c.cloth.resize(boundary);surfaceEnd=boundary;topFaces.clear();overlayRim.clear();sourceBranch.clear();}
     }
     struct Box {
         P lo,hi;
@@ -632,9 +754,15 @@ struct ExternalDrape : ExternalDrapeMath {
         for(const auto& b:active){
             for(size_t k=0;k<groups.size();){
                 auto& t=r.tree[k];
-                if(!groups[k].overlaps(b.box)){k=t.next;continue;}
+                // Overlay levers are all one. No deeper triangle can
+                // change the answer once its enclosing box is clear.
+                if(!groups[k].overlaps(b.box)||(r.overlay&&groups[k].lo[2]+need>b.box.hi[2]+.000751f)){
+                    k=t.next;continue;
+                }
                 if(!t.other)for(size_t j=t.first;j<t.last;++j)
-                    if((!b.seam||r.outer[j]>=1)&&coverBoxes[j].overlaps(b.box))need=std::max(need,overlap(r.faces[j],b.ids,need));
+                    if((!b.seam||r.outer[j]>=1)&&coverBoxes[j].overlaps(b.box)&&
+                       (!r.overlay||coverBoxes[j].lo[2]+need<=b.box.hi[2]+.000751f))
+                        need=std::max(need,overlap(r.faces[j],b.ids,need));
                 ++k;
             }
         }
@@ -685,7 +813,7 @@ struct ExternalDrape : ExternalDrapeMath {
                 ((p[1]<range.lo[1])<<2)|((p[1]>range.hi[1])<<3)|((p[2]<range.lo[2])<<4)|((sourceBranch[i]==r.branch)<<5));
         }
         active.clear();
-        for(auto* list:{&c.faces,&topFaces})for(const auto& f:*list){
+        for(auto* list:{&c.faces,&topFaces,&overlayRim})if(r.overlay||list!=&overlayRim)for(const auto& f:*list){
             if(masks[f[0]]&masks[f[1]]&masks[f[2]])continue;
             active.push_back({f,boxOf(f),list==&topFaces&&!r.compact});
         }
@@ -801,6 +929,69 @@ struct ExternalDrape : ExternalDrapeMath {
         float remaining=clearance(r);
         if(remaining>0)shiftClear(r,remaining,LongShift);
     }
+    template<class C>void followMount(const C& c,Part& r,const auto& h){
+        auto bindRight=r.right,bindAlong=r.along,bindNormal=r.normal;
+        P shift{},u{},v{};
+        for(auto a:r.anchors){
+            auto p=c.cloth[a.id].rest;
+            auto before=add(c.center,C::inverseVector(h,sub(C::point(c.blend[a.id],p),c.origin)));
+            auto move=sub(local[a.id],before);
+            shift=add(shift,mul(move,a.w));u=add(u,mul(move,a.u));v=add(v,mul(move,a.v));
+        }
+        if(shift==P{}&&u==P{}&&v==P{})return;
+        auto limit=[](P d){
+            return mul(d,1/std::max(1.f,std::sqrt(dot(d,d))/.68f));
+        };
+        auto tangent=unit(add(r.right,limit(u)));
+        auto normal=unit(cross(add(r.along,limit(v)),tangent));
+        if(dot(normal,r.normal)>.01f){
+            r.right=tangent;r.normal=normal;r.along=unit(cross(r.right,r.normal));
+        }
+        for(auto i:r.nodes){
+            auto d=sub(local[i],r.center);
+            auto delta=add(shift,add(mul(sub(r.right,bindRight),dot(d,bindRight)),
+                      add(mul(sub(r.normal,bindNormal),dot(d,bindNormal)),mul(sub(r.along,bindAlong),dot(d,bindAlong)))));
+            local[i]=add(local[i],delta);compensate[i]=add(compensate[i],delta);
+        }
+    }
+    // Rotate all disconnected layers together about the fastening. A
+    // second exact overlap pass accounts for the swept footprint. A
+    // continuous angle avoids discrete target changes at grazing contact.
+    template<class C>void liftOverlay(Part& r,P axis,const C& c){
+        float depth=clearance(r);
+        if(depth<=0)return;
+        // Keep intentional tucks in the unposed geometry. Ramp in contact
+        // over the first few millimetres of local garment deformation.
+        float motion=0;
+        auto travel=[&](size_t i){
+            auto d=sub(local[i],c.cloth[i].rest);motion=std::max(motion,dot(d,d));
+        };
+        for(auto i:r.nodes)travel(i);
+        if(motion<.000064f)for(auto& f:active)for(auto i:f.ids)travel(i);
+        if(motion<1.e-12f)return;
+        float blend=std::min(1.f,std::sqrt(motion)/.008f);
+        blend*=blend*(3.f-2.f*blend);
+        // Slide a clasp along the belt. A rotation about its highest
+        // corner would turn the entire front face away from the torso.
+        if(r.clasp){
+            r.shift=blend*std::min(depth,.25f*r.drop);
+            for(auto i:r.nodes)projected[i][2]+=r.shift;
+            return;
+        }
+        float arm=r.drop*(r.anchors.empty()?.85f:1.f);
+        r.angle=blend*std::min(.95f,std::atan2(depth,arm));
+        float co=std::cos(r.angle),si=std::sin(r.angle);
+        for(auto i:r.nodes){
+            auto p=sub(projected[i],axis);
+            projected[i][1]=axis[1]+co*p[1]-si*p[2];
+            projected[i][2]=axis[2]+si*p[1]+co*p[2];
+        }
+        auto remaining=clearance(r);
+        if(remaining>0){
+            r.shift=blend*std::min(remaining+.00015f,LongShift);
+            for(auto i:r.nodes)projected[i][2]+=r.shift;
+        }
+    }
     template<class C>void solve(C& c){
         if(ribbons.empty())return;
         auto& h=c.skin.at(c.hip);
@@ -847,10 +1038,13 @@ struct ExternalDrape : ExternalDrapeMath {
                     relaxed=true;
                 }
             }
+            auto bindRight=r.right,bindAlong=r.along,bindNormal=r.normal;
+            if(!r.anchors.empty()){followMount(c,r,h);relaxed=true;}
             auto axis=broadPhase(r,c);
             r.angle=0;r.peak=0;
             r.shift=0;
-            if(r.compact)hinge(r,axis);
+            if(r.overlay)liftOverlay(r,axis,c);
+            else if(r.compact)hinge(r,axis);
             else{
                 bend(r);
                 if(r.angle>0&&r.flex.relax(projected,r.nodes.front())){
@@ -871,6 +1065,7 @@ struct ExternalDrape : ExternalDrapeMath {
                 c.offset[i]=v;
                 r.peak=std::max(r.peak,std::sqrt(dot(v,v)));
             }
+            if(!r.anchors.empty()){r.right=bindRight;r.along=bindAlong;r.normal=bindNormal;}
         }
     }
 };

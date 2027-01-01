@@ -438,7 +438,100 @@ static void testPosedSurface(){
         assert(s.offset==fixed);
     }
 }
+static void testFollowingContact(){
+    // A stationary pose must not advance a contact a second time. A
+    // discontinuity discards the warm start, including the larger sleeve
+    // displacement. The single-pose path has no persistent state.
+    Strand s;
+    s.scale=1;s.shoulder=1;
+    s.cloth.push_back({{.05f,.90f,-.03f},{}});
+    s.cloth[0].w.index[0]=0;s.cloth[0].w.weight[0]=1;
+    s.used.insert(0);
+    s.skin={{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}};
+    s.blend.resize(1);s.offset.resize(1);s.posed.resize(1);
+    s.correction.resize(1);s.sums.resize(1);s.degree.resize(1);
+    s.followContactPose=true;s.continuous=true;s.shoulderLocks={0};
+    s.solve();
+    assert(s.priorPoints.size()==1&&s.priorOffsets==s.offset);
+    s.priorOffsets[0]={.06f,0,0};
+    s.skin[0][12]=.002f;
+    s.solve();
+    assert(s.offset[0][0]>0&&s.offset[0][0]<.06f);
+    auto start=s.offset;s.solve();
+    assert(s.offset==start);
+    s.skin[0][12]=.202f;s.solve();
+    assert(s.offset[0]==V{});
+    s.resetHistory();
+    assert(s.priorOffsets.empty()&&s.priorPoints.empty()&&s.priorSkin.empty());
+    s.continuous=false;s.solve();
+    assert(s.offset[0]==V{}&&s.priorOffsets.empty());
+
+    s.continuous=true;s.skin[0][12]=0;
+    s.skin.push_back(s.skin[0]);s.used.insert(1);
+    s.skin[1][12]=.04f;s.skin[1][14]=-.02f;
+    s.arms.push_back({1,1,{0,.85f,0},{0,.95f,0},.032f});
+    s.solve();
+    const auto active=s.skin;
+    const auto correction=s.offset;
+    auto count=s.contacts;
+    assert(count&&s.offset[0]!=V{});
+    s.solve();
+    assert(s.offset==correction&&s.contacts==count);
+    // Simulate a rebind to a rigid source palette, then restore A verbatim.
+    s.sourceContact=true;s.skin[1]=s.skin[0];assert(s.rigidRest());s.solve();
+    assert(s.offset[0]==V{}&&!s.contacts&&s.priorSkin.empty());
+    s.sourceContact=false;s.skin=active;s.solve();
+    assert(s.offset==correction&&s.contacts==count);
+}
+static void testSleeveEscape(){
+    for(bool pinned:{false,true}){
+        auto s=trapped();
+        s.torso.locks=s.sleeves.locks;
+        s.torso.adjacent=s.sleeves.adjacent;
+        slab(s.torso,.5f);
+        s.shoulder=0;
+        auto before=s.offset;
+        auto step=[&](size_t i,V d,V& current){
+            if(!pinned)current=s.add(current,d);
+            return s.add(s.posed[i],current);
+        };
+        ContactSearch::ProjectVertex project{step,s.offset};
+        s.freeSleeve(7,0,true,project);
+        assert(s.sleeves.crossings(s,1)==size_t(pinned));
+        assert(s.sleeves.remainingHits==7+size_t(pinned));
+        assert(s.torso.crossings(s,1)==0);
+        for(size_t i=3;i<6;i++)assert(s.offset[i]==before[i]);
+    }
+}
+static void testContactStep(){
+    // The first lock would hit the receiver at the tempered displacement.
+    // The second can move freely and must not inherit that pin.
+    for(int shell=0;shell<3;++shell){
+        auto s=trapped();s.offset.assign(6,V{.024f,0,0});
+        s.torso.adjacent=s.sleeves.adjacent;
+        s.rollShell.locks=s.sleeves.locks;s.rollShell.moved.resize(6);
+        auto& receiver=shell==0?s.torso:shell==1?s.sleeves:s.rollShell;
+        if(shell==1)s.sleeves.tree.clear();
+        s.sleeves.locks=s.torso.locks;s.sleeves.moved.resize(6);
+        slab(receiver,.0076f);
+        auto step=[&](size_t i,V d,V& current){
+            current=s.add(current,d);return s.add(s.posed[i],current);
+        };
+        ContactSearch::ProjectVertex project{step,s.offset};
+        std::vector<V> previous(6);
+        s.priorOffsets=s.offset;
+        s.easeStep(previous,{},true,project);
+        assert(s.offset==s.priorOffsets);
+        s.easeStep(previous,s.posed,true,project);
+        assert(receiver.crossings(s,1)==0);
+        assert(s.offset[0][0]>.0046f&&s.offset[0][0]<=.024f);
+        assert(s.offset[3][0]>.002f&&s.offset[3][0]<.009f);
+        assert(s.priorOffsets[3][0]==.024f);
+    }
+}
 int main(){
+    testContactStep();
+    testFollowingContact();testSleeveEscape();
     testOrderedSearch();
     testTrialStorage();
     testNewNeighbour();

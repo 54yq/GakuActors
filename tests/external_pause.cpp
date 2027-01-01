@@ -27,6 +27,26 @@ static motion::Api provider(){
 int main(){
     using Gate=GakuActors::ExternalVisibility;
     using Draw=Gate::Draw;
+    Gate::Offscreen lease;
+    bool enabled=false,failWrite=false;
+    unsigned writes=0;
+    auto sync=[&](bool sleep){
+        lease.sync(sleep,[&]{return enabled;},[&](bool on){
+            if(failWrite)throw 1;
+            ++writes;enabled=on;
+        });
+    };
+    sync(true);sync(false);
+    assert(!enabled&&!lease.changed&&!writes);
+    enabled=true;
+    sync(true);sync(true);
+    assert(!enabled&&lease.changed&&writes==1);
+    failWrite=true;
+    try{sync(false);assert(false);}catch(int){}
+    assert(lease.changed);
+    failWrite=false;
+    sync(false);sync(false);
+    assert(enabled&&!lease.changed&&writes==2);
     Gate gate;
     std::array draws{Draw::Disabled,Draw::Forced,Draw::Disabled};
     auto check=[&](bool diagnostic=false){

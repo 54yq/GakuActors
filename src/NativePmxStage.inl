@@ -3,6 +3,7 @@
 struct PmxStageDriver {
     pmx_model::Stage stage;
     pmx_model::Skin skin;
+    GripChannels::Mix grip{},wristErrorMm{};
     struct Stream {
         pmx_model::Skin::Part part;
         void *mesh{},*renderer{},*vertices{},*normals{},*tangents{};
@@ -82,7 +83,7 @@ float ExternalModelBaseScale(int controllerId)const{
     // private model root whose scale is invisible to the Stage director.
     return d.pmx.proxies.empty()?1.f:d.pmx.stage.displayScale;
 }
-void TickPmxStage(PmxStageDriver& p,int frame){
+void TickPmxStage(PmxStageDriver& p,int frame,GripChannels::Mix grip={},GripDriver* source=nullptr){
     if(p.failed||p.proxies.empty())return;
     using C=ExternalCloth;
     try{
@@ -99,8 +100,19 @@ void TickPmxStage(PmxStageDriver& p,int frame){
             p.carrier[p.stage.hips],p.carrier[torso],1,p.inherited):1;
         for(size_t i=0;i<p.carriers.size();++i)
             p.carrier[i]=p.stage.rigid(ExternalProportion::local(p.carrier[i],inherited),p.stage.carrierPivots[i]);
-        auto skin=p.stage.evaluate(p.carrier,pmx_model::Stage::Input::Native);
+        auto handle=source?GripFrame(*source,grip):std::nullopt;
+        if(handle)for(int k=0;k<12;++k)(*handle)[k]*=p.stage.displayScale*inherited;
+        auto skin=p.stage.evaluate(p.carrier,pmx_model::Stage::Input::Native,grip,handle?&*handle:nullptr);
         if(skin.size()!=p.stage.pivots.size())throw std::runtime_error("PMX evaluated palette mismatch");
+        p.grip=grip;p.wristErrorMm={};
+        for(int side=0;side<2;++side){
+            int h=p.stage.grip.arms[side].hand;
+            if(h<0||grip[side]<=0)continue;
+            auto target=C::point(p.carrier[h],p.stage.carrierPivots[h]);
+            auto actual=C::mul(C::point(skin[h],p.stage.pivots[h]),p.stage.displayScale);
+            auto error=C::sub(actual,target);
+            p.wristErrorMm[side]=1000.f*inherited*std::sqrt(C::dot(error,error));
+        }
         auto stageLocal=[&](size_t i,const RigMatrix& m,const RigPoint& position){
             auto& value=p.next.at(i);
             value.position=position;

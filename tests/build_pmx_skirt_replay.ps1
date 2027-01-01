@@ -33,13 +33,13 @@ try {
         Copy-Item -LiteralPath "$src/ExternalRig.cpp" -Destination $probe
         $hem = Get-Content -LiteralPath "$src/ExternalJacketHem.hpp" -Raw -Encoding utf8
         $guard = 'panels.empty()||rig.profile=="PMX"||'
-        $weight = 'float w=mass*t*t*(3.f-2.f*t)*.9f/std::sqrt(1.f+reach);'
+        $weight = 'float w=mass*t*t*(3.f-2.f*t)*.9f/attenuation;'
         foreach ($key in @($guard,$weight)) {
             if ($hem.IndexOf($key) -lt 0 -or $hem.IndexOf($key) -ne $hem.LastIndexOf($key)) {
                 throw 'Recheck jacket applicability and weighting against the current source.'
             }
         }
-        $hem = $hem.Replace($guard,'panels.empty()||').Replace($weight,'(void)reach; float w=mass*t*t*(3.f-2.f*t);')
+        $hem = $hem.Replace($guard,'panels.empty()||').Replace($weight,'(void)attenuation; float w=mass*t*t*(3.f-2.f*t);')
         Set-Content -LiteralPath "$probe/ExternalJacketHem.hpp" -Value $hem -NoNewline -Encoding utf8NoBOM
         Invoke-ReplayCompile @('/c',"$probe/ExternalRig.cpp",'/Fojacket/ExternalRig.obj')
         Invoke-ReplayCompile @('/DGAKU_TEST_PMX_JACKET',$test,'/Fojacket/pmx_skirt_replay.obj',

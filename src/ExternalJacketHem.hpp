@@ -4,18 +4,18 @@
 #include <cmath>
 
 namespace GakuActors {
-// No carrier skirt: use the last complete circumferential row of swinging
-// jacket bones. Adjacent panels share a quadratic B-spline even at the
-// rear seam. The fourth influence is the belt, never a second simulator.
+// No carrier skirt: borrow only complete circumferential rows of existing
+// Swing chains. Keep the fourth influence for the belt.
 struct ExternalJacketHem {
     struct Knot { float angle, height; std::string name; int id{}; };
     std::vector<Knot> ring;
+    std::vector<std::vector<Knot>> rows;
     RigPoint hip{};
     int belt{};
 
     bool prepare(const std::map<std::string,RigPoint>& pivots){
         hip=pivots.at("Hips");
-        ring.clear();
+        ring.clear();rows.clear();
         for(int level=1;level<=8;++level){
             std::vector<Knot> row;
             for(auto side:{"Left","Right"})for(auto sector:{"Front","FrontSide","BackSide","Back"}){
@@ -35,12 +35,26 @@ struct ExternalJacketHem {
                 last=k.angle;
             }
             if(!closed)break;
+            // Root transforms belong to the upper body. Start below them,
+            // and never interpolate between mismatched sectors.
+            if(level>1){
+                if(!rows.empty()){
+                    bool aligned=row.size()==rows.back().size();
+                    for(size_t j=0;aligned&&j<row.size();++j){
+                        auto& p=rows.back()[j];
+                        aligned=p.name.substr(0,p.name.size()-3)==row[j].name.substr(0,row[j].name.size()-3)
+                            &&p.height>row[j].height+.001f;
+                    }
+                    if(!aligned)rows.clear();
+                }
+                rows.push_back(row);
+            }
             ring=std::move(row);
         }
         return !ring.empty()&&std::all_of(ring.begin(),ring.end(),[&](auto& k){return k.height<hip[1]-.01f;});
     }
 
-    void distribute(RigPoint v,float mass,const auto& add)const{
+    void distribute(RigPoint v,float mass,const auto& add,bool coupled=false)const{
         float x=v[0]-hip[0],z=v[2]-hip[2],angle=std::atan2(x,z);
         int count=int(ring.size()),k=0;
         while(k<count&&ring[k].angle<angle)++k;
@@ -62,8 +76,30 @@ struct ExternalJacketHem {
         // panel otherwise extrapolates the jacket's short lever, folding
         // adjacent triangles before the collision pass can respond.
         float reach=(x*x+z*z+depth*depth)/(3.f*span*span);
-        float w=mass*t*t*(3.f-2.f*t)*.9f/std::sqrt(1.f+reach);
+        // Use a fourth-power rolloff for independent panels: less loss
+        // near the carrier, same asymptotic lever bound (0.9*sqrt(3)*span).
+        // Attached ornaments share contact history with the hem. Preserve
+        // their fitted response, including the exact previous arithmetic.
+        float attenuation=coupled?std::sqrt(1.f+reach):std::sqrt(std::sqrt(1.f+reach*reach));
+        float w=mass*t*t*(3.f-2.f*t)*.9f/attenuation;
         add(belt,mass-w);
+        if(!coupled&&rows.size()>1){
+            // Triangulate the angular/height cell. Three nonnegative
+            // weights interpolate both axes continuously, including the
+            // wrap seam, without dropping a driver at the four-bone limit.
+            int right=k+(angle>a(k)),left=right-1;
+            float u=std::clamp((angle-a(left))/(a(right)-a(left)),0.f,1.f);
+            left=(left+count)%count;right%=count;
+            auto y=[&](size_t j){return std::lerp(rows[j][left].height,rows[j][right].height,u);};
+            size_t j=1;
+            while(j+1<rows.size()&&v[1]<y(j))++j;
+            float h=std::clamp((y(j-1)-v[1])/(y(j-1)-y(j)),0.f,1.f);
+            add(rows[j-1][left].id,w*(1-std::max(u,h)));
+            add(rows[j][right].id,w*std::min(u,h));
+            if(u>h)add(rows[j-1][right].id,w*(u-h));
+            else add(rows[j][left].id,w*(h-u));
+            return;
+        }
         add(at(k-1).id,w*l);add(at(k).id,w*c);add(at(k+1).id,w*r);
     }
 
@@ -72,8 +108,11 @@ struct ExternalJacketHem {
     }
     void fit(ExternalRig& rig,RigPlan& plan,const TargetRig& target,
              const std::map<std::string,RigPoint>& pivots,std::map<std::string,int>& ids,
-             const std::vector<std::pair<size_t,size_t>>& panels){
+             const std::vector<std::pair<size_t,size_t>>& panels,bool coupled){
         if(panels.empty()||rig.profile=="PMX"||!pivots.contains("Hips")||!ids.contains("Hips")||!prepare(pivots))return;
+        if(coupled||rig.profile!="SCSP"||rows.size()<2||
+           std::none_of(panels.begin(),panels.end(),[&](auto p){return rig.parts[p.first].meshName=="skirt";}))
+            rows.clear();
         bool bound=false;
         std::map<int,std::map<int,float>> votes;
         for(auto [p,j]:panels){
@@ -85,11 +124,13 @@ struct ExternalJacketHem {
             if(!(mass>0))continue;
             if(!bound){
                 belt=ids.at("Hips");
-                for(auto& k:ring){
+                auto bind=[&](Knot& k){
                     auto [it,fresh]=ids.emplace(k.name,int(plan.targets.size()));
                     if(fresh){plan.targets.push_back(k.name);plan.bones.push_back(target.at(k.name));}
                     k.id=it->second;
-                }
+                };
+                for(auto& k:ring)bind(k);
+                for(auto& row:rows)for(auto& k:row)bind(k);
                 bound=true;
             }
             std::array<std::pair<float,int>,7> weights{};
@@ -100,7 +141,7 @@ struct ExternalJacketHem {
                 weights.at(count++)={amount,id};
             };
             for(int s=0;s<4;++s)if(w.weight[s]>0&&!jacket(plan.targets[w.index[s]]))add(w.index[s],w.weight[s]);
-            distribute(part.vertices[j],mass,add);
+            distribute(part.vertices[j],mass,add,coupled);
             std::sort(weights.begin(),weights.begin()+count,std::greater<>());
             float sum=0;
             for(int i=0;i<4;++i){

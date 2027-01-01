@@ -34,12 +34,16 @@
 #include "NativeSkirtSkin.hpp"
 #include "ExternalHair.hpp"
 #include "ExternalScsp.hpp"
+#include "ExternalScspEye.hpp"
 #include "ExternalOutline.hpp"
 #include "ExternalEyeHighlight.hpp"
+#include "ExternalEyeVisibility.hpp"
 #include "ExternalSekaiFace.hpp"
 #include "ExternalHairDraw.hpp"
 #include "ScspJacket.hpp"
 #include "TranslatorFit.hpp"
+#include "ExternalFaceTuning.hpp"
+#include "ExternalScspTeeth.hpp"
 
 #include "ScenePropScan.hpp"
 

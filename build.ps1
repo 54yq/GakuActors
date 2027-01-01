@@ -67,6 +67,12 @@ try {
         if($LASTEXITCODE -ne 0){throw 'External skirt tests did not compile.'}
         & (Join-Path $OutputRoot 'external_skirt_layers.exe')
         if($LASTEXITCODE -ne 0){throw 'External skirt tests failed.'}
+        foreach($name in 'actor_surface_fit','eye_visibility','pmx_grip','external_hair_roots','pmx_jaw'){
+            & $compiler @common (Join-Path $repo "tests/$name.cpp") "/Fo$OutputRoot/obj/$name.obj" "/Fe$OutputRoot/$name.exe"
+            if($LASTEXITCODE -ne 0){throw "Build failed for $name"}
+            & (Join-Path $OutputRoot "$name.exe")
+            if($LASTEXITCODE -ne 0){throw "Tests failed for $name"}
+        }
         & $compiler @common (Join-Path $repo 'tests/eye_highlight.cpp') "/Fo$OutputRoot/obj/eye_highlight.obj" "/Fe$OutputRoot/eye_highlight.exe"
         if($LASTEXITCODE -ne 0){throw 'eye_highlight tests did not compile.'}
         & (Join-Path $OutputRoot 'eye_highlight.exe')
@@ -125,6 +131,11 @@ try {
         if($LASTEXITCODE -ne 0){throw 'Startup policy tests did not compile.'}
         & (Join-Path $OutputRoot 'startup_policy_tests.exe')
         if($LASTEXITCODE -ne 0){throw 'Startup policy tests failed.'}
+        $faceUiObjects=@('imgui','imgui_draw','imgui_widgets','imgui_tables') | ForEach-Object {Join-Path $OutputRoot "startup-obj/$_.obj"}
+        & $compiler @common /bigobj (Join-Path $repo 'tests/face_tuning_ui.cpp') @faceUiObjects "/Fo$OutputRoot/obj/face-tuning-ui.obj" "/Fe$OutputRoot/face_tuning_ui.exe" user32.lib imm32.lib dwmapi.lib
+        if($LASTEXITCODE -ne 0){throw 'Face tuning UI tests did not compile.'}
+        & (Join-Path $OutputRoot 'face_tuning_ui.exe')
+        if($LASTEXITCODE -ne 0){throw 'Face tuning UI tests failed.'}
         & $compiler @common (Join-Path $repo 'tests/desktop_transport_child.cpp') "/Fo$OutputRoot/obj/transport-child.obj" "/Fe$OutputRoot/desktop_transport_child.exe"
         if($LASTEXITCODE -ne 0){throw 'Desktop transport child did not compile.'}
         & $compiler @common (Join-Path $repo 'tests/desktop_transport_tests.cpp') "/Fo$OutputRoot/obj/transport-test.obj" "/Fe$OutputRoot/desktop_transport_tests.exe"

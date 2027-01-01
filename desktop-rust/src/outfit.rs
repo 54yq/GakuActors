@@ -436,6 +436,7 @@ pub fn init(ui: &Manager, people: Vec<Value>, cards: Vec<Value>, key: &str) {
 }
 
 pub fn init_mode(ui: &Manager, people: Vec<Value>, cards: Vec<Value>, key: &str, mode: OpenMode) {
+    ui.set_saved_actor(0);
     let snapshot = data(ui);
     let native_char = s(&snapshot, "native_char").to_owned();
     let native_preset = s(&snapshot, "native_preset").to_owned();
@@ -899,39 +900,17 @@ fn switch_kind_with_donor(ui: &Manager, native: bool, donor_card: Option<&str>) 
     }
 }
 
-fn same_outfit(look: &Value, base: &Value, req: &Value) -> bool {
-    if look["base"] != base["key"] {
-        return false;
-    }
-    if let Some(id) = req["parts"]["dress"].as_str() {
-        return look["parts"]["dress"] == id;
-    }
-    if req["whole"] == true {
-        return look["card"] == req["card"];
-    }
-    if req["native"].is_object() {
-        let has_body = |v: &Value| v["mask"].as_u64().unwrap_or(0) & 16 != 0;
-        if has_body(req) {
-            return has_body(look) && look["card"] == req["donor"];
-        }
-        if has_body(look) {
-            return false;
-        }
-        let native = &req["native"];
-        if !s(native, "body").is_empty() {
-            return look["body"] == native["body"];
-        }
-        if !s(look, "bodyAsset").is_empty() {
-            return look["bodyAsset"] == native["bodyAsset"];
-        }
-        return s(look, "body").is_empty() && look["preset"] == native["id"];
-    }
-    false
+// Serialize the whole read/modify/rename across the regular and Lab desktops.
+fn edit_lock() -> Result<fs::File, String> {
+    let lock = fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .open(file().with_extension("json.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|_| "另一窗口正在修改预设，请稍后重试".to_owned())?;
+    Ok(lock)
 }
 
 fn read_items() -> Result<Vec<Value>, String> {
     let path = file();
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(vec![]);
     }
     serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
@@ -946,13 +925,30 @@ fn write_items(items: &[Value]) -> Result<(), String> {
 
 pub fn saved(ui: &Manager) {
     let d = data(ui);
-    let req = request(ui).unwrap_or_default();
-    let base = current_base(ui, &d);
-    let items = read_items()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|v| same_outfit(&v["look"], base, &req))
-        .collect::<Vec<_>>();
+    let old: Vec<String> = serde_json::from_str(ui.get_saved_keys().as_str()).unwrap_or_default();
+    let selected = old.get(ui.get_saved_actor() as usize);
+    let mut items = read_items().unwrap_or_else(|e| {
+        ui.set_mix_status(format!("无法读取预设：{e}").into());
+        Vec::new()
+    });
+    let mut keys = vec![String::new()];
+    let mut labels = vec!["全部角色".to_owned()];
+    let bases = rows(&d, "bases");
+    for item in &items {
+        let key = s(&item["look"], "base");
+        if keys.iter().any(|k| k == key) { continue; }
+        let label = bases.iter().find(|b| b["key"] == key)
+            .map(|b| s(b, "label")).filter(|v| !v.is_empty()).unwrap_or(key);
+        labels.push(if key.starts_with("native:") { label.to_owned() } else { format!("[外部] {label}") });
+        keys.push(key.to_owned());
+    }
+    let index = keys.iter().position(|k| Some(k) == selected).unwrap_or(0);
+    if index > 0 {
+        items.retain(|v| v["look"]["base"] == keys[index]);
+    }
+    ui.set_saved_keys(json!(keys).to_string().into());
+    ui.set_saved_actors(strings(labels));
+    ui.set_saved_actor(index as i32);
     ui.set_saved_data(json!(items).to_string().into());
     ui.set_mix_saved(strings(
         std::iter::once("我的预设".into())
@@ -965,16 +961,16 @@ pub fn saved(ui: &Manager) {
 
 fn selected_item(ui: &Manager, idx: i32) -> Result<Value, String> {
     let item = serde_json::from_str::<Value>(ui.get_saved_data().as_str()).unwrap_or_default();
-    let v = &item[(idx - 1) as usize];
-    let d = data(ui);
-    if !v.is_object() || !same_outfit(&v["look"], current_base(ui, &d), &request(ui).unwrap_or_default()) {
-        return Err("预设与当前服装不匹配".into());
+    let v = &item[idx.saturating_sub(1) as usize];
+    if !v["look"]["base"].is_string() {
+        return Err("请选择有效预设".into());
     }
     Ok(v.clone())
 }
 
 pub fn delete(ui: &Manager) -> Result<(), String> {
     let item = selected_item(ui, ui.get_delete_index())?;
+    let _lock = edit_lock()?;
     let mut items = read_items()?;
     let i = items.iter().position(|v| v == &item).ok_or("预设已变化，请重新选择")?;
     items.remove(i);
@@ -987,6 +983,7 @@ pub fn save(ui: &Manager) -> Result<(), String> {
     let d = data(ui);
     let req = request(ui).ok_or("请选择完整搭配")?;
     let base = current_base(ui, &d);
+    let _lock = edit_lock()?;
     let mut items = read_items()?;
     let mut look = json!({
         "base": base["key"],
@@ -1027,6 +1024,7 @@ pub fn save(ui: &Manager) -> Result<(), String> {
     write_items(&items)?;
     ui.set_save_name("".into());
     ui.set_naming(false);
+    ui.set_saved_actor(0);
     saved(ui);
     Ok(())
 }
@@ -1059,9 +1057,13 @@ pub fn restore(ui: &Manager) -> Result<(), String> {
     if base["looks"].is_array() {
         head = rows(&base, "looks")
             .iter()
-            .position(|p| p["id"] == l["preset"] && p["head"] == l["head"])
+            .position(|p| p["id"] == l["preset"] && p["head"] == l["head"]
+                && (p["id"] == "catalog-outfit" || (p["body"] == l["body"]
+                    && (s(l, "bodyAsset").is_empty() || p["bodyAsset"] == l["bodyAsset"]))))
+            .or_else(|| rows(&base, "looks").iter().position(|p|
+                p["id"] == "catalog-outfit" && p["head"] == l["head"] && !s(l, "body").is_empty()))
             .ok_or(missing)?;
-        if l["preset"] == "catalog-outfit" && base["looks"][head]["body"] != l["body"] {
+        if base["looks"][head]["body"] != l["body"] {
             body = 1 + rows(&base, "bodies")
                 .iter()
                 .position(|p| p["id"] == l["body"])
@@ -1088,6 +1090,14 @@ pub fn restore(ui: &Manager) -> Result<(), String> {
         if j >= people.len() {
             return Err(missing.into());
         }
+        // Anchor the slot choices to the saved dress, not the entry card.
+        let presets = rows(&people[j], "presets");
+        let anchor = presets.iter().find(|p| p["parts"] == l["parts"])
+            .or_else(|| presets.iter().find(|p| p["parts"]["dress"] == l["parts"]["dress"]));
+        if let Some(p) = anchor {
+            d["selected"] = p["id"].clone();
+            d["source_card"] = p["id"].clone();
+        }
         let local = scoped(&people, j, &d["selected"], false);
         let cross = l["cross"] == true
             || l["parts"].as_object().ok_or(missing)?.iter().any(|(k, v)| {
@@ -1096,19 +1106,29 @@ pub fn restore(ui: &Manager) -> Result<(), String> {
                     .any(|r| r["key"] == *k && rows(r, "choices").iter().any(|c| c["id"] == *v))
             });
         let person = scoped(&people, j, &d["selected"], cross);
-        for slot in rows(&person, "slots") {
+        let slots = rows(&person, "slots");
+        if l["parts"].as_object().ok_or(missing)?.iter().any(|(key, id)|
+            id != "" && !slots.iter().any(|slot| slot["key"] == *key)) {
+            return Err(missing.into());
+        }
+        for slot in slots {
             let id = s(&l["parts"], s(&slot, "key"));
             choices.push(rows(&slot, "choices").iter().position(|c| c["id"] == id).ok_or(missing)?);
         }
         ui.set_cross_parts(cross);
     }
-    let saved_index = ui.get_mix_saved_index();
+    if base["looks"].is_array() {
+        d["donor_target"] = l["card"].clone();
+        d["native_char"] = base["looks"][head]["character"].clone();
+        d["native_preset"] = l["preset"].clone();
+    }
     let is_native = base["looks"].is_array();
     let is_full = base["full"].is_array();
     let visible = sync_visible_bases(ui, &mut d, is_native);
     ui.set_mix_data(d.to_string().into());
     ui.set_wear_mode(is_native);
     ui.set_mix_full(is_full);
+    ui.set_mix_pick_native(is_native && donor_idx > 0);
     if !is_full {
         let vis_idx = visible.iter().position(|&bi| bi == i).ok_or(missing)?;
         ui.set_mix_base(vis_idx as i32);
@@ -1136,7 +1156,8 @@ pub fn restore(ui: &Manager) -> Result<(), String> {
         wardrobe::action(ui, "outfit-pick", &format!("{i}:{n}"));
     }
     saved(ui);
-    ui.set_mix_saved_index(saved_index);
+    let shown: Vec<Value> = serde_json::from_str(ui.get_saved_data().as_str()).unwrap_or_default();
+    ui.set_mix_saved_index(shown.iter().position(|item| item == &v).map_or(0, |i| i as i32 + 1));
     ui.set_closet_tab(2);
     Ok(())
 }
@@ -1152,18 +1173,6 @@ fn restored_ids(l: &Value, bits: u64) -> [String; 4] {
                 .to_owned()
         }
     })
-}
-
-#[test]
-fn asset_only_outfits_are_scoped_by_body_or_legacy_preset() {
-    let base = json!({"key": "native:hmsz"});
-    let current = json!({"native": {"id": "one", "body": "", "bodyAsset": "blue"}});
-    let mut saved = json!({"base": "native:hmsz", "body": "", "preset": "two"});
-    assert!(!same_outfit(&saved, &base, &current));
-    saved["bodyAsset"] = json!("blue");
-    assert!(same_outfit(&saved, &base, &current));
-    saved["bodyAsset"] = json!("red");
-    assert!(!same_outfit(&saved, &base, &current));
 }
 
 #[test]

@@ -8,11 +8,13 @@
 #include "PmxArmFit.hpp"
 #include "ExternalThumbFit.hpp"
 #include "ExternalFingerFit.hpp"
+#include "ExternalSekaiCuff.hpp"
 #include "ExternalScspPads.hpp"
 #include "ExternalShoulderFit.hpp"
 #include "ExternalSwing.hpp"
 #include "NativeSkirtSkin.hpp"
 #include "RearHairFit.hpp"
+#include "ExternalHairRoots.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cctype>
@@ -173,6 +175,11 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
         }
     }
     const bool useNative=native&&!native->source.empty()&&!panels.empty();
+    std::vector<NativeSkirtSkin::SourceCorner> sourcePanels;
+    if(useNative&&rig.profile!="PMX"){
+        sourcePanels.reserve(panels.size());
+        for(auto [i,j]:panels)sourcePanels.push_back({rig.parts[i].vertices[j],rig.parts[i].skin[j]});
+    }
     auto aliases=Aliases(rig.profile);
     // MLTD encodes rotation channels in the exported helper names.
     // Twist is not wrist flexion, even when the helper is near the hand.
@@ -842,7 +849,8 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
             }
         }
     }
-    if(!useNative&&!skirtChain)ExternalJacketHem{}.fit(rig,plan,target,to,unique,panels);
+    if(!useNative&&!skirtChain)
+        ExternalJacketHem{}.fit(rig,plan,target,to,unique,panels,!drapeSource.links.empty());
     // Fit a chain of overlapping collision sections to the imported torso.
     // Project the contact response into carrier-local skin weights. Do not
     // mutate the native actor's shared Swing collision lists.
@@ -976,13 +984,17 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
                 }
                 if(hair&&unique.count("Head"))
                     RearHairFit::apply(part,unique.at("Spine2"),unique.at("Head"),shoulder[1],width,rearReserve,wingJoint);
+                if(hair&&rig.profile!="PMX")
+                    ExternalHairRoots::fit(part,unique,shoulder[1],to.at("Head"),width,rig.parts,strands);
             }
         }
     }
+    // Independent SCSP panels solve clearance against posed legs.
+    // Preserve the fitted spacing of ornaments sewn to their panels.
     // Fit tight hems to the converted thigh envelope in bind space.
     // Sample support planes on the actual leg surfaces, excluding Swing
     // panels. Keep the waist and the inside of capped underskirts intact.
-    if(!useNative&&to.count("LeftUpLeg")&&to.count("RightUpLeg")){
+    if((rig.profile!="SCSP"||!drapeSource.links.empty())&&!useNative&&to.count("LeftUpLeg")&&to.count("RightUpLeg")){
         auto hip=to.at("LeftUpLeg");
         float scale=std::clamp(std::abs(hip[0])/.072f,.7f,1.4f);
         struct Plane {float x,z,h=-1;};
@@ -1430,7 +1442,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
     // Matching ankle pivots leaves the original heel height below the
     // carrier floor. Keep the shoe rigid and fade the displacement into
     // the lower leg. Never use a skirt hem or a detached prop as a sole.
-    if(rig.profile=="MLTD"||rig.profile=="SCSP"||rig.profile=="CGSS"||rig.profile=="UMA"){
+    if(rig.profile=="MLTD"||rig.profile=="SCSP"||rig.profile=="CGSS"||rig.profile=="UMA"||rig.profile=="SEKAI"){
         struct Contact {float ankle,shin,sole=1;int samples=0;};
         Contact feet[2]{};
         std::vector<int> region(plan.targets.size(),-1);
@@ -1497,8 +1509,9 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
     if(useNative){
         auto cuffs=native->apply(rig,target,plan,unique,panels);
         if(to.count("LeftUpLeg")&&to.count("RightUpLeg")){
-            NativeSkirtSkin::clearThighs(rig,panels,to.at("LeftUpLeg"),to.at("RightUpLeg"),cuffs);
+            NativeSkirtSkin::clearThighs(rig,panels,to.at("LeftUpLeg"),to.at("RightUpLeg"),cuffs,!drapeSource.links.empty());
             NativeSkirtSkin::matchLining(rig,panels,plan,std::abs(to.at("LeftUpLeg")[0]-to.at("RightUpLeg")[0])*.5f);
+            if(cuffs.anchors.empty())NativeSkirtSkin::keepSeams(rig,panels,sourcePanels);
         }
     }
     for(auto& part:rig.parts)for(auto& w:part.skin)for(int j=0;j<4;j++)if(w.weight[j]>0){
@@ -1515,6 +1528,7 @@ RigPlan FitExternalRig(ExternalRig& rig,const TargetRig& target,const NativeSkir
     }
     FingerFit::fitScspPads(rig,plan);
     FingerFit::matchScspHandSeams(rig,handSeams);
+    SekaiCuff::fit(rig,plan,to);
     plan.drapes=drapeSource.fitted(rig);
     for(auto [i,j]:panels)plan.panels.insert(rig.parts.at(i).vertices.at(j));
     return plan;

@@ -4,6 +4,28 @@
 #include <iostream>
 #include <cassert>
 using namespace GakuActors;
+static void roundedMaterialCorners(){
+    ExternalRig rig;
+    rig.bones={"a","b","a"};
+    rig.parts.resize(5);
+    std::vector<std::pair<size_t,size_t>> panels;
+    std::vector<NativeSkirtSkin::SourceCorner> source;
+    for(size_t i=0;i<rig.parts.size();++i){
+        auto& part=rig.parts[i];
+        part.vertices={{.1f,0,0}};
+        part.skin={RigWeight{{1},{int(i)}}};
+        panels.emplace_back(i,0);
+        source.push_back({{.05f,0,0},RigWeight{{1},{0}}});
+    }
+    source[1].point[0]=std::nextafter(.05f,1.f);
+    source[1].skin.index[0]=2;
+    source[2].skin.index[0]=1;
+    source[3].point[0]+=.001f;
+    rig.parts[4].vertices[0][0]+=.001f;
+    NativeSkirtSkin::keepSeams(rig,panels,source);
+    assert(rig.parts[1].skin[0].index[0]==0);
+    for(int i=2;i<5;++i)assert(rig.parts[i].skin[0].index[0]==i);
+}
 static void panelContinuity(){
     std::vector<RigWeight> weights(4);
     for(int i=0;i<4;i++){weights[i].index[0]=i;weights[i].weight[0]=1;}
@@ -25,16 +47,25 @@ static void fixedBoundary(){
     assert(w[0].index[1]==2&&w[0].weight[1]>.4f&&w[0].weight[1]<.46f);
     for(int i=1;i<3;i++)assert(w[i].weight[0]==1&&w[i].index[0]==i);
 }
-static void thighReserve(){
-    ExternalRig rig;
+static void thighBindingPreservesShape(){
+    ExternalRig rig;rig.profile="SCSP";
     auto& part=rig.parts.emplace_back();
     part.vertices={{.12f,.73f,0},{.12f,.73f,0},{.12f,.73f,0},{0,.73f,0},{.12f,.94f,0},{.28f,.73f,0}};
     auto before=part.vertices;
     NativeSkirtSkin::clearThighs(rig,{{0,0},{0,1},{0,3},{0,4},{0,5}},
                                  {-.072f,.88f,0},{.072f,.88f,0});
-    assert(part.vertices[0]==part.vertices[1]);
-    assert(part.vertices[0][0]>.13f&&part.vertices[0][0]<.144f);
-    for(size_t j=2;j<before.size();++j)assert(part.vertices[j]==before[j]);
+    assert(part.vertices==before);
+    auto control=rig;
+    control.profile="CGSS";
+    NativeSkirtSkin::clearThighs(control,{{0,0},{0,1},{0,3},{0,4},{0,5}},
+                                 {-.072f,.88f,0},{.072f,.88f,0});
+    const auto& v=control.parts[0].vertices;
+    assert(v[0]==v[1]&&v[0][0]>.13f&&v[0][0]<.144f);
+    for(size_t j=2;j<v.size();++j)assert(v[j]==before[j]);
+    auto coupled=rig;
+    NativeSkirtSkin::clearThighs(coupled,{{0,0},{0,1},{0,3},{0,4},{0,5}},
+                                 {-.072f,.88f,0},{.072f,.88f,0},{},true);
+    assert(coupled.parts[0].vertices==v);
     part.vertices={{.07f,.73f,.12f},{-.07f,.73f,.12f},{.07f,.73f,-.12f}};
     part.skin.resize(3);
     for(auto& w:part.skin)w.weight[0]=1;
@@ -113,7 +144,7 @@ static void strandSupport(){
 }
 int wmain(int argc,wchar_t** argv){
     registeredLining();strandSupport();
-    panelContinuity();fixedBoundary();thighReserve();
+    roundedMaterialCorners();panelContinuity();fixedBoundary();thighBindingPreservesShape();
     if(argc<7)return 2;
     TargetRig target;
     for(int i:{2,3}){

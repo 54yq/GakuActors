@@ -1,68 +1,38 @@
 #include <nlohmann/json.hpp>
 #include "ExternalScsp.hpp"
 #include "ExternalFbx.hpp"
+#include "ExternalSkinLight.hpp"
 #include <cassert>
 #include <iostream>
 using namespace GakuActors;
 
-static void checkFaceLight(){
-    using FL=Scsp::FaceLight;
-    const RigMatrix eye={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-2,1};
-    const RigPoint center{0,0,-2};
-    const FL::V global={.3f,1.f,.838f,.2f};
-    auto eval=[&](FL::V dir,RigPoint p,bool ortho=false){
-        return FL::sample({dir,global},eye,p,ortho,eye);
-    };
-    assert(eval({0,0,1,0},center)==global);
-    assert(eval({1,0,0,0},center)[0]==1.f);
-    auto dark=eval({0,0,-1,0},center);
-    assert(dark[0]>1.9f);
-    for(int i=1;i<4;++i)assert(dark[i]==global[i]);
-    assert(eval({0,0,0,1},center)==global);
-    assert(eval({1,0,0,0},{})==global);
-    assert(eval({0,0,1,0},{0,1,0})==global);
-    assert(eval({0,0,NAN,0},center)==global);
-    assert(FL::sample({{1,0,0,0},global},eye,center,false,{})==global);
-    // Perspective rays change off axis, orthographic and world-space
-    // lights do not. Mirror the X and Z axes together for the rear view.
-    auto side=eval({1,0,0,0},{2,0,-2});
-    assert(side[0]>1.69f&&side[0]<1.72f);
-    assert(eval({1,0,0,0},{2,0,-2},true)[0]==1.f);
-    assert(eval({1,0,0,1},{2,0,-2})[0]==1.f);
-    auto rear=eye;rear[0]=rear[10]=-1;
-    assert(FL::sample({{0,0,1,0},global},rear,center,false,eye)==dark);
-    assert(FL::sample({{0,0,1,1},global},rear,center,false,eye)==global);
-    auto scaled=eye;scaled[10]=.37f;
-    assert(FL::sample({{0,0,-1,0},global},eye,center,false,scaled)==dark);
-    float last=3;
-    for(int i=-1000;i<=1000;++i){
-        float c=.001f*i;
-        auto value=eval({std::sqrt(std::max(0.f,1-c*c)),0,c,0},center);
-        assert(value[0]<=last&&value[0]>=global[0]);
-        last=value[0];
-    }
-}
-
 static void checkFaceShade(){
-    checkFaceLight();
     using Json=nlohmann::json;
     const std::string key="face/08_face_00_col";
     auto legacy=Json::object();
     auto card=Json{{"scspFaceShadeOn",{{key,false},{"face/other",true}}}};
-    assert(Scsp::maskOnlyFace(card,key,false,false));
-    assert(!Scsp::maskOnlyFace(card,key,true,true));
-    assert(!Scsp::maskOnlyFace(card,"face/other",true,false));
-    assert(!Scsp::maskOnlyFace(card,"face/09_face_00_col",true,false));
-    assert(!Scsp::maskOnlyFace(card,"bodyskin/08_face_00_col",true,false));
-    assert(Scsp::maskOnlyFace(legacy,key,true,false));
-    assert(!Scsp::maskOnlyFace(legacy,key,false,false));
-    assert(!Scsp::maskOnlyFace(legacy,key,true,true));
-    assert(!Scsp::maskOnlyFace(legacy,"face/_face_00_col",true,false));
-    assert(!Scsp::maskOnlyFace(legacy,"face/8_face_01_col",true,false));
+    const int lit=Scsp::faceShadeBase(card,key,false,false,205);
+    assert(lit==188);
+    assert(Scsp::faceShadeBase(card,key,false,true,128)==128);
+    assert(Scsp::faceShadeBase(card,key,true,true,173)==173);
+    assert(Scsp::faceShadeBase(card,"face/other",true,false,205)==205);
+    assert(Scsp::faceShadeBase(card,"face/09_face_00_col",true,false,205)==205);
+    assert(Scsp::faceShadeBase(card,"bodyskin/08_face_00_col",true,false,205)==205);
+    assert(Scsp::faceShadeBase(legacy,key,true,false,205)==188);
+    assert(Scsp::faceShadeBase(legacy,key,false,false,205)==205);
+    assert(Scsp::faceShadeBase(legacy,key,true,true,192)==192);
+    assert(Scsp::faceShadeBase(legacy,"face/_face_00_col",true,false,205)==205);
+    assert(Scsp::faceShadeBase(legacy,"face/8_face_01_col",true,false,205)==205);
     for(auto value:{Json::object(),Json(false),Json(nullptr),Json{{key,0}},Json{{key,"false"}}}){
         card["scspFaceShadeOn"]=value;
-        assert(!Scsp::maskOnlyFace(card,key,true,false));
+        assert(Scsp::faceShadeBase(card,key,true,false,205)==205);
     }
+    assert(Scsp::shadowRed(lit,255,1)==188);
+    assert(SkinLight::definition(Scsp::shadowRed(lit,255,1),128)[0]==223);
+    assert(Scsp::shadowRed(lit,0,1)==0);
+    assert(Scsp::shadowRed(lit,0,0)==188);
+    for(int r=0;r<=255;++r)
+        assert(std::abs(Scsp::shadowRed(lit,static_cast<unsigned char>(r),1)-188.f*r/255)<.001f);
     assert(Scsp::shadowRed(255,0,1)==0);
     assert(Scsp::shadowRed(255,255,1)==255);
     assert(std::abs(Scsp::shadowRed(255,127,1)-127)<.001f);

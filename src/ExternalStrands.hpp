@@ -10,7 +10,7 @@
 
 namespace GakuActors {
 // Correct only deep intersections after native Swing. The carrier, bind pose
-// and authoring mesh remain untouched. No time integration or pose history.
+// and authoring mesh remain untouched. Optional history seeds only the contact pass.
 struct ExternalStrands : ExternalCloth {
     uint64_t sleeveSearchNs{},surfaceRepairNs{};
     ExternalTorso torso,sleeves,rollShell;
@@ -205,6 +205,19 @@ struct ExternalStrands : ExternalCloth {
                     if(dist<best){best=dist;bone=k;}
                 }
                 transfer.push_back({bone,spine,weight});
+            }
+        }
+        followContactPose=rig.profile!="PMX";
+        if(followContactPose&&spine>=0&&used.count(spine)&&!torso.tree.empty()){
+            shoulderGuide=spine;
+            for(size_t i=0;i<cloth.size();++i){
+                auto v=cloth[i].rest;
+                if(v[2]>-.002f*scale&&v[1]>shoulder-.12f*scale&&v[1]<shoulder+.13f*scale)
+                    shoulderLocks.push_back(i);
+            }
+            if(!shoulderLocks.empty())for(size_t i=0;i<torso.samples.size();i++){
+                auto v=torso.samples[i].rest;
+                if(v[2]>-.015f*scale&&v[1]>shoulder-.15f*scale)shoulderPoints.push_back(i);
             }
         }
         edges.assign(links.begin(),links.end());
@@ -1714,9 +1727,464 @@ struct ExternalStrands : ExternalCloth {
         t.moved=t.tested=std::move(x);
         t.hits.assign(t.locks.size(),0);
     }
+    // Store only solver offsets and the last sampled pose. A static replay,
+    // PMX source dynamics and a newly visible actor never inherit a correction.
+    bool followContactPose{},hadSleeve{};
+    std::vector<P> priorOffsets,priorPoints;
+    std::vector<M> priorSkin;
+    void resetHistory(){
+        ExternalCloth::resetHistory();
+        priorOffsets.clear();priorPoints.clear();priorSkin.clear();slip.clear();hadSleeve=false;
+    }
+    // Project the actual upper garment along an oblique up/forward direction.
+    // It supplies a consistent exit side to the exact contact pass when
+    // a front lock is squeezed between a collar and a turning head.
+    int shoulderGuide=-1;
+    std::vector<size_t> shoulderLocks,shoulderPoints;
+    template<class Project> void guideShoulder(Project project){
+        if(shoulderGuide<0||shoulderLocks.empty()||shoulderPoints.empty())return;
+        auto& m=skin[shoulderGuide];
+        auto side=unit(col(m,0)),up=unit(col(m,4)),front=unit(col(m,8));
+        auto origin=point(m,{0,shoulder,0});
+        auto axis=unit(add(mul(front,.8f),mul(up,1.5f))),slope=unit(cross(axis,side));
+        constexpr int n=80;
+        float gap=.005f*scale,step=gap*1.1f;
+        std::array<float,n*n> body;body.fill(-1.f);
+        auto coordinate=[&](P d,P t){return dot(d,t)/gap+n/2;};
+        for(auto j:shoulderPoints){
+            auto& v=torso.samples[j];
+            auto d=sub(point(matrix(v.w),v.rest),origin);
+            int x=int(coordinate(d,side)+.5f),y=int(coordinate(d,slope)+.5f);
+            if(x<0||y<0||x>=n||y>=n)continue;
+            body[x+n*y]=std::max(body[x+n*y],dot(d,axis));
+        }
+        for(int y=1;y<n-1;++y)for(int x=1;x<n-1;++x){
+            int i=y*n+x;
+            body[i]=std::max({body[i],std::max(body[i-1],body[i-n])-step,std::max(body[i-n-1],body[i-n+1])-1.4142f*step});
+        }
+        for(int y=n-2;y>=1;--y)for(int x=n-2;x>=1;--x){
+            int i=y*n+x;
+            body[i]=std::max({body[i],std::max(body[i+1],body[i+n])-step,std::max(body[i+n+1],body[i+n-1])-1.4142f*step});
+        }
+        std::vector<float> amount(cloth.size());
+        float peakGap=0;
+        // The seed fades behind the shoulder and along the lock.
+        constexpr float back=.025f,fade=.017f,pad=.002f,falloff=.20f;
+        for(size_t i:shoulderLocks){
+            auto d=sub(posed[i],origin);
+            float u=coordinate(d,side),v=coordinate(d,slope);
+            if(!(u>=1&&u<n-2&&v>=1&&v<n-2))continue;
+            auto a=body.data()+int(u)+int(v)*n;
+            float x=u-int(u),y=v-int(v);
+            float bound=std::lerp(std::lerp(a[0],a[1],x),std::lerp(a[n],a[n+1],x),y);
+            float penetration=bound-dot(d,axis)+pad*scale;
+            if(penetration<=0)continue;
+            float z=std::min(cloth[i].rest[2],dot(d,front));
+            float taper=std::clamp((z+back*scale)/(fade*scale),0.f,1.f);
+            amount[i]=std::min(.043f*scale,penetration)*taper;
+            peakGap=std::max(peakGap,amount[i]);
+        }
+        if(peakGap<.001f*scale)return;
+        for(int pass=0;pass<4;++pass)for(auto [i,j]:edges){
+            if(amount[i]==amount[j])continue;
+            auto e=sub(posed[i],posed[j]);
+            float weight=falloff*std::sqrt(dot(e,e))+.00018f*scale;
+            amount[i]=std::max(amount[i],amount[j]-weight);
+            amount[j]=std::max(amount[j],amount[i]-weight);
+        }
+        for(size_t i=0;i<amount.size();i++)if(amount[i]>.0002f*scale){
+            auto p=point(blend[i],add(cloth[i].rest,offset[i]));
+            auto goal=add(posed[i],mul(axis,amount[i]));float diff=dot(sub(goal,p),axis);
+            if(diff>0)project(i,mul(axis,diff));
+        }
+    }
+    // A failed escape weakens only its connected neighbourhood on the
+    // next moving pose. A saturated prior cannot keep pressing into an arm.
+    std::vector<float> slip;
+    // At a confirmed crossing, search in the local hair frame. Only the
+    // verified thick-sleeve patch may travel beyond the ordinary limit.
+    // The taper follows mesh geodesics, never a nearby disconnected lock.
+    template<class Project> void freeSleeve(size_t mainStart,size_t rollStart,bool checked,Project project,size_t tip=SIZE_MAX){
+        const bool tension=tip!=SIZE_MAX;
+        auto main=sleeves.remainingHits-mainStart,roll=rollShell.remainingHits-rollStart;
+        if(main+roll>128||torso.tree.empty())return;
+        if(!checked&&!sleeves.tree.empty())sleeves.skinShell(*this);
+        auto count=[&](auto& t){return t.tree.empty()?size_t{}:t.crossings(*this,scale);};
+        auto a=count(sleeves),b=count(rollShell);
+        if(a!=main||b!=roll)return;
+        auto& t=torso;
+        auto mag=[](P v){return std::sqrt(dot(v,v));};
+        auto initial=(b?rollShell:sleeves).moved;
+        std::vector<unsigned char> hot(cloth.size());
+        for(size_t f=0;f<t.locks.size();++f)if((a&&sleeves.hits[f])||(b&&rollShell.hits[f]))
+            for(auto i:t.locks[f])hot[i]=1;
+        std::vector<size_t> core,patch,affected;
+        std::vector<float> weight(cloth.size());
+        auto x=initial,candidate=offset;
+        if(tension)hot[tip]=1;
+        unsigned groups=0;
+        for(size_t root=0;root<hot.size();++root)if(hot[root]){
+            if(++groups>4)break;
+            core.clear();patch.clear();affected.clear();
+            P up{},front{},rest{};
+            for(size_t j=0;j<hot.size();++j)if(hot[j]&&mag(sub(posed[root],posed[j]))<.17f*scale){
+                core.push_back(j);hot[j]=0;
+                up=add(up,col(blend[j],4));front=add(front,col(blend[j],8));
+                rest=add(rest,cloth[j].rest);
+            }
+            rest=mul(rest,1.f/core.size());up=unit(up);front=unit(front);
+            if(rest[1]>shoulder+.16f*scale)continue;
+            auto side=unit(cross(up,front));if(rest[0]<0)side=mul(side,-1);
+            std::fill(weight.begin(),weight.end(),0.f);
+            float radius=.225f*scale;
+            std::vector<std::pair<float,size_t>> queue;
+            for(auto i:core){weight[i]=1.10f;queue.emplace_back(weight[i],i);}
+            std::make_heap(queue.begin(),queue.end());
+            while(!queue.empty()){
+                std::pop_heap(queue.begin(),queue.end());
+                auto [amount,i]=queue.back();queue.pop_back();
+                if(amount<weight[i])continue;
+                for(auto f:t.adjacent[i])for(auto j:t.locks[f]){
+                    if(weight[j]>=amount)continue;
+                    float updated=amount-mag(sub(posed[i],posed[j]))/radius;
+                    if(updated<=weight[j])continue;
+                    weight[j]=updated;queue.emplace_back(updated,j);std::push_heap(queue.begin(),queue.end());
+                }
+            }
+            for(size_t i=0;i<weight.size();i++)if(weight[i]>0){
+                weight[i]=std::min(weight[i],std::clamp((shoulder+.275f*scale-cloth[i].rest[1])/(.11f*scale),0.f,1.f));
+                if(weight[i]>0)patch.push_back(i);
+            }
+            if(patch.size()>1700)continue;
+            int startMain=0,startRoll=0;
+            struct Link {size_t u,v;float len,cap;};
+            std::vector<Link> links;
+            for(auto [u,v]:edges)if(weight[u]+weight[v]>0){
+                auto len=mag(sub(posed[u],posed[v]));links.push_back({u,v,len,len+std::min(.067f*len+.00025f*scale,.00185f*scale)});
+            }
+            for(size_t f=0;f<t.locks.size();f++){
+                auto [u,v,w]=t.locks[f];if(weight[u]+weight[v]+weight[w]<=0)continue;
+                affected.push_back(f);
+                if((a&&sleeves.hits[f])||(b&&rollShell.hits[f])){
+                    std::swap(affected[startMain+startRoll],affected.back());
+                    if(a&&sleeves.hits[f])++startMain;else ++startRoll;
+                }
+            }
+            if(!startMain&&!startRoll&&!tension)continue;
+            auto blocked=[&](size_t f){
+                auto& tri=t.locks[f];auto box=t.bounds(x,tri);
+                auto hit=[&](auto& h){return !h.tree.empty()&&h.firstHit(0,tri,box,x)!=SIZE_MAX;};
+                return hit(sleeves)||hit(rollShell)||hit(t);
+            };
+            struct Penalty{int flips{},longer{};float maximum{},ratio{};};
+            auto quality=[&]{
+                Penalty q;
+                for(auto f:affected){
+                    auto [i,j,k]=t.locks[f];
+                    auto n=[&](auto& y){return cross(sub(y[j],y[i]),sub(y[k],y[i]));};
+                    auto normal=n(posed);
+                    q.flips+=dot(normal,normal)>1.e-12f&&dot(normal,n(x))<0;
+                }
+                for(auto& [u,v,len,cap]:links){
+                    float size=mag(sub(x[u],x[v]));q.maximum=std::max(q.maximum,size-len);
+                    if(len>=.01f){q.longer+=size>1.2f*len;q.ratio=std::max(q.ratio,size/len);}
+                }
+                return q;
+            };
+            auto before=quality();
+            int attempts=0,strict=0;bool accepted=false;
+            bool memory=priorOffsets.size()==offset.size();
+            float budget=0;
+            P outward{};
+            for(auto i:patch)if(memory){
+                auto size=mag(sub(priorOffsets[i],offset[i]));
+                budget=std::max({budget,size,.019f*scale+mag(sub(priorPoints[i],posed[i]))});
+                outward=add(outward,mul(sub(point(blend[i],add(cloth[i].rest,priorOffsets[i])),posed[i]),weight[i]));
+            }
+            float grace=.044f,hard=.064f;
+            budget=std::min(std::max(budget,grace*scale),hard*scale);
+            size_t best=SIZE_MAX;
+            auto pending=offset;
+            float facing=rest[2]<0?-1.f:1.f;
+            const P axes[]={unit(outward),add(mul(side,-1),mul(front,2*facing)),add(mul(side,-2),mul(front,2*facing)),
+                mul(front,facing),add(mul(side,-2),mul(front,facing)),add(mul(side,-2),up),
+                add(mul(side,-2),mul(up,-1)),add(add(mul(side,-2),up),mul(front,2*facing)),
+                add(add(mul(side,-2),mul(up,-1)),mul(front,2*facing)),
+                add(add(mul(side,-1),up),mul(front,2*facing)),add(add(mul(side,-1),mul(up,-1)),mul(front,2*facing)),
+                add(side,mul(front,2*facing)),add(mul(side,2),mul(front,2*facing)),
+                add(mul(side,2),mul(front,facing)),side,mul(side,-1),add(mul(side,2),up),add(mul(side,2),mul(up,-1)),
+                mul(front,-facing),add(mul(side,-2),mul(front,-2*facing)),add(mul(side,2),mul(front,-2*facing))};
+            // Order likely blockers first. Never run more than four full
+            // constraint sweeps per island, even on pathological sleeves.
+            std::vector<int> stamp(cloth.size());
+            for(float d:{.0f,.024f,.036f,.044f,.056f,.068f,.074f}){
+                for(auto axis:axes){
+                    if(memory&&dot(axis,axis)<.0001f)continue;
+                    if(strict>=4)break;
+                    if(!d&&attempts)break;
+                    auto delta=mul(unit(axis),d*scale);
+
+                    ++attempts;
+                    bool clear=true;
+                    for(size_t j=0;j<affected.size();j++){
+                        for(auto i:t.locks[affected[j]])if(stamp[i]!=attempts&&weight[i]>0){
+                            stamp[i]=attempts;
+                            x[i]=add(initial[i],mul(sub(add(posed[i],delta),initial[i]),weight[i]));
+                        }
+                        if(!blocked(affected[j]))continue;
+                        std::swap(affected[0],affected[j]);clear=false;break;
+                    }
+                    if(!clear)continue;
+                    ++strict;
+                    // Alternate strain relaxation with the existing arm projection.
+                    for(int pass=0;pass<16;pass++){
+                        for(auto [u,v,len,cap]:links){
+                            auto r=sub(x[u],x[v]);auto m2=dot(r,r);if(m2<=cap*cap)continue;
+                            auto step=mul(r,1-cap/std::sqrt(m2));
+                            float a=weight[u]?(weight[v]?(.5f+.45f*(weight[v]-weight[u])):1.f):0.f;
+                            x[u]=sub(x[u],mul(step,a));x[v]=add(x[v],mul(step,1-a));
+                        }
+                        if(pass%4!=3)continue;
+                        for(auto i:patch){
+                            candidate[i]=offset[i];
+                            x[i]=project.trial(i,sub(x[i],initial[i]),candidate[i]);
+                        }
+                    }
+                    auto after=quality();
+                    bool fit=after.flips<=before.flips&&after.longer<=before.longer&&after.maximum<=std::max(.003f*scale,before.maximum)&&
+                             after.ratio<=std::max(1.2f,before.ratio);
+                    for(auto f:affected)if(blocked(f)){clear=false;break;}
+                    if(!clear||!fit||(tension&&after.maximum>=.8f*before.maximum))continue;
+                    if(memory){
+                        float travel=0;for(auto i:patch)travel=std::max(travel,mag(sub(candidate[i],priorOffsets[i])));
+                        if(travel>budget+.0001f*scale){
+                            // A full escape across the arm can itself be a pop.
+                            // Recheck all three shells after limiting its travel.
+                            if(tension)continue;
+                            float step=budget/travel;
+                            for(auto i:patch){
+                                auto q=add(priorOffsets[i],mul(sub(candidate[i],priorOffsets[i]),step));
+                                auto goal=point(blend[i],add(cloth[i].rest,q));candidate[i]=offset[i];
+                                x[i]=project.trial(i,sub(goal,initial[i]),candidate[i]);
+                            }
+                            auto fade=quality();
+                            if(fade.flips>before.flips||fade.longer>before.longer||
+                                fade.maximum>std::max(.003f*scale,before.maximum)||fade.ratio>std::max(1.2f,before.ratio))continue;
+                            int arm=0,helper=0;bool free=true;
+                            for(auto f:affected){
+                                auto& tri=t.locks[f];auto box=t.bounds(x,tri);
+                                auto hit=[&](auto& h){return !h.tree.empty()&&h.firstHit(0,tri,box,x)!=SIZE_MAX;};
+                                arm+=hit(sleeves);helper+=hit(rollShell);
+                                if(hit(t)||arm>startMain||helper>startRoll||arm+helper>=startMain+startRoll){free=false;break;}
+                            }
+                            if(!free)continue;
+                            if(arm+helper>0){
+                                if(size_t(arm+helper)<best){
+                                    best=arm+helper;
+                                    for(auto i:patch)pending[i]=candidate[i];
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    for(auto i:patch)offset[i]=candidate[i];
+                    accepted=true;break;
+                }
+                if(accepted||strict>=4)break;
+            }
+            if(!accepted&&best!=SIZE_MAX){
+                for(auto i:patch){
+                    offset[i]=pending[i];
+                    x[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+                }
+                accepted=true;
+            }
+            if(accepted){
+                if(!tension&&!slip.empty())for(auto i:patch)slip[i]=0;
+                a=count(sleeves);b=count(rollShell);
+                sleeves.remainingHits=mainStart+a;rollShell.remainingHits=rollStart+b;initial=x;
+                if(!a&&!b)break;
+            }else{
+                if(tension)return;
+                if(slip.empty())slip.resize(cloth.size());
+                for(auto i:patch){
+                    x[i]=initial[i];
+                    slip[i]=std::max(slip[i],weight[i]);
+                }
+            }
+        }
+    }
+    // Do not feed this last contour repair back into the predictor. Moving
+    // one tip can otherwise alternate the contact side from sample to sample.
+    template<class Project> void relaxOvershoot(Project project,bool checked){
+        if(torso.tree.empty())return;
+        bool ready=false;
+        std::vector<P> x;
+        int budget=64;
+        for(int pass=0;pass<3;++pass){
+            bool improved=false;
+            for(auto [i,j]:edges){
+                if(offset[i]==offset[j])continue;
+                auto p=ready?x[i]:point(blend[i],add(cloth[i].rest,offset[i]));
+                auto q=ready?x[j]:point(blend[j],add(cloth[j].rest,offset[j]));
+                auto e=sub(posed[i],posed[j]);float len=std::sqrt(dot(e,e));
+                auto d=sub(p,q);
+                float onset=len+std::min(.012f*scale,.25f*len+.003f*scale);
+                if(dot(d,d)<=onset*onset)continue;
+                if(!ready){
+                    if(!checked&&!sleeves.tree.empty())sleeves.skinShell(*this);
+                    x.resize(offset.size());
+                    for(size_t k=0;k<offset.size();k++)x[k]=point(blend[k],add(cloth[k].rest,offset[k]));
+                    ready=true;
+                }
+                if(dot(offset[i],offset[i])<dot(offset[j],offset[j]))std::swap(i,j);
+                float limit=1.13f*len+.0005f*scale;
+                for(auto u:{i,j}){
+                    auto v=i==u?j:i;
+                    auto move=sub(x[v],x[u]);float length=std::sqrt(dot(move,move));
+                    if(length<=limit)break;
+                    for(float fraction:{1.f,.5f,.25f}){
+                        if(!budget--)return;
+                        auto before=x[u],candidate=offset[u];
+                        x[u]=project.trial(u,mul(move,fraction*(1-limit/length)),candidate);
+                        auto r=sub(x[v],x[u]);bool ok=dot(r,r)<length*length;
+                        for(auto f:torso.adjacent[u]){
+                            if(!ok)break;
+                            auto& tri=torso.locks[f];
+                            auto box=torso.bounds(x,tri);
+                            auto blocked=[&](auto& h){
+                                return !h.tree.empty()&&h.firstHit(0,tri,box,x)!=SIZE_MAX;
+                            };
+                            if(blocked(torso)||blocked(sleeves)||blocked(rollShell)){ok=false;break;}
+                            auto trial=x[u];x[u]=before;box=torso.bounds(x,tri);
+                            bool crossed=blocked(torso)||blocked(sleeves)||blocked(rollShell);
+                            x[u]=trial;
+                            if(crossed){ok=false;break;}
+                            auto a=tri[0]==u?tri[1]:tri[0],b=tri[2]==u?tri[1]:tri[2];
+                            auto normal=cross(sub(posed[a],posed[u]),sub(posed[b],posed[u]));
+                            auto sign=[&](P origin){return dot(normal,cross(sub(x[a],origin),sub(x[b],origin)));};
+                            if(sign(x[u])<0&&sign(before)>=0){ok=false;break;}
+                            for(auto k:{a,b}){
+                                auto base=sub(posed[k],posed[u]),old=sub(x[k],before),now=sub(x[k],x[u]);
+                                float cap=1.17f*std::sqrt(dot(base,base))+.0002f*scale;
+                                if(dot(now,now)>std::max(dot(old,old),cap*cap)){ok=false;break;}
+                            }
+                        }
+                        if(ok){offset[u]=candidate;improved=true;break;}
+                        x[u]=before;
+                    }
+                }
+            }
+            if(!improved)break;
+        }
+    }
+    // A collision-free endpoint may jump across a whole shoulder or sleeve.
+    // Limit the displayed correction only, never the next solver prediction.
+    template<class Project> void easeStep(const std::vector<P>& drawn,const std::vector<P>& raw, bool checked,Project project){
+        if(drawn.size()!=cloth.size()||raw.size()!=cloth.size()||torso.locks.empty())return;
+        auto mag=[](P v){return std::sqrt(dot(v,v));};
+        // Avoid touching the receiver trees on native-sized motion.
+        bool fast=false;
+        for(size_t i=0;i<offset.size();++i){
+            auto d=sub(offset[i],drawn[i]);
+            if(dot(d,d)>.000121f*scale*scale&&mag(d)>.011f*scale+.22f*mag(sub(posed[i],raw[i]))){fast=true;break;}
+        }
+        if(!fast)return;
+        std::vector<size_t> active;
+        std::vector<float> weight;
+        for(size_t i=0;i<offset.size();++i){
+            auto d=sub(offset[i],drawn[i]);
+            if(dot(d,d)<=.000025f*scale*scale)continue;
+            float travel=mag(d),limit=.004f*scale+.29f*mag(sub(posed[i],raw[i]));
+            if(travel<=limit)continue;
+            if(active.empty())weight.resize(offset.size());
+            active.push_back(i);weight[i]=std::min(.83f,1-limit/travel);
+        }
+        if(active.empty())return;
+        if(!checked&&!sleeves.tree.empty())sleeves.skinShell(*this);
+        auto& t=torso;
+        auto goal=offset;
+        std::vector<P> current(cloth.size());
+        for(size_t i=0;i<offset.size();++i)current[i]=point(blend[i],add(cloth[i].rest,offset[i]));
+        auto x=current;
+        std::vector<size_t> faces;
+        for(size_t i=0;i<t.locks.size();++i){
+            auto [a,b,c]=t.locks[i];if(weight[a]+weight[b]+weight[c]>0)faces.push_back(i);
+        }
+        struct Limit{size_t a,b;float cap,initial;};
+        std::vector<Limit> limits;
+        float high=.003f*scale;
+        for(auto [i,j]:edges)if(weight[i]+weight[j]>0){
+            float len=mag(sub(posed[i],posed[j]));
+            auto size=mag(sub(current[i],current[j]));
+            high=std::max(high,size-len);
+            limits.push_back({i,j,len,size});
+        }
+        for(auto& [i,j,len,size]:limits)len=std::max(size,len+std::min(high,.18f*len+.0001f*scale));
+        auto factor=weight;
+        std::vector<unsigned char> changed(cloth.size());
+        for(int pass=0;pass<10;++pass){
+            bool again=false;
+            for(auto i:active){
+                if(pass&&factor[i]==weight[i])continue;
+                changed[i]=pass;weight[i]=factor[i];x[i]=current[i];goal[i]=offset[i];
+                if(!weight[i])continue;
+                auto delta=mul(sub(drawn[i],offset[i]),weight[i]);
+                auto p=point(blend[i],add(cloth[i].rest,add(offset[i],delta)));
+                x[i]=project.trial(i,sub(p,current[i]),goal[i]);
+                if(mag(sub(goal[i],drawn[i]))>=mag(sub(offset[i],drawn[i]))){
+                    x[i]=current[i];factor[i]=weight[i]=0;
+                }
+            }
+            for(auto f:faces){
+                auto& tri=t.locks[f];auto [i,j,k]=tri;
+                if(changed[i]!=pass&&changed[j]!=pass&&changed[k]!=pass)continue;
+                if(weight[i]+weight[j]+weight[k]==0)continue;
+                auto n=[&](auto& v){return cross(sub(v[j],v[i]),sub(v[k],v[i]));};
+                auto ref=n(posed);
+                auto box=t.bounds(x,tri);
+                auto hit=[&](auto& h){return !h.tree.empty()&&h.firstHit(0,tri,box,x)!=SIZE_MAX;};
+                if((dot(ref,ref)>1.e-12f&&dot(ref,n(x))<0&&dot(ref,n(current))>=0)||hit(t)||hit(rollShell)||hit(sleeves)){
+                    for(auto v:tri)factor[v]=std::min(factor[v],pass<3?.45f*weight[v]:0.f);
+                    again=true;
+                }
+            }
+            // Reduce only the endpoint pulling a link too far. Multiplying
+            // both ends propagates a single pin down the whole strand.
+            bool tension=false;
+            for(int sweep=0;sweep<4;++sweep){
+                bool moved=false;
+                for(auto [i,j,cap,initial]:limits)if(weight[i]+weight[j]>0){
+                    auto at=[&](size_t k){
+                        if(factor[k]==weight[k])return x[k];
+                        return add(current[k],mul(sub(x[k],current[k]),factor[k]/weight[k]));
+                    };
+                    auto a=at(i),b=at(j),d=sub(a,b);
+                    if(dot(d,d)<=cap*cap)continue;
+                    if(dot(d,d)<=dot(sub(current[i],current[j]),sub(current[i],current[j])))continue;
+                    auto u=sub(a,current[i]),v=sub(current[j],b);
+                    bool m=dot(d,u)>0,n=dot(d,v)>0;
+                    auto grad=m?(n?add(u,v):u):v;
+                    float c=dot(d,d)-cap*cap,f=dot(d,grad),g=dot(grad,grad);
+                    float delta=c/std::max(1.e-12f,f+std::sqrt(std::max(0.f,f*f-c*g)));
+                    float q=pass<6?std::clamp(1-1.07f*delta,0.f,.97f):0.f;
+                    if(m||!n)factor[i]*=q;
+                    if(n||!m)factor[j]*=q;
+                    moved=tension=true;
+                }
+                if(!moved)break;
+            }
+            again|=tension;
+            if(!again){
+                for(auto i:active)if(weight[i])offset[i]=goal[i];
+                return;
+            }
+        }
+    }
     void solve(){
-        ++ticks;contacts=0;
+        ++ticks;
         if(rigidRest()){
+            resetHistory();contacts=0;
             for(size_t i=0;i<cloth.size();++i){
                 blend[i]=matrix(cloth[i].w);posed[i]=point(blend[i],cloth[i].rest);
                 offset[i]={};correction[i]={};
@@ -1724,6 +2192,15 @@ struct ExternalStrands : ExternalCloth {
             for(auto shell:{&torso,&sleeves,&rollShell})refreshShell(*shell);
             return;
         }
+        const bool follow=continuous&&followContactPose&&!sourceContact;
+        bool extended=false;
+        if(follow&&!priorOffsets.empty()&&priorSkin.size()==skin.size()){
+            bool same=true;
+            for(int k:used)if(priorSkin[k]!=skin[k]){same=false;break;}
+            if(same)return;
+        }
+        auto drawn=follow?offset:std::vector<P>{};
+        contacts=0;
         auto initialDeep=remainingDeep;
         auto initialRaw=rawDeep;
         bool nearSleeve=false,checkedSleeve=false;
@@ -1914,6 +2391,11 @@ struct ExternalStrands : ExternalCloth {
             // A thick coat can already consume most of the normal motion
             // budget in bind pose. Only a verified overlap earns more room.
             float limit=ExternalTorso::patchLimit*scale+(rearClearance.empty()?0.f:rearClearance[i]*.75f);
+            if(extended)limit=std::max(limit,.074f*scale);
+            if(follow&&priorOffsets.size()==offset.size()){
+                auto move=sub(delta,priorOffsets[i]);
+                if(dot(move,move)<.0016f*scale*scale)limit=std::max(limit,std::sqrt(dot(priorOffsets[i],priorOffsets[i]))-.0003f*scale);
+            }
             if(size>limit)delta=mul(delta,limit/size);
             auto q=point(m,add(v.rest,delta));P dir{};
             float intrusion=contact(v.rest,q,dir);
@@ -1966,6 +2448,40 @@ struct ExternalStrands : ExternalCloth {
             }
             project(i,mul(col(blend[i],8),-rearClearance[i]));
         }
+        auto rawArm=sleeves.rawHits,rawRoll=rollShell.rawHits;
+        std::vector<P> coldStart;
+        if(follow)coldStart=offset;
+        if(follow&&priorOffsets.size()==offset.size()){
+            float most=0;
+            for(size_t i=0;i<offset.size();++i){
+                auto shift=sub(priorPoints[i],posed[i]);most=std::max(most,dot(shift,shift));
+            }
+            if(most>=.0064f*scale*scale)resetHistory();
+            else if(!shoulderLocks.empty()||hadSleeve){
+                auto from=priorOffsets;
+                // Diffuse only the previous correction. Native Swing and the
+                // current pose remain authoritative, including after a pause.
+                constexpr float decay=.965f,margin=.00035f;
+                for(int pass=0;pass<3;pass++){
+                    std::fill(sums.begin(),sums.end(),P{});
+                    for(auto [a,b]:edges){sums[a]=add(sums[a],from[b]);sums[b]=add(sums[b],from[a]);}
+                    for(size_t i=0;i<offset.size();++i)if(degree[i])from[i]=add(mul(from[i],.56f),mul(sums[i],.44f/degree[i]));
+                }
+                for(size_t i=0;i<offset.size();++i){
+                    auto d=sub(from[i],offset[i]);
+                    float length=std::sqrt(dot(d,d));
+                    if(length<=.0005f)continue;
+                    float c=std::max(0.f,decay-margin/length);
+                    if(!slip.empty())c*=1.f-.75f*slip[i];
+                    if(length>.044f*scale)c*=.97f;
+                    auto target=add(offset[i],mul(d,c));
+                    auto here=point(blend[i],add(cloth[i].rest,offset[i]));
+                    project(i,sub(point(blend[i],add(cloth[i].rest,target)),here));
+                }
+            }
+        }
+        slip.clear();
+        if(follow)guideShoulder(project);
         auto previous=torso.remainingHits,initialSleeve=sleeves.remainingHits;
         torso.solve(*this,scale,project);
         // A raised arm can reach the crown where the capsule correction
@@ -2046,9 +2562,56 @@ struct ExternalStrands : ExternalCloth {
         separateSurface(baseline,project,true);
         if(!sourceContact&&torso.remainingHits>previous&&sleeves.remainingHits==initialSleeve&&rollShell.remainingHits==baseline)
             releaseCollar(previous,checkedSleeve,project);
+        if(follow&&torso.remainingHits==previous&&(sleeves.remainingHits>initialSleeve||rollShell.remainingHits>baseline)){
+            extended=true;
+            freeSleeve(initialSleeve,baseline,checkedSleeve,project);
+        }
+        // A warm start is never allowed to pin a lock in the collar. Retry
+        // the original torso projection when it is the only unresolved shell.
+        if(follow&&torso.remainingHits>previous&&sleeves.remainingHits==initialSleeve&&rollShell.remainingHits==baseline){
+            auto warm=std::move(offset);offset=std::move(coldStart);
+            auto hits=torso.remainingHits,raw=torso.rawHits;
+            torso.remainingHits=previous;
+            torso.solve(*this,scale,project);
+            if(torso.remainingHits>previous)releaseCollar(previous,checkedSleeve,project);
+            if(!checkedSleeve)sleeves.skinShell(*this);
+            if(torso.remainingHits>=hits||sleeves.crossings(*this,scale)||rollShell.crossings(*this,scale)){
+                offset=std::move(warm);torso.remainingHits=hits;
+            }
+            torso.rawHits=raw;
+        }
         if(sourceContact)preserveRestPatches();
         followYaw(contact);
         if(sourceContact)easeContact();
+        auto raw=std::move(priorPoints);
+        if(follow){
+            priorOffsets=offset;priorPoints=posed;priorSkin=skin;
+            hadSleeve=sleeves.rawHits>rawArm||rollShell.rawHits>rawRoll;
+        }
+        if(follow&&torso.remainingHits==previous&&!sleeves.tree.empty()){
+            // A trapped tip can stretch without crossing a triangle. Only retry
+            // a severe outlier, using the same verified bounds as a release.
+            size_t tip=SIZE_MAX;float excess=.022f*scale;
+            for(auto [i,j]:edges){
+                if(offset[i]==offset[j])continue;
+                auto o=sub(offset[i],offset[j]);
+                if(dot(o,o)<excess*excess)continue;
+                auto p=point(blend[i],add(cloth[i].rest,offset[i]));
+                auto q=point(blend[j],add(cloth[j].rest,offset[j]));
+                auto e=sub(posed[i],posed[j]),d=sub(p,q);
+                float len=std::sqrt(dot(e,e)),change=std::sqrt(dot(d,d))-len;
+                if(change>excess&&change>.5f*len){
+                    excess=change;tip=dot(offset[i],offset[i])>dot(offset[j],offset[j])?i:j;
+                }
+            }
+            if(tip!=SIZE_MAX){
+                extended=false;
+                if(sleeves.remainingHits==initialSleeve&&rollShell.remainingHits==baseline)
+                    freeSleeve(initialSleeve,baseline,checkedSleeve,project,tip);
+                relaxOvershoot(project,checkedSleeve);
+            }
+        }
+        if(follow){extended=false;easeStep(drawn,raw,checkedSleeve,project);}
         surfaceRepairNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-repairStart).count();
         for(auto d:offset)peak=std::max(peak,std::sqrt(dot(d,d)));

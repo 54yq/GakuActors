@@ -1,4 +1,5 @@
 #include "TranslatorFit.hpp"
+#include "ExternalFaceTuning.hpp"
 #include "ExternalLiveSurface.hpp"
 #include <cassert>
 #include <iostream>
@@ -83,6 +84,47 @@ int main(int argc,char** argv){
     assert(reset.status=="loaded"&&reset.applied.empty());
     write(config.dump());
     assert(reader.read(root,"PMX").applied["cheekNormal"]==24);
+    {
+        std::vector<unsigned char> mask(256);
+        for(int i=0;i<256;++i)mask[i]=static_cast<unsigned char>(i);
+        std::vector<FaceTuning::Texel> pixels(256);
+        for(int base:{0,128,160,188,205,255})for(float shade:{0.f,.37f,1.f}){
+            FaceTuning::render({base,shade},mask,pixels.data());
+            for(int i=0;i<256;++i)
+                assert(pixels[i]==SkinLight::definition(Scsp::shadowRed(base,mask[i],shade),128));
+        }
+        FaceTuning::Channel pipe;
+        FaceTuning::Target a{-1,5,3},b{-1,5,4};
+        std::vector<FaceTuning::Edit> edits;
+        assert(!pipe.take(edits));
+        pipe.submit({a,{128,1},false,1});
+        pipe.submit({a,{160,1},false,2});
+        pipe.submit({a,{188,.5f},true,3});
+        pipe.submit({b,{205,1},false,4});
+        assert(pipe.take(edits)&&edits.size()==3);
+        assert(edits[0].values.base==160&&edits[1].save&&edits[2].target!=a);
+        pipe.publish({},edits,"ok");
+        assert(pipe.read().completed==4);
+        for(auto bad:{FaceTuning::Values{-1,1},{256,0},{128,-.01f},{128,1.1f},{128,NAN}}){
+            bool failed=false;
+            try{FaceTuning::updatedConfig(config.dump(),bad);}catch(...){failed=true;}
+            assert(failed);
+        }
+#ifdef _WIN32
+        FaceTuning::save(root,{188,.5f});
+        auto saved=reader.read(root,"SCSP");
+        assert(saved.applied["faceBaseRed"]==188&&saved.applied["jawDefStrength"]==.5f);
+        auto expected=config;
+        expected["sources"]["SCSP"]["faceBaseRed"]=188;
+        expected["sources"]["SCSP"]["jawDefStrength"]=.5f;
+        assert(Json::parse(std::ifstream(path))==expected);
+        assert(reader.read(root,"PMX").applied["cheekNormal"]==24);
+        write("{");
+        bool failed=false;
+        try{FaceTuning::save(root,{205,1});}catch(...){failed=true;}
+        assert(failed&&fs::file_size(path)==1);
+#endif
+    }
     fs::remove(path);
     assert(reader.read(root,"CGSS").applied.empty());
     fs::remove(root);

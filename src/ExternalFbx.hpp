@@ -65,6 +65,7 @@ using TargetRig=std::map<std::string,TargetBone>;
 struct RigDrapes {
     std::map<RigPoint,std::pair<size_t,float>> ornaments;
     std::set<RigPoint> border;
+    std::set<size_t> overlays;
 };
 
 struct RigPlan {

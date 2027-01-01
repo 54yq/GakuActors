@@ -3,7 +3,9 @@
 // --swing in place of frames.bin to run a fixed sequence of leg raises.
 // Exit 6 indicates a geometric regression. A model without a matching
 // dynamic panel is explicitly reported as skipped. No game assets are written.
+// For a short wrap with native Swing, append: NativeSkirt bodyKey vertices bones.
 #include "cloth_shape_metrics.hpp"
+#include "../src/NativeSkirtSkin.hpp"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <iostream>
@@ -115,7 +117,7 @@ void raiseLegs(C& c,const RigPlan& plan,Raise pose){
     }
 }
 
-int replay(fs::path skeleton,fs::path frames,fs::path file){
+int replay(fs::path skeleton,fs::path frames,fs::path file,wchar_t** carrier){
     auto meta=Json::parse(std::ifstream(skeleton));
     const bool synthetic=frames=="--static"||frames=="--swing";
     std::vector<std::string> names;
@@ -133,11 +135,18 @@ int replay(fs::path skeleton,fs::path frames,fs::path file){
     TargetRig target;
     for(size_t i=0;i<names.size();++i)target[names[i]].bind=binds[i];
     auto rig=ReadExternalRig(file);
-    auto plan=FitExternalRig(rig,target);
+    NativeSkirtSkin native;
+    if(carrier&&!native.find(carrier[0],_wtoi(carrier[2]),_wtoi(carrier[3]),target,
+                            fs::path(carrier[1]).string()))throw std::runtime_error("Incompatible native skin");
+    auto plan=FitExternalRig(rig,target,carrier?&native:nullptr);
     SplitNeckSurface(rig,plan);
     C cloth;
-    cloth.prepare(rig,plan);cloth.continuous=frames!="--static";
+    if(carrier){
+        if(!cloth.prepareNativeWrap(rig,plan))throw std::runtime_error("Expected a short native skirt");
+    }else cloth.prepare(rig,plan);
+    cloth.continuous=frames!="--static";
     Json out={{"profile",rig.profile},{"panels",cloth.faces.size()},{"points",cloth.cloth.size()}};
+    if(carrier)out["native"]=plan.nativeSkirt;
     if(cloth.used.empty()||cloth.faces.empty()){
         out["result"]="skipped";
         std::cout<<out.dump()<<"\n";
@@ -212,7 +221,7 @@ int replay(fs::path skeleton,fs::path frames,fs::path file){
 }
 }
 int wmain(int argc,wchar_t** argv){
-    if(argc!=4)return 2;
-    try{return replay(argv[1],argv[2],argv[3]);}
+    if(argc!=4&&argc!=8)return 2;
+    try{return replay(argv[1],argv[2],argv[3],argc==8?argv+4:nullptr);}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 3;}
 }
